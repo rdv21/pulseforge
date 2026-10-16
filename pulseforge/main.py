@@ -1673,6 +1673,60 @@ class PulseForgeBridge(QObject):
         """Discard the current clip."""
         self._soundboard.clear_clip()
 
+    # ─── Edit an existing file ───
+
+    @Slot(str, result=bool)
+    def loadSoundFileIntoEditor(self, path: str):
+        """Decode a file into the clip editor as the current clip.
+
+        Returns True on success.
+        """
+        ok = self._soundboard.load_sound_file(path)
+        if ok:
+            self.statusMessage.emit(f"Editing file: {Path(path).name}")
+        else:
+            self.statusMessage.emit(f"Could not load: {Path(path).name}")
+        return ok
+
+    @Slot(result=bool)
+    def overwriteSourceFile(self):
+        """Write the trimmed clip back over its source file (atomic).
+
+        Returns True on success. False when no source file is loaded or the
+        encode/write failed (the original is left intact on failure).
+        """
+        source = self._soundboard.get_current_source()
+        if not source:
+            self.statusMessage.emit("No source file loaded")
+            return False
+        ok = self._soundboard.overwrite_source_file()
+        if ok:
+            self.statusMessage.emit(f"Overwrote: {Path(source).name}")
+        else:
+            self.statusMessage.emit("Overwrite failed")
+        return ok
+
+    @Slot(result=str)
+    def getCurrentClipSource(self):
+        """Return the source file path of the current clip ('' for captures)."""
+        return self._soundboard.get_current_source()
+
+    @Slot(int, int, result=bool)
+    def openSoundFileInEditor(self, page: int, index: int):
+        """Load the file bound to a slot into the clip editor (pencil button)."""
+        slot = self._soundboard.get_slot(page, index)
+        if not slot or not slot.file_path:
+            return False
+        return self.loadSoundFileIntoEditor(slot.file_path)
+
+    @Slot(str, str, result=int)
+    def retargetSlotsForFile(self, path: str, new_name: str):
+        """Rename every slot bound to `path`; returns the number changed."""
+        count = self._soundboard.retarget_slots_for_file(path, new_name)
+        if count:
+            self.soundboardChanged.emit(self._soundboard.current_page)
+        return count
+
     @Slot(str, result='QVariant')
     def resolvePublishName(self, custom_name: str):
         """Return the resolved MP3 name + collision info before saving.

@@ -19,6 +19,7 @@ import time
 import wave
 import json
 import os
+import tempfile
 import numpy as np
 from pathlib import Path
 from typing import Optional
@@ -61,6 +62,8 @@ class AudioClip:
     # Edit region (in seconds)
     trim_start: float = 0.0
     trim_end: float = 0.0
+    # File this clip was loaded from (empty for a fresh channel capture)
+    source_path: str = ""
 
     @property
     def trimmed_samples(self) -> np.ndarray:
@@ -655,6 +658,160 @@ class SoundboardBackend:
         """Discard the current clip."""
         self.stop_clip_preview()
         self._current_clip = None
+
+    # ─── Load an existing file into the editor ───
+
+    # Formats the assign dialog accepts — kept in sync with
+    # main.py openSoundFileDialog and the QML file filter.
+    SUPPORTED_FILE_EXTS = (".mp3", ".wav", ".ogg", ".flac", ".opus")
+
+    def load_sound_file(self, path: str) -> bool:
+        """Decode an audio file into the editor as the current clip.
+
+        Uses ffmpeg to decode any supported container to raw float32 PCM
+        (stereo, 48 kHz) — no length cap, so multi-minute files load whole.
+        Re-uses self._current_clip so every existing editor API (info,
+        waveform, trim, preview, publish) works unchanged. Returns True on
+        success; on failure the previous clip (if any) is left untouched.
+        """
+        if not path:
+            return False
+        try:
+            if not os.path.isfile(path):
+                return False
+            cmd = [
+                "ffmpeg", "-v", "error", "-i", path,
+                "-f", "f32le", "-acodec", "pcm_f32le",
+                "-ac", str(CHANNELS), "-ar", str(SAMPLE_RATE), "-",
+            ]
+            result = subprocess.run(cmd, capture_output=True)
+            if result.returncode != 0 or not result.stdout:
+                err = result.stderr.decode("utf-8", "replace")[:200]
+                print(f"  Soundboard: load failed for '{Path(path).name}': {err}")
+                return False
+            samples = np.frombuffer(result.stdout, dtype=np.float32)
+            usable = (len(samples) // CHANNELS) * CHANNELS
+            samples = samples[:usable].reshape(-1, CHANNELS)
+            if len(samples) == 0:
+                return False
+
+            duration = len(samples) / float(SAMPLE_RATE)
+            clip = AudioClip(
+                channel="file",
+                samples=samples,
+                sample_rate=SAMPLE_RATE,
+                duration=duration,
+            )
+            # Whole file selected by default; waveform scales to clip length
+            # because get_clip_waveform() normalizes against clip.samples.
+            clip.trim_start = 0.0
+            clip.trim_end = duration
+            clip.source_path = str(path)
+            self._current_clip = clip
+            print(f"  Soundboard: loaded '{Path(path).name}' ({duration:.1f}s) into editor")
+            return True
+        except Exception as e:
+            print(f"  Soundboard: load file error: {e}")
+            return False
+
+    def get_current_source(self) -> str:
+        """Return the source file path of the current clip, or '' for a capture."""
+        clip = self._current_clip
+        if clip is None:
+            return ""
+        return getattr(clip, "source_path", "") or ""
+
+    def _overwrite_encode_cmd(self, wav_in: str, out_path: str, ext: str) -> list:
+        """Pick the ffmpeg command that preserves the original container/codec."""
+        ext = (ext or "").lower()
+        if ext == ".wav":
+            return ["ffmpeg", "-y", "-i", wav_in, "-codec:a", "pcm_s16le", out_path]
+        if ext == ".mp3":
+            return ["ffmpeg", "-y", "-i", wav_in, "-codec:a", "libmp3lame", "-b:a", "192k", out_path]
+        if ext == ".flac":
+            return ["ffmpeg", "-y", "-i", wav_in, "-codec:a", "flac", out_path]
+        if ext in (".ogg", ".opus"):
+            # Both are Ogg-based; libopus writes a valid Ogg/Opus stream.
+            return ["ffmpeg", "-y", "-i", wav_in, "-codec:a", "libopus", "-b:a", "192k", out_path]
+        # Unknown container: let ffmpeg infer the muxer from the extension.
+        return ["ffmpeg", "-y", "-i", wav_in, "-b:a", "192k", out_path]
+
+    def overwrite_source_file(self) -> bool:
+        """Re-encode the trimmed clip over its original file, atomically.
+
+        Preserves the original container/codec (by extension). Writes to a
+        temp file in the target directory first and os.replace()s it over the
+        original, so a failure can never destroy the existing file. Returns
+        False when the current clip has no source_path.
+        """
+        clip = self.get_current_clip()
+        if not clip:
+            return False
+        source_path = getattr(clip, "source_path", "") or ""
+        if not source_path:
+            return False
+        src = Path(source_path)
+        if not src.is_file():
+            print(f"  Soundboard: overwrite failed — source gone: {source_path}")
+            return False
+
+        # Intermediate trimmed WAV (shared export path — composes with the
+        # gain/normalize feature if that feature makes _export_clip_wav
+        # gain-aware; no gain is applied here so overwrite stays consistent
+        # with the existing publish_clip export).
+        tmp_wav = str(self._config_dir / "_overwrite.wav")
+        if not self._export_clip_wav(clip, tmp_wav):
+            return False
+
+        ext = src.suffix.lower()
+        tmp_out = ""
+        try:
+            fd, tmp_out = tempfile.mkstemp(
+                prefix=".pf_overwrite_", suffix=ext or ".tmp", dir=str(src.parent)
+            )
+            os.close(fd)
+            cmd = self._overwrite_encode_cmd(tmp_wav, tmp_out, ext)
+            result = subprocess.run(cmd, capture_output=True)
+            if result.returncode != 0 or not os.path.exists(tmp_out) \
+                    or os.path.getsize(tmp_out) == 0:
+                err = result.stderr.decode("utf-8", "replace")[:200]
+                print(f"  Soundboard: overwrite encode error: {err}")
+                return False
+            os.replace(tmp_out, str(src))
+            tmp_out = ""  # consumed by os.replace
+            print(f"  Soundboard: overwrote {src}")
+            return True
+        except Exception as e:
+            print(f"  Soundboard: overwrite error: {e}")
+            return False
+        finally:
+            if tmp_out:
+                try:
+                    os.unlink(tmp_out)
+                except Exception:
+                    pass
+            try:
+                os.unlink(tmp_wav)
+            except Exception:
+                pass
+
+    def retarget_slots_for_file(self, path: str, new_name: str) -> int:
+        """Update the displayed name of every slot bound to `path`.
+
+        Overwrite keeps the same path, so this is only needed when the caller
+        supplies a new name. Returns the number of slots changed.
+        """
+        if not path:
+            return 0
+        count = 0
+        for page in self.pages:
+            for slot in page:
+                if slot.file_path == path:
+                    slot.name = new_name
+                    count += 1
+        if count:
+            self._save_config()
+        return count
 
     # ─── Publish to MP3 ───
 
