@@ -1619,7 +1619,7 @@ class PulseForgeBridge(QObject):
             # Emit signal so QML refreshes the grid
             self.soundboardChanged.emit(page)
 
-    @Slot(str, result=str)
+    @Slot(result=str)
     def getSoundboardOutput(self):
         """Return the current soundboard output target sink name."""
         return self._soundboard.get_output_target()

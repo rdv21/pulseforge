@@ -1513,7 +1513,7 @@ Window {
                             width: 12
                             height: 12
                             radius: 2
-                            anchors.verticalCenter: parent.verticalCenter
+                            Layout.alignment: Qt.AlignVCenter
                             color: sbWindow.clipClipping ? "#ff3030" : "#2a2a2a"
                             border.width: 1
                             border.color: sbWindow.clipClipping ? "#ff8080" : sbWindow.borderColor
