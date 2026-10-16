@@ -38,6 +38,11 @@ Window {
     property real trimEnd: 0
     property bool clipPlaying: false
     property bool editorMode: false
+    // Editor gain (clip level) + live clip indicator state
+    property real clipGain: 1.0
+    property bool clipClipping: false
+    // Master soundboard volume 0.0–1.0 (persisted by the backend)
+    property real masterVolume: 1.0
     property string outputTarget: "pulseforge_gaming"
     property bool assignMode: false  // after publish, next slot click assigns
     property string publishedName: ""
@@ -53,6 +58,8 @@ Window {
         if (typeof PulseForge !== "undefined") {
             outputTarget = PulseForge.getSoundboardOutput()
             outputCombo.currentIndex = _targetToIndex(outputTarget)
+            masterVolume = PulseForge.getSoundboardMasterVolume()
+            masterSlider.value = masterVolume
         }
     }
 
@@ -131,10 +138,29 @@ Window {
         clipDuration = info.duration || 0
         trimStart = info.trim_start || 0
         trimEnd = info.trim_end || 0
+        clipGain = info.gain !== undefined ? info.gain : 1.0
+        clipClipping = info.clipping === true
         if (hasClip) {
             clipWaveform = PulseForge.getClipWaveform()
             clipEditorCanvas.requestPaint()
         }
+    }
+
+    // dB of a gain/percent value: 20*log10(pct/100)
+    function gainDbText(pct) {
+        if (pct <= 0) return "-inf dB"
+        var db = 20 * Math.log(pct / 100) / Math.LN10
+        return (db >= 0 ? "+" : "") + db.toFixed(1) + " dB"
+    }
+
+    // Push the current gain to the backend and refresh the readout/waveform.
+    function applyClipGain(g) {
+        if (typeof PulseForge === "undefined") return
+        clipGain = g
+        PulseForge.setClipGain(g)
+        var st = PulseForge.getClipClipState()
+        clipClipping = st.clipping === true
+        clipEditorCanvas.requestPaint()
     }
 
     onVisibleChanged: {
@@ -493,6 +519,42 @@ Window {
                 }
             }
 
+            // ─── Master Volume (below the 3x3 grid) ───
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 8
+
+                Text {
+                    text: "Master"
+                    font.pixelSize: 11
+                    font.bold: true
+                    color: sbWindow.textDim
+                }
+
+                Slider {
+                    id: masterSlider
+                    Layout.fillWidth: true
+                    from: 0
+                    to: 100
+                    stepSize: 1
+                    value: sbWindow.masterVolume * 100
+                    onMoved: {
+                        sbWindow.masterVolume = value / 100
+                        if (typeof PulseForge !== "undefined")
+                            PulseForge.setSoundboardMasterVolume(sbWindow.masterVolume)
+                    }
+                }
+
+                Text {
+                    text: Math.round(masterSlider.value) + "%"
+                    font.pixelSize: 10
+                    color: sbWindow.accent
+                    font.family: "monospace"
+                    Layout.preferredWidth: 40
+                    horizontalAlignment: Text.AlignRight
+                }
+            }
+
             // ─── Always-on recording section ───
             Rectangle {
                 Layout.fillWidth: true
@@ -802,10 +864,15 @@ Window {
                                 var barWidth = w / peaks.length
                                 var mid = h / 2
 
+                                // Scale bars by the editor gain (live redraw as
+                                // the slider moves); clamp so boosted bars never
+                                // overflow the canvas half-height.
+                                var gain = sbWindow.clipGain
+
                                 for (var i = 0; i < peaks.length; i++) {
                                     var x = i * barWidth
-                                    var peakH = peaks[i].peak * mid
-                                    var rmsH = peaks[i].rms * mid
+                                    var peakH = Math.min(mid, peaks[i].peak * gain * mid)
+                                    var rmsH = Math.min(mid, peaks[i].rms * gain * mid)
 
                                     var frac = i / peaks.length
                                     var timePos = frac * sbWindow.clipDuration
@@ -990,6 +1057,87 @@ Window {
                             color: sbWindow.trimColor
                             font.family: "monospace"
                             Layout.preferredWidth: 50
+                        }
+                    }
+
+                    // ─── Gain (clip level) ───
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 8
+
+                        Text {
+                            text: "Gain"
+                            font.pixelSize: 10
+                            color: sbWindow.textDim
+                        }
+
+                        Slider {
+                            id: gainSlider
+                            Layout.fillWidth: true
+                            from: 0.0
+                            to: 2.0
+                            stepSize: 0.01
+                            value: sbWindow.clipGain
+                            enabled: hasClip
+                            onMoved: sbWindow.applyClipGain(value)
+                            onValueChanged: {
+                                // Reflect programmatic changes (Normalize / load)
+                                if (!pressed && Math.abs(value - sbWindow.clipGain) > 0.001) {
+                                    value = sbWindow.clipGain
+                                }
+                            }
+                        }
+
+                        Text {
+                            text: Math.round(sbWindow.clipGain * 100) + "% · " + sbWindow.gainDbText(sbWindow.clipGain * 100)
+                            font.pixelSize: 10
+                            color: sbWindow.textColor
+                            font.family: "monospace"
+                            Layout.preferredWidth: 108
+                            horizontalAlignment: Text.AlignRight
+                        }
+
+                        // Red clip indicator — live as the slider moves
+                        Rectangle {
+                            width: 12
+                            height: 12
+                            radius: 2
+                            anchors.verticalCenter: parent.verticalCenter
+                            color: sbWindow.clipClipping ? "#ff3030" : "#2a2a2a"
+                            border.width: 1
+                            border.color: sbWindow.clipClipping ? "#ff8080" : sbWindow.borderColor
+                            visible: hasClip
+                        }
+
+                        Button {
+                            text: "Normalize"
+                            enabled: hasClip
+                            height: 26
+                            contentItem: Text {
+                                text: parent.text
+                                font.pixelSize: 10
+                                font.bold: true
+                                color: parent.enabled ? sbWindow.textColor : sbWindow.textDim
+                                anchors.fill: parent
+                                horizontalAlignment: Text.AlignHCenter
+                                verticalAlignment: Text.AlignVCenter
+                            }
+                            background: Rectangle {
+                                color: sbWindow.bgDark
+                                border.color: sbWindow.borderColor
+                                border.width: 1
+                                radius: 5
+                                implicitHeight: 26
+                                implicitWidth: 78
+                            }
+                            onClicked: {
+                                var g = PulseForge.normalizeClip()
+                                sbWindow.clipGain = g
+                                gainSlider.value = g
+                                var st = PulseForge.getClipClipState()
+                                sbWindow.clipClipping = st.clipping === true
+                                clipEditorCanvas.requestPaint()
+                            }
                         }
                     }
 
