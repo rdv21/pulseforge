@@ -61,6 +61,11 @@ class AudioClip:
     # Edit region (in seconds)
     trim_start: float = 0.0
     trim_end: float = 0.0
+    # Editor gain (clip level): 0.0–2.0, 1.0 = unity. Applies to preview and
+    # is baked into the published MP3. Defaults to 100% for every new capture.
+    gain: float = 1.0
+    # Source file when the editor loaded an existing file (feature: file edit).
+    source_path: str = ""
 
     @property
     def trimmed_samples(self) -> np.ndarray:
@@ -70,6 +75,26 @@ class AudioClip:
         s = max(0, min(s, len(self.samples)))
         e = max(s, min(e, len(self.samples)))
         return self.samples[s:e]
+
+    @property
+    def gained_samples(self) -> np.ndarray:
+        """Trimmed samples scaled by the editor gain (NOT clipped).
+
+        Left raw (may exceed ±1.0) so peak/clip reporting is accurate; the
+        export path clips to [-1, 1] before int16 conversion.
+        """
+        return self.trimmed_samples * self.gain
+
+    def peak(self) -> float:
+        """Max absolute value of the gained trimmed region."""
+        gained = self.gained_samples
+        if gained.size == 0:
+            return 0.0
+        return float(np.max(np.abs(gained)))
+
+    def is_clipping(self) -> bool:
+        """True when any gained trimmed sample exceeds full scale (±1.0)."""
+        return self.peak() > 1.0
 
     @property
     def trimmed_duration(self) -> float:
@@ -351,6 +376,10 @@ class SoundboardBackend:
         # Recording enabled (persisted, starts with this state)
         self.recording_enabled: bool = True
 
+        # Master soundboard volume (0.0–1.0), stacks multiplicatively with the
+        # per-clip editor gain at playback time. Persisted in soundboard.json.
+        self.master_volume: float = 1.0
+
         # Load config
         self._load_config()
 
@@ -373,6 +402,8 @@ class SoundboardBackend:
                 data = json.load(f)
             self.recording_enabled = data.get("recording_enabled", True)
             self.delete_confirm_disabled = bool(data.get("delete_confirm_disabled", False))
+            self.master_volume = float(data.get("master_volume", 1.0))
+            self.master_volume = max(0.0, min(1.0, self.master_volume))
 
             pages: list[list[SoundSlot]] = []
             for page_data in data.get("pages", []):
@@ -412,6 +443,7 @@ class SoundboardBackend:
             "delete_confirm_disabled": self.delete_confirm_disabled,
             "tab_names": list(self.tab_names),
             "last_active_tab": self.last_active_tab,
+            "master_volume": self.master_volume,
             "pages": [],
         }
         for page in self.pages:
@@ -597,9 +629,11 @@ class SoundboardBackend:
             return
         self._reap()
         self.stop_playback(page, index)
+        master = max(0.0, min(1.0, self.master_volume))
         for target in self._get_playback_targets():
             try:
-                cmd = ["pw-play", slot.file_path, "--target", target]
+                cmd = ["pw-play", slot.file_path, "--target", target,
+                       "--volume", str(master)]
                 proc = subprocess.Popen(
                     cmd,
                     stdout=subprocess.DEVNULL,
@@ -724,11 +758,80 @@ class SoundboardBackend:
         clip.trim_start = max(0.0, min(trim_start, clip.duration))
         clip.trim_end = max(clip.trim_start, min(trim_end, clip.duration))
 
+    # ─── Editor Gain (clip level) ───
+
+    def set_clip_gain(self, gain: float):
+        """Set the editor gain on the current clip (clamped 0.0–2.0)."""
+        clip = self.get_current_clip()
+        if not clip:
+            return
+        clip.gain = max(0.0, min(2.0, float(gain)))
+
+    def get_clip_gain(self) -> float:
+        """Return the current clip's editor gain (1.0 if no clip)."""
+        clip = self.get_current_clip()
+        return float(clip.gain) if clip else 1.0
+
+    def normalize_clip(self) -> float:
+        """Set gain so the loudest trimmed peak lands at −1 dBFS.
+
+        Works both directions (boosts quiet clips, quietens hot clips).
+        Returns the applied gain. No-op (returns current gain) when there is
+        no clip or the trimmed peak is zero.
+        """
+        clip = self.get_current_clip()
+        if not clip:
+            return 1.0
+        # Peak measured at unity gain, independent of the current gain.
+        trimmed = clip.trimmed_samples
+        if trimmed.size == 0:
+            return self.get_clip_gain()
+        base_peak = float(np.max(np.abs(trimmed)))
+        if base_peak <= 0.0:
+            return self.get_clip_gain()
+        target = 10.0 ** (-1.0 / 20.0)  # −1 dBFS ≈ 0.8913
+        gain = target / base_peak
+        clip.gain = max(0.0, min(2.0, gain))
+        return clip.gain
+
+    def get_clip_clip_state(self) -> dict:
+        """Return gain/peak/clipping info for the current clip (gained region)."""
+        clip = self.get_current_clip()
+        if not clip:
+            return {"gain": 1.0, "peak": 0.0, "clipping": False, "peak_db": -999.0}
+        peak = clip.peak()
+        if peak > 0.0:
+            peak_db = 20.0 * float(np.log10(peak))
+        else:
+            peak_db = -999.0  # guarded −inf
+        return {
+            "gain": float(clip.gain),
+            "peak": peak,
+            "clipping": clip.is_clipping(),
+            "peak_db": peak_db,
+        }
+
+    # ─── Master Volume ───
+
+    def set_master_volume(self, v: float):
+        """Set the master soundboard volume (clamped 0.0–1.0) and persist it."""
+        self.master_volume = max(0.0, min(1.0, float(v)))
+        self._save_config()
+
+    def get_master_volume(self) -> float:
+        """Return the master soundboard volume (0.0–1.0)."""
+        return float(self.master_volume)
+
     def get_clip_info(self) -> dict:
         """Return info about the current clip for QML."""
         clip = self.get_current_clip()
         if not clip:
-            return {"available": False, "duration": 0, "channel": "", "trim_start": 0, "trim_end": 0}
+            return {
+                "available": False, "duration": 0, "channel": "",
+                "trim_start": 0, "trim_end": 0, "gain": 1.0,
+                "peak": 0.0, "clipping": False, "peak_db": -999.0,
+            }
+        state = self.get_clip_clip_state()
         return {
             "available": True,
             "duration": clip.duration,
@@ -736,13 +839,21 @@ class SoundboardBackend:
             "trim_start": clip.trim_start,
             "trim_end": clip.trim_end,
             "trimmed_duration": clip.trimmed_duration,
+            "gain": state["gain"],
+            "peak": state["peak"],
+            "clipping": state["clipping"],
+            "peak_db": state["peak_db"],
         }
 
     def _export_clip_wav(self, clip: AudioClip, output_path: str) -> bool:
-        """Export an AudioClip to a WAV file (trimmed to clip.trim_start..trim_end)."""
+        """Export an AudioClip to a WAV file (trimmed + gained, clipped to ±1).
+
+        Applies the editor gain then hard-clips to [-1, 1] before int16
+        conversion, so both the preview and the published MP3 carry the gain.
+        """
         try:
-            samples = clip.trimmed_samples
-            # Convert float32 to int16
+            samples = clip.gained_samples
+            # Convert float32 to int16 (clip boosted samples to full scale)
             int_samples = (samples * 32767).clip(-32768, 32767).astype(np.int16)
             with wave.open(output_path, "w") as wf:
                 wf.setnchannels(samples.shape[1] if samples.ndim == 2 else 1)
@@ -764,7 +875,11 @@ class SoundboardBackend:
         if not self._export_clip_wav(clip, tmp_path):
             return False
         self._clip_procs = []
-        for target in self._get_playback_targets():
+        # Preview must go to the gaming mix ONLY — never Stream, never Mic.
+        # Deliberately bypass _get_playback_targets() (which dual-routes to
+        # gaming + stream). Preview carries the clip gain baked into the WAV;
+        # it is intentionally independent of the master soundboard volume.
+        for target in ["pulseforge_gaming"]:
             try:
                 cmd = ["pw-play", tmp_path, "--target", target]
                 proc = subprocess.Popen(

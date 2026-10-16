@@ -1732,6 +1732,38 @@ class PulseForgeBridge(QObject):
         """Discard the current clip."""
         self._soundboard.clear_clip()
 
+    @Slot(float)
+    def setClipGain(self, gain: float):
+        """Set the editor gain on the current clip (clamped 0.0–2.0)."""
+        self._soundboard.set_clip_gain(gain)
+
+    @Slot(result=float)
+    def getClipGain(self):
+        """Return the current clip's editor gain."""
+        return self._soundboard.get_clip_gain()
+
+    @Slot(result=float)
+    def normalizeClip(self):
+        """Normalize the current clip to −1 dBFS; returns the applied gain."""
+        gain = self._soundboard.normalize_clip()
+        self.statusMessage.emit(f"Normalized: {gain * 100:.0f}%")
+        return gain
+
+    @Slot(result='QVariant')
+    def getClipClipState(self):
+        """Return {gain, peak, clipping, peak_db} for the current clip."""
+        return self._soundboard.get_clip_clip_state()
+
+    @Slot(result=float)
+    def getSoundboardMasterVolume(self):
+        """Return the master soundboard volume (0.0–1.0)."""
+        return self._soundboard.get_master_volume()
+
+    @Slot(float)
+    def setSoundboardMasterVolume(self, v: float):
+        """Set the master soundboard volume (0.0–1.0) and persist it."""
+        self._soundboard.set_master_volume(v)
+
     @Slot(str, result='QVariant')
     def resolvePublishName(self, custom_name: str):
         """Return the resolved MP3 name + collision info before saving.
