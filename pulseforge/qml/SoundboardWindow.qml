@@ -55,12 +55,22 @@ Window {
     property string outputTarget: "pulseforge_gaming"
     property bool assignMode: false  // after publish, next slot click assigns
     property string publishedName: ""
+    property string clipSource: ""  // source file of the loaded clip ('' = capture)
 
     // In-app name-collision dialog state
     property bool showCollisionDialog: false
     property string collisionName: ""
     property string collisionSuggestionStem: ""
     property string _pendingPublishName: ""
+
+    // In-app overwrite-confirm dialog state
+    property bool showOverwriteDialog: false
+
+    function _basename(path) {
+        if (!path) return ""
+        var parts = path.split("/")
+        return parts[parts.length - 1]
+    }
 
     Component.onCompleted: {
         loadTabs()
@@ -116,6 +126,24 @@ Window {
         var name = overwrite ? _pendingPublishName : collisionNameInput.text
         showCollisionDialog = false
         doPublish(name, overwrite)
+    }
+
+    // View an assigned slot's file in the editor (pencil button)
+    function openSlotInEditor(page, index) {
+        if (typeof PulseForge === "undefined") return
+        if (PulseForge.openSoundFileInEditor(page, index)) {
+            loadClipInfo()
+            editorMode = true
+        }
+    }
+
+    // ─── Overwrite the loaded file in place ───
+    function doOverwrite() {
+        showOverwriteDialog = false
+        if (PulseForge.overwriteSourceFile()) {
+            loadClipInfo()
+            loadSoundboard()
+        }
     }
 
     // Listen for soundboard changes from backend
@@ -243,6 +271,7 @@ Window {
         trimEnd = info.trim_end || 0
         clipGain = info.gain !== undefined ? info.gain : 1.0
         clipClipping = info.clipping === true
+        clipSource = PulseForge.getCurrentClipSource()
         if (hasClip) {
             clipWaveform = PulseForge.getClipWaveform()
             clipEditorCanvas.requestPaint()
@@ -802,6 +831,38 @@ Window {
                                 }
                             }
 
+                            // Pencil button (bottom-right corner, only for assigned slots)
+                            Rectangle {
+                                visible: isAssigned && !assignMode
+                                anchors.bottom: parent.bottom
+                                anchors.right: parent.right
+                                anchors.bottomMargin: 2
+                                anchors.rightMargin: 2
+                                width: 16
+                                height: 16
+                                radius: 8
+                                color: pencilMA.containsMouse ? sbWindow.accentDim : "#1a1a24"
+                                border.width: 1
+                                border.color: pencilMA.containsMouse ? sbWindow.accent : "#333340"
+                                z: 10
+
+                                Text {
+                                    anchors.centerIn: parent
+                                    text: "✎"
+                                    font.pixelSize: 9
+                                    font.bold: true
+                                    color: pencilMA.containsMouse ? "white" : "#7a7a88"
+                                }
+
+                                MouseArea {
+                                    id: pencilMA
+                                    anchors.fill: parent
+                                    hoverEnabled: true
+                                    cursorShape: Qt.PointingHandCursor
+                                    onClicked: sbWindow.openSlotInEditor(sbWindow.currentPage, index)
+                                }
+                            }
+
                             ColumnLayout {
                                 anchors.fill: parent
                                 anchors.margins: 8
@@ -1154,6 +1215,16 @@ Window {
                             font.pixelSize: 12
                             font.bold: true
                             color: sbWindow.textDim
+                        }
+
+                        // Source-file badge (only when editing a loaded file)
+                        Text {
+                            text: "Source: " + sbWindow._basename(sbWindow.clipSource)
+                            visible: sbWindow.clipSource !== ""
+                            font.pixelSize: 10
+                            color: sbWindow.accent
+                            elide: Text.ElideRight
+                            Layout.maximumWidth: 200
                         }
 
                         Item { Layout.fillWidth: true }
@@ -1598,6 +1669,34 @@ Window {
                             }
                         }
 
+                        // Overwrite the loaded source file in place (only when a
+                        // file is loaded, not for a fresh channel capture)
+                        Button {
+                            id: overwriteBtn
+                            text: "Overwrite"
+                            visible: sbWindow.clipSource !== ""
+                            enabled: hasClip
+                            height: 30
+                            contentItem: Text {
+                                text: parent.text
+                                font.pixelSize: 11
+                                font.bold: true
+                                color: parent.enabled ? "#e08080" : sbWindow.textDim
+                                anchors.fill: parent
+                                horizontalAlignment: Text.AlignHCenter
+                                verticalAlignment: Text.AlignVCenter
+                            }
+                            background: Rectangle {
+                                color: "#1a1010"
+                                border.color: parent.enabled ? "#7a3030" : sbWindow.borderColor
+                                border.width: 1
+                                radius: 5
+                                implicitHeight: 30
+                                implicitWidth: 80
+                            }
+                            onClicked: sbWindow.showOverwriteDialog = true
+                        }
+
                         Button {
                             text: "Discard"
                             enabled: hasClip
@@ -1910,6 +2009,106 @@ Window {
                             implicitWidth: 80
                         }
                         onClicked: sbWindow.confirmDeleteTab()
+                    }
+                }
+            }
+        }
+    }
+
+    // ─── In-app overwrite-confirm dialog (no system popups) ───
+    Rectangle {
+        id: overwriteOverlay
+        anchors.fill: parent
+        color: "#cc000000"
+        visible: sbWindow.showOverwriteDialog
+        z: 1001
+
+        MouseArea { anchors.fill: parent }  // block interaction with the window behind
+
+        Rectangle {
+            width: Math.min(420, overwriteOverlay.width - 40)
+            height: overwriteColumn.implicitHeight + 36
+            anchors.centerIn: parent
+            radius: 10
+            color: sbWindow.bgCard
+            border.color: "#7a3030"
+            border.width: 1
+
+            ColumnLayout {
+                id: overwriteColumn
+                anchors.fill: parent
+                anchors.margins: 18
+                spacing: 10
+
+                Text {
+                    text: "✎ Overwrite file?"
+                    font.pixelSize: 14
+                    font.bold: true
+                    color: "#e08080"
+                    Layout.fillWidth: true
+                }
+                Text {
+                    text: "This will replace \"" + sbWindow._basename(sbWindow.clipSource) + "\" on disk with the trimmed clip."
+                    font.pixelSize: 11
+                    color: sbWindow.textColor
+                    wrapMode: Text.WordWrap
+                    Layout.fillWidth: true
+                }
+                Text {
+                    text: "Every soundboard slot using this file will change. This cannot be undone."
+                    font.pixelSize: 10
+                    color: sbWindow.textDim
+                    wrapMode: Text.WordWrap
+                    Layout.fillWidth: true
+                }
+
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: 8
+                    Item { Layout.fillWidth: true }
+                    Button {
+                        text: "Cancel"
+                        height: 30
+                        contentItem: Text {
+                            text: parent.text
+                            font.pixelSize: 11
+                            color: sbWindow.textColor
+                            anchors.fill: parent
+                            horizontalAlignment: Text.AlignHCenter
+                            verticalAlignment: Text.AlignVCenter
+                        }
+                        background: Rectangle {
+                            color: sbWindow.bgDark
+                            border.color: sbWindow.borderColor
+                            border.width: 1
+                            radius: 5
+                            implicitHeight: 30
+                            implicitWidth: 70
+                        }
+                        onClicked: sbWindow.showOverwriteDialog = false
+                    }
+                    Button {
+                        id: overwriteConfirmBtn
+                        text: "Overwrite"
+                        height: 30
+                        contentItem: Text {
+                            text: parent.text
+                            font.pixelSize: 11
+                            font.bold: true
+                            color: "#e08080"
+                            anchors.fill: parent
+                            horizontalAlignment: Text.AlignHCenter
+                            verticalAlignment: Text.AlignVCenter
+                        }
+                        background: Rectangle {
+                            color: "#1a1010"
+                            border.color: "#7a3030"
+                            border.width: 1
+                            radius: 5
+                            implicitHeight: 30
+                            implicitWidth: 90
+                        }
+                        onClicked: sbWindow.doOverwrite()
                     }
                 }
             }
