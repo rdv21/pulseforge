@@ -311,7 +311,7 @@ class SoundboardBackend:
     """Main soundboard controller — manages slots, playback, and recording.
 
     Manages:
-      - 3 pages × 3x3 grid of sound slots (27 total)
+      - N tabs × 3x3 grid of sound slots (min 3 tabs, dynamic beyond that)
       - Sound file playback via pw-play (dual-output to main mix + stream)
       - Per-channel ring buffer recording (game, chat, media, aux, mic)
         — ALL channels record constantly, always-on
@@ -323,11 +323,14 @@ class SoundboardBackend:
         self._config_dir.mkdir(parents=True, exist_ok=True)
         self._config_file = self._config_dir / "soundboard.json"
 
-        # 3 pages × 9 slots
+        # N tabs × 9 slots (3x3 per tab). Minimum 3 tabs; grown by add_tab().
         self.pages: list[list[SoundSlot]] = [
-            [SoundSlot() for _ in range(9)] for _ in range(3)
+            [SoundSlot() for _ in range(self.SLOTS_PER_TAB)] for _ in range(self.MIN_TABS)
         ]
+        self.tab_names: list[str] = [f"Tab {i + 1}" for i in range(self.MIN_TABS)]
         self.current_page = 0
+        self.last_active_tab = 0
+        self.delete_confirm_disabled = False
 
         # Output target for soundboard playback (default: main mix)
         self.output_target: str = "pulseforge_gaming"
@@ -351,29 +354,66 @@ class SoundboardBackend:
         # Load config
         self._load_config()
 
+    # ─── Tab model constants ───
+    MIN_TABS = 3
+    SLOTS_PER_TAB = 9
+    MAX_TAB_NAME_LEN = 24
+
     def _load_config(self):
-        """Load soundboard config from JSON."""
+        """Load soundboard config from JSON.
+
+        Backward compatible: an old config with a bare `pages` array (3 pages,
+        no `tab_names`) loads as Tab 1 / Tab 2 / Tab 3 with all sounds intact.
+        The number of pages is no longer capped at 3.
+        """
         if not self._config_file.exists():
             return
         try:
             with open(self._config_file) as f:
                 data = json.load(f)
             self.recording_enabled = data.get("recording_enabled", True)
-            for page_idx, page_data in enumerate(data.get("pages", [])):
-                if page_idx >= 3:
-                    break
+            self.delete_confirm_disabled = bool(data.get("delete_confirm_disabled", False))
+
+            pages: list[list[SoundSlot]] = []
+            for page_data in data.get("pages", []):
+                slots = [SoundSlot() for _ in range(self.SLOTS_PER_TAB)]
                 for slot_idx, slot_data in enumerate(page_data.get("slots", [])):
-                    if slot_idx >= 9:
+                    if slot_idx >= self.SLOTS_PER_TAB:
                         break
-                    self.pages[page_idx][slot_idx].file_path = slot_data.get("file_path", "")
-                    self.pages[page_idx][slot_idx].name = slot_data.get("name", "")
-                    self.pages[page_idx][slot_idx].volume = slot_data.get("volume", 1.0)
+                    slots[slot_idx].file_path = slot_data.get("file_path", "")
+                    slots[slot_idx].name = slot_data.get("name", "")
+                    slots[slot_idx].volume = slot_data.get("volume", 1.0)
+                pages.append(slots)
+            while len(pages) < self.MIN_TABS:
+                pages.append([SoundSlot() for _ in range(self.SLOTS_PER_TAB)])
+            self.pages = pages
+
+            saved_names = data.get("tab_names", [])
+            self.tab_names = []
+            for idx in range(len(self.pages)):
+                name = ""
+                if idx < len(saved_names) and isinstance(saved_names[idx], str):
+                    name = saved_names[idx].strip()
+                self.tab_names.append(name or f"Tab {idx + 1}")
+
+            try:
+                last = int(data.get("last_active_tab", 0))
+            except (TypeError, ValueError):
+                last = 0
+            self.last_active_tab = max(0, min(last, len(self.pages) - 1))
+            self.current_page = self.last_active_tab
         except Exception as e:
             print(f"  Soundboard: config load error: {e}")
 
     def _save_config(self):
         """Save soundboard config to JSON."""
-        data = {"recording_enabled": self.recording_enabled, "pages": []}
+        data = {
+            "recording_enabled": self.recording_enabled,
+            "delete_confirm_disabled": self.delete_confirm_disabled,
+            "tab_names": list(self.tab_names),
+            "last_active_tab": self.last_active_tab,
+            "pages": [],
+        }
         for page in self.pages:
             page_data = {"slots": []}
             for slot in page:
@@ -389,8 +429,118 @@ class SoundboardBackend:
         except Exception as e:
             print(f"  Soundboard: config save error: {e}")
 
+    # ─── Tab model ───
+
+    def _next_free_tab_name(self) -> str:
+        """First unused auto name of the form 'Tab N'."""
+        n = 1
+        while f"Tab {n}" in self.tab_names:
+            n += 1
+        return f"Tab {n}"
+
+    def _dedupe_tab_name(self, base: str, exclude_index: int = -1) -> str:
+        """Return base, or 'base (2)', 'base (3)', ... if base is already used.
+
+        Trims the base as needed so the de-duplicated result stays within
+        MAX_TAB_NAME_LEN characters.
+        """
+        def taken(candidate: str) -> bool:
+            for i, existing in enumerate(self.tab_names):
+                if i != exclude_index and existing == candidate:
+                    return True
+            return False
+
+        if not taken(base):
+            return base
+        n = 2
+        while True:
+            suffix = f" ({n})"
+            candidate = base[: max(1, self.MAX_TAB_NAME_LEN - len(suffix))] + suffix
+            if not taken(candidate):
+                return candidate
+            n += 1
+
+    def add_tab(self) -> int:
+        """Append a new empty tab (auto-named) and return its index.
+
+        No backend cap — the UI enforces its own 16-tab display limit.
+        """
+        self._reap()
+        self.pages.append([SoundSlot() for _ in range(self.SLOTS_PER_TAB)])
+        self.tab_names.append(self._next_free_tab_name())
+        self._save_config()
+        return len(self.pages) - 1
+
+    def delete_tab(self, index: int) -> bool:
+        """Delete a tab, unbinding its slots.
+
+        Refuses when only MIN_TABS remain, and refuses to delete the active
+        (last active) tab. MP3 files on disk are never touched. Any playback
+        belonging to the tab is stopped first.
+        """
+        if not (0 <= index < len(self.pages)):
+            return False
+        if len(self.pages) <= self.MIN_TABS:
+            return False
+        if index == self.last_active_tab:
+            return False
+        for slot_idx in range(self.SLOTS_PER_TAB):
+            self.stop_playback(index, slot_idx)
+        del self.pages[index]
+        del self.tab_names[index]
+        if self.last_active_tab > index:
+            self.last_active_tab -= 1
+        self.current_page = self.last_active_tab
+        self._save_config()
+        return True
+
+    def rename_tab(self, index: int, name: str) -> str:
+        """Rename a tab. Returns the final (de-duplicated) name.
+
+        Empty input falls back to 'Tab <n>'. Names are capped at
+        MAX_TAB_NAME_LEN and silently de-duplicated.
+        """
+        if not (0 <= index < len(self.pages)):
+            return ""
+        clean = (name or "").strip()[: self.MAX_TAB_NAME_LEN]
+        if not clean:
+            clean = f"Tab {index + 1}"
+        final = self._dedupe_tab_name(clean, exclude_index=index)
+        self.tab_names[index] = final
+        self._save_config()
+        return final
+
+    def get_tab_names(self) -> list:
+        return list(self.tab_names)
+
+    def get_tab_count(self) -> int:
+        return len(self.pages)
+
+    def set_last_active_tab(self, index: int):
+        if 0 <= index < len(self.pages):
+            self.last_active_tab = index
+            self.current_page = index
+            self._save_config()
+
+    def get_last_active_tab(self) -> int:
+        if 0 <= self.last_active_tab < len(self.pages):
+            return self.last_active_tab
+        return 0
+
+    def tab_has_sounds(self, index: int) -> bool:
+        if not (0 <= index < len(self.pages)):
+            return False
+        return any(slot.file_path for slot in self.pages[index])
+
+    def get_delete_confirm_disabled(self) -> bool:
+        return self.delete_confirm_disabled
+
+    def set_delete_confirm_disabled(self, disabled: bool):
+        self.delete_confirm_disabled = bool(disabled)
+        self._save_config()
+
     def get_slot(self, page: int, index: int) -> Optional[SoundSlot]:
-        if 0 <= page < 3 and 0 <= index < 9:
+        if 0 <= page < len(self.pages) and 0 <= index < self.SLOTS_PER_TAB:
             return self.pages[page][index]
         return None
 
@@ -829,8 +979,8 @@ class SoundboardBackend:
 
     def cleanup(self):
         """Stop all playback and recording."""
-        for page in range(3):
-            for i in range(9):
+        for page in range(len(self.pages)):
+            for i in range(self.SLOTS_PER_TAB):
                 self.stop_playback(page, i)
         self.stop_clip_preview()
         self.stop_all_recording()

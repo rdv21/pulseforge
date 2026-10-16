@@ -53,6 +53,7 @@ class PulseForgeBridge(QObject):
     statusMessage = Signal(str, arguments=['message'])  # toast/status bar
     errorOccurred = Signal(str, arguments=['message'])  # error toast
     soundboardChanged = Signal(int, arguments=['page'])  # grid slots changed, reload page
+    soundboardTabsChanged = Signal()  # tab list/count/names changed, reload tab strip
     mixerStateChanged = Signal(str, arguments=['channel'])  # mute/stream toggled
     micStateChanged = Signal()  # mic mute/monitor/stream toggled
 
@@ -1526,6 +1527,64 @@ class PulseForgeBridge(QObject):
                 "volume": slot.volume if slot else 1.0,
             })
         return result
+
+    @Slot(result='QVariant')
+    def getSoundboardTabNames(self):
+        """Return the list of soundboard tab names."""
+        return self._soundboard.get_tab_names()
+
+    @Slot(result=int)
+    def getSoundboardTabCount(self):
+        """Return the number of soundboard tabs."""
+        return self._soundboard.get_tab_count()
+
+    @Slot(result=int)
+    def addSoundboardTab(self):
+        """Append a new soundboard tab; returns its index."""
+        index = self._soundboard.add_tab()
+        self.soundboardTabsChanged.emit()
+        return index
+
+    @Slot(int, result=bool)
+    def deleteSoundboardTab(self, index: int):
+        """Delete a soundboard tab (unbinds its slots; never touches files)."""
+        ok = self._soundboard.delete_tab(index)
+        if ok:
+            self.soundboardTabsChanged.emit()
+            self.soundboardChanged.emit(self._soundboard.get_last_active_tab())
+        return ok
+
+    @Slot(int, str, result=str)
+    def renameSoundboardTab(self, index: int, name: str):
+        """Rename a soundboard tab; returns the final (de-duplicated) name."""
+        final = self._soundboard.rename_tab(index, name)
+        self.soundboardTabsChanged.emit()
+        return final
+
+    @Slot(int, result=bool)
+    def soundboardTabHasSounds(self, index: int):
+        """Return whether any slot in the tab has a bound sound file."""
+        return self._soundboard.tab_has_sounds(index)
+
+    @Slot(result=int)
+    def getLastActiveSoundboardTab(self):
+        """Return the remembered last active tab index."""
+        return self._soundboard.get_last_active_tab()
+
+    @Slot(int)
+    def setLastActiveSoundboardTab(self, index: int):
+        """Remember the active tab index (persisted)."""
+        self._soundboard.set_last_active_tab(index)
+
+    @Slot(result=bool)
+    def getSoundboardDeleteConfirmDisabled(self):
+        """Return the persisted 'don't ask again' flag for tab deletion."""
+        return self._soundboard.get_delete_confirm_disabled()
+
+    @Slot(bool)
+    def setSoundboardDeleteConfirmDisabled(self, disabled: bool):
+        """Persist the 'don't ask again' flag for tab deletion."""
+        self._soundboard.set_delete_confirm_disabled(disabled)
 
     @Slot(int, int, str, str)
     def assignSound(self, page: int, index: int, file_path: str, name: str):

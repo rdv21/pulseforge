@@ -28,6 +28,15 @@ Window {
     readonly property color publishGold: "#d4a017"
 
     property int currentPage: 0
+    // Tab strip model (names are parallel to the backend's pages)
+    property var tabNames: []
+    property int tabCount: 0
+    property string activeTabName: ""
+    readonly property int tabChipWidth: 74
+    // Tab-delete confirmation overlay state
+    property bool showDeleteDialog: false
+    property int pendingDeleteIndex: -1
+    property string pendingDeleteLabel: ""
     property bool _loading: false
     property string selectedChannel: "game"  // for capture, not "record" toggle
     property var liveWaveform: []
@@ -49,6 +58,7 @@ Window {
     property string _pendingPublishName: ""
 
     Component.onCompleted: {
+        loadTabs()
         loadSoundboard()
         if (typeof PulseForge !== "undefined") {
             outputTarget = PulseForge.getSoundboardOutput()
@@ -107,6 +117,9 @@ Window {
         function onSoundboardChanged(page) {
             if (page === sbWindow.currentPage) loadSoundboard()
         }
+        function onSoundboardTabsChanged() {
+            sbWindow.loadTabs()
+        }
     }
 
     function loadSoundboard() {
@@ -122,6 +135,96 @@ Window {
             }
         }
         _loading = false
+    }
+
+    // ─── Tab strip helpers ───
+    function loadTabs() {
+        if (typeof PulseForge === "undefined") return
+        tabNames = PulseForge.getSoundboardTabNames()
+        tabCount = tabNames.length
+        var last = PulseForge.getLastActiveSoundboardTab()
+        if (last >= 0 && last < tabCount) currentPage = last
+        else if (currentPage >= tabCount) currentPage = Math.max(0, tabCount - 1)
+        activeTabName = currentPage < tabCount ? tabNames[currentPage] : ""
+        if (tabNameField) {
+            tabNameField._renameIndex = currentPage
+            tabNameField._renameOriginal = activeTabName
+            tabNameField.text = activeTabName
+        }
+        if (tabFlick) scrollTabIntoView(currentPage)
+    }
+
+    function selectTab(index) {
+        if (index < 0 || index >= tabCount) return
+        if (tabNameField && tabNameField.activeFocus) commitTabName()
+        activeTabName = index < tabCount ? tabNames[index] : ""
+        currentPage = index
+        if (typeof PulseForge !== "undefined") PulseForge.setLastActiveSoundboardTab(index)
+        loadSoundboard()
+        scrollTabIntoView(index)
+    }
+
+    function scrollTabIntoView(index) {
+        if (!tabFlick) return
+        var step = tabChipWidth + tabRow.spacing
+        var x = index * step
+        var maxX = Math.max(0, tabFlick.contentWidth - tabFlick.width)
+        if (x < tabFlick.contentX) tabFlick.contentX = Math.min(x, maxX)
+        else if (x + tabChipWidth > tabFlick.contentX + tabFlick.width)
+            tabFlick.contentX = Math.min(x + tabChipWidth - tabFlick.width, maxX)
+    }
+
+    function addTab() {
+        if (typeof PulseForge === "undefined") return
+        var idx = PulseForge.addSoundboardTab()
+        loadTabs()
+        selectTab(idx)
+        scrollTabIntoView(idx)
+    }
+
+    function requestDeleteTab(index) {
+        if (typeof PulseForge === "undefined") return
+        if (index === currentPage) return          // active tab is protected
+        if (tabCount <= 3) return                  // never fewer than 3 tabs
+        if (!PulseForge.soundboardTabHasSounds(index)
+                || PulseForge.getSoundboardDeleteConfirmDisabled()) {
+            performDeleteTab(index)                // empty tab deletes silently
+        } else {
+            pendingDeleteIndex = index
+            pendingDeleteLabel = index < tabNames.length ? tabNames[index] : ("Tab " + (index + 1))
+            deleteDontAskChk.checked = PulseForge.getSoundboardDeleteConfirmDisabled()
+            showDeleteDialog = true
+        }
+    }
+
+    function confirmDeleteTab() {
+        var idx = pendingDeleteIndex
+        showDeleteDialog = false
+        pendingDeleteIndex = -1
+        performDeleteTab(idx)
+    }
+
+    // Only unbinds slots — MP3 files on disk are never touched.
+    function performDeleteTab(index) {
+        if (index < 0 || typeof PulseForge === "undefined") return
+        if (!PulseForge.deleteSoundboardTab(index)) return
+        loadTabs()
+        selectTab(Math.min(index, tabCount - 1))
+    }
+
+    function commitTabName() {
+        if (typeof PulseForge === "undefined" || !tabNameField) return
+        var idx = tabNameField._renameIndex
+        if (idx < 0 || idx >= tabNames.length) return
+        var typed = tabNameField.text
+        if (typed === tabNameField._renameOriginal) return   // nothing changed
+        var finalName = PulseForge.renameSoundboardTab(idx, typed)
+        tabNames = PulseForge.getSoundboardTabNames()
+        tabNameField._renameOriginal = finalName
+        if (idx === currentPage) {
+            activeTabName = finalName
+            tabNameField.text = finalName
+        }
     }
 
     function loadClipInfo() {
@@ -305,35 +408,272 @@ Window {
                 }
             }
 
-            // ─── Page tabs ───
+            // ─── Tabs (scrollable strip) ───
             RowLayout {
                 Layout.fillWidth: true
                 spacing: 4
 
-                Repeater {
-                    model: 3
-                    Rectangle {
-                        Layout.fillWidth: true
-                        height: 28
-                        radius: 5
-                        color: sbWindow.currentPage === index ? sbWindow.accent : sbWindow.bgCard
-                        border.width: 1
-                        border.color: sbWindow.currentPage === index ? sbWindow.accent : sbWindow.borderColor
+                // Left arrow
+                Rectangle {
+                    width: 20
+                    height: 28
+                    radius: 4
+                    color: tabLeftMA.containsMouse ? sbWindow.bgCard : sbWindow.bgDark
+                    border.width: 1
+                    border.color: sbWindow.borderColor
+                    opacity: tabFlick.contentX > 0 ? 1.0 : 0.35
 
-                        Text {
-                            anchors.centerIn: parent
-                            text: "Page " + (index + 1)
-                            font.pixelSize: 11
-                            font.bold: sbWindow.currentPage === index
-                            color: sbWindow.currentPage === index ? "white" : sbWindow.textDim
+                    Text {
+                        anchors.centerIn: parent
+                        text: "‹"
+                        font.pixelSize: 14
+                        font.bold: true
+                        color: sbWindow.textDim
+                    }
+                    MouseArea {
+                        id: tabLeftMA
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: tabFlick.contentX = Math.max(
+                            0, tabFlick.contentX - (sbWindow.tabChipWidth + tabRow.spacing))
+                    }
+                }
+
+                // Scrollable chip row with faded edges
+                Rectangle {
+                    Layout.fillWidth: true
+                    Layout.preferredHeight: 28
+                    color: "transparent"
+                    clip: true
+
+                    Flickable {
+                        id: tabFlick
+                        anchors.fill: parent
+                        contentWidth: tabRow.implicitWidth
+                        contentHeight: height
+                        boundsBehavior: Flickable.StopAtBounds
+                        flickableDirection: Flickable.HorizontalFlick
+                        pixelAligned: true
+                        clip: true
+                        ScrollBar.horizontal: ScrollBar {
+                            id: tabScrollBar
+                            policy: ScrollBar.AsNeeded
+                            height: 3
+                            anchors.bottom: parent.bottom
                         }
 
-                        MouseArea {
-                            anchors.fill: parent
-                            cursorShape: Qt.PointingHandCursor
-                            onClicked: { sbWindow.currentPage = index; loadSoundboard() }
+                        Row {
+                            id: tabRow
+                            spacing: 4
+
+                            Repeater {
+                                id: tabRepeater
+                                model: sbWindow.tabNames
+
+                                Rectangle {
+                                    id: tabChip
+                                    width: sbWindow.tabChipWidth
+                                    height: 28
+                                    radius: 5
+                                    color: sbWindow.currentPage === index ? sbWindow.accent : sbWindow.bgCard
+                                    border.width: 1
+                                    border.color: sbWindow.currentPage === index ? sbWindow.accent : sbWindow.borderColor
+
+                                    property bool _hovered: tabChipMA.containsMouse || tabXMA.containsMouse
+                                    // X is hidden on the active tab and when only 3 tabs remain
+                                    property bool _canDelete: sbWindow.tabCount > 3
+                                                            && sbWindow.currentPage !== index
+
+                                    Text {
+                                        anchors.left: parent.left
+                                        anchors.right: parent.right
+                                        anchors.leftMargin: 6
+                                        anchors.rightMargin: tabChip._canDelete ? 15 : 6
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        text: modelData
+                                        font.pixelSize: 11
+                                        font.bold: sbWindow.currentPage === index
+                                        color: sbWindow.currentPage === index ? "white" : sbWindow.textDim
+                                        elide: Text.ElideRight
+                                        horizontalAlignment: Text.AlignHCenter
+                                    }
+
+                                    MouseArea {
+                                        id: tabChipMA
+                                        anchors.fill: parent
+                                        hoverEnabled: true
+                                        cursorShape: Qt.PointingHandCursor
+                                        onClicked: sbWindow.selectTab(index)
+                                    }
+
+                                    // X — hover-reveal, hidden on active tab / at 3 tabs
+                                    Rectangle {
+                                        visible: tabChip._canDelete && tabChip._hovered
+                                        anchors.top: parent.top
+                                        anchors.right: parent.right
+                                        anchors.topMargin: 2
+                                        anchors.rightMargin: 2
+                                        width: 14
+                                        height: 14
+                                        radius: 7
+                                        color: tabXMA.containsMouse ? "#aa3333" : "#1a1a24"
+                                        border.width: 1
+                                        border.color: tabXMA.containsMouse ? "#ff4444" : "#333340"
+                                        z: 10
+
+                                        Text {
+                                            anchors.centerIn: parent
+                                            text: "✕"
+                                            font.pixelSize: 8
+                                            font.bold: true
+                                            color: tabXMA.containsMouse ? "white" : "#7a7a88"
+                                        }
+                                        MouseArea {
+                                            id: tabXMA
+                                            anchors.fill: parent
+                                            hoverEnabled: true
+                                            cursorShape: Qt.PointingHandCursor
+                                            onClicked: sbWindow.requestDeleteTab(index)
+                                        }
+                                    }
+                                }
+                            }
+
+                            // "+" — at the end of the list; hidden at 16 tabs
+                            Rectangle {
+                                width: 28
+                                height: 28
+                                radius: 5
+                                visible: sbWindow.tabCount < 16
+                                color: addMA.containsMouse ? sbWindow.bgCard : sbWindow.bgDark
+                                border.width: 1
+                                border.color: sbWindow.borderColor
+
+                                Text {
+                                    anchors.centerIn: parent
+                                    text: "+"
+                                    font.pixelSize: 15
+                                    font.bold: true
+                                    color: addMA.containsMouse ? sbWindow.accent : sbWindow.textDim
+                                }
+                                MouseArea {
+                                    id: addMA
+                                    anchors.fill: parent
+                                    hoverEnabled: true
+                                    cursorShape: Qt.PointingHandCursor
+                                    onClicked: sbWindow.addTab()
+                                }
+                            }
                         }
                     }
+
+                    // Faded edge gradients
+                    Rectangle {
+                        anchors.left: parent.left
+                        anchors.top: parent.top
+                        anchors.bottom: parent.bottom
+                        width: 14
+                        visible: tabFlick.contentX > 0
+                        gradient: Gradient {
+                            orientation: Gradient.Horizontal
+                            GradientStop { position: 0.0; color: sbWindow.bgDark }
+                            GradientStop { position: 1.0; color: "transparent" }
+                        }
+                    }
+                    Rectangle {
+                        anchors.right: parent.right
+                        anchors.top: parent.top
+                        anchors.bottom: parent.bottom
+                        width: 14
+                        visible: tabFlick.contentX < (tabFlick.contentWidth - tabFlick.width)
+                        gradient: Gradient {
+                            orientation: Gradient.Horizontal
+                            GradientStop { position: 0.0; color: "transparent" }
+                            GradientStop { position: 1.0; color: sbWindow.bgDark }
+                        }
+                    }
+                }
+
+                // Right arrow
+                Rectangle {
+                    width: 20
+                    height: 28
+                    radius: 4
+                    color: tabRightMA.containsMouse ? sbWindow.bgCard : sbWindow.bgDark
+                    border.width: 1
+                    border.color: sbWindow.borderColor
+                    opacity: tabFlick.contentX < (tabFlick.contentWidth - tabFlick.width) ? 1.0 : 0.35
+
+                    Text {
+                        anchors.centerIn: parent
+                        text: "›"
+                        font.pixelSize: 14
+                        font.bold: true
+                        color: sbWindow.textDim
+                    }
+                    MouseArea {
+                        id: tabRightMA
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: tabFlick.contentX = Math.min(
+                            Math.max(0, tabFlick.contentWidth - tabFlick.width),
+                            tabFlick.contentX + (sbWindow.tabChipWidth + tabRow.spacing))
+                    }
+                }
+            }
+
+            // ─── Rename label (directly above the 3x3 grid) ───
+            TextField {
+                id: tabNameField
+                Layout.fillWidth: true
+                height: 26
+                font.pixelSize: 11
+                color: sbWindow.textColor
+                placeholderText: "Tab name"
+                maximumLength: 24
+                selectByMouse: true
+                verticalAlignment: TextInput.AlignVCenter
+                placeholderTextColor: sbWindow.textDim
+
+                // Bookkeeping for commit-on-Enter / focus-out
+                property int _renameIndex: -1
+                property string _renameOriginal: ""
+
+                background: Rectangle {
+                    color: sbWindow.bgDark
+                    border.color: tabNameField.activeFocus ? sbWindow.accent : sbWindow.borderColor
+                    border.width: 1
+                    radius: 5
+                }
+
+                // Keep in sync with the active tab
+                Connections {
+                    target: sbWindow
+                    function onActiveTabNameChanged() {
+                        if (tabNameField.activeFocus) return
+                        tabNameField._renameIndex = sbWindow.currentPage
+                        tabNameField._renameOriginal = sbWindow.activeTabName
+                        tabNameField.text = sbWindow.activeTabName
+                    }
+                }
+
+                onActiveFocusChanged: {
+                    if (activeFocus) {
+                        _renameIndex = sbWindow.currentPage
+                        _renameOriginal = sbWindow.activeTabName
+                    } else {
+                        sbWindow.commitTabName()
+                    }
+                }
+                Keys.onReturnPressed: {
+                    sbWindow.commitTabName()
+                    focus = false
+                }
+                Keys.onEnterPressed: {
+                    sbWindow.commitTabName()
+                    focus = false
                 }
             }
 
@@ -1283,6 +1623,145 @@ Window {
                             implicitWidth: 90
                         }
                         onClicked: sbWindow.resolveCollision(false)
+                    }
+                }
+            }
+        }
+    }
+
+    // ─── In-app tab-delete confirmation (no system popups) ───
+    Rectangle {
+        id: deleteTabOverlay
+        anchors.fill: parent
+        color: "#cc000000"
+        visible: sbWindow.showDeleteDialog
+        z: 1000
+
+        MouseArea { anchors.fill: parent }  // block interaction with the window behind
+
+        Rectangle {
+            width: Math.min(420, deleteTabOverlay.width - 40)
+            height: deleteTabColumn.implicitHeight + 36
+            anchors.centerIn: parent
+            radius: 10
+            color: sbWindow.bgCard
+            border.color: sbWindow.recordRed
+            border.width: 1
+
+            ColumnLayout {
+                id: deleteTabColumn
+                anchors.fill: parent
+                anchors.margins: 18
+                spacing: 10
+
+                Text {
+                    text: "✕ Delete tab?"
+                    font.pixelSize: 14
+                    font.bold: true
+                    color: sbWindow.recordRed
+                    Layout.fillWidth: true
+                }
+                Text {
+                    text: "\"" + sbWindow.pendingDeleteLabel + "\" has sounds assigned to it."
+                    font.pixelSize: 11
+                    color: sbWindow.textColor
+                    wrapMode: Text.WordWrap
+                    Layout.fillWidth: true
+                }
+                Text {
+                    text: "Deleting the tab unbinds its slots. The sound files on disk are kept."
+                    font.pixelSize: 10
+                    color: sbWindow.textDim
+                    wrapMode: Text.WordWrap
+                    Layout.fillWidth: true
+                }
+
+                CheckBox {
+                    id: deleteDontAskChk
+                    text: "Don't ask again"
+                    font.pixelSize: 10
+                    Layout.fillWidth: true
+                    indicator: Rectangle {
+                        implicitWidth: 14
+                        implicitHeight: 14
+                        x: deleteDontAskChk.leftPadding
+                        y: deleteDontAskChk.topPadding + deleteDontAskChk.availableHeight / 2 - height / 2
+                        radius: 3
+                        color: deleteDontAskChk.checked ? sbWindow.accent : sbWindow.bgDark
+                        border.width: 1
+                        border.color: deleteDontAskChk.checked ? sbWindow.accent : sbWindow.borderColor
+                        Text {
+                            anchors.centerIn: parent
+                            text: "✓"
+                            font.pixelSize: 9
+                            font.bold: true
+                            color: "white"
+                            visible: deleteDontAskChk.checked
+                        }
+                    }
+                    contentItem: Text {
+                        text: deleteDontAskChk.text
+                        font.pixelSize: 10
+                        color: sbWindow.textDim
+                        leftPadding: deleteDontAskChk.indicator.width + 6
+                        verticalAlignment: Text.AlignVCenter
+                    }
+                    onToggled: {
+                        if (typeof PulseForge !== "undefined")
+                            PulseForge.setSoundboardDeleteConfirmDisabled(checked)
+                    }
+                }
+
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: 8
+                    Item { Layout.fillWidth: true }
+                    Button {
+                        text: "Cancel"
+                        height: 30
+                        contentItem: Text {
+                            text: parent.text
+                            font.pixelSize: 11
+                            color: sbWindow.textColor
+                            anchors.fill: parent
+                            horizontalAlignment: Text.AlignHCenter
+                            verticalAlignment: Text.AlignVCenter
+                        }
+                        background: Rectangle {
+                            color: sbWindow.bgDark
+                            border.color: sbWindow.borderColor
+                            border.width: 1
+                            radius: 5
+                            implicitHeight: 30
+                            implicitWidth: 70
+                        }
+                        onClicked: {
+                            sbWindow.showDeleteDialog = false
+                            sbWindow.pendingDeleteIndex = -1
+                        }
+                    }
+                    Button {
+                        id: deleteTabConfirmBtn
+                        text: "Delete"
+                        height: 30
+                        contentItem: Text {
+                            text: parent.text
+                            font.pixelSize: 11
+                            font.bold: true
+                            color: "#e08080"
+                            anchors.fill: parent
+                            horizontalAlignment: Text.AlignHCenter
+                            verticalAlignment: Text.AlignVCenter
+                        }
+                        background: Rectangle {
+                            color: "#1a1010"
+                            border.color: "#7a3030"
+                            border.width: 1
+                            radius: 5
+                            implicitHeight: 30
+                            implicitWidth: 80
+                        }
+                        onClicked: sbWindow.confirmDeleteTab()
                     }
                 }
             }
