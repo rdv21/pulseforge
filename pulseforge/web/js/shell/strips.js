@@ -51,7 +51,10 @@
   function sendWrite(f) {
     var st = stateFor(f);
     if (!st.channel) return;
-    var path = st.kind === "str" ? "/api/mixer/stream-volume" : "/api/mixer/volume";
+    var isMic = (st.channel === "mic");
+    var path = isMic
+      ? "/api/mic/volume"
+      : (st.kind === "str" ? "/api/mixer/stream-volume" : "/api/mixer/volume");
     var val = st.pending;
     st.sent = val;
     st.again = false;
@@ -62,7 +65,9 @@
       if (st.again) { st.again = false; sendWrite(f); }
     }
 
-    var res = post(path, { channel: st.channel, value: val });
+    /* mic routes take `volume`; mixer routes take {channel, value} */
+    var params = isMic ? { value: val } : { channel: st.channel, value: val };
+    var res = post(path, params);
     if (res && typeof res.then === "function") res.then(done, done);
     else done();
   }
@@ -255,7 +260,13 @@
       var s = b.closest(".strip");
       var ch = (s && s.dataset && s.dataset.ch) ? s.dataset.ch : null;
       if (!ch) return;
-      post(kind === "mute" ? "/api/mixer/mute" : "/api/mixer/stream", { channel: ch, on: on });
+      var isMic = (ch === "mic");
+      var path = isMic
+        ? (kind === "mute" ? "/api/mic/mute" : "/api/mic/stream")
+        : (kind === "mute" ? "/api/mixer/mute" : "/api/mixer/stream");
+      /* mic routes take on->muted/enabled only; mixer routes take {channel, on} */
+      var params = isMic ? { on: on } : { channel: ch, on: on };
+      post(path, params);
       toggleToast(ch, kind, on);
     });
   }
@@ -335,7 +346,10 @@
       var ch = (s && s.dataset && s.dataset.ch) ? s.dataset.ch : null;
       b.classList.toggle("on", muted);
       b.classList.toggle("r", muted);
-      if (ch) post("/api/mixer/mute", { channel: ch, on: muted });
+      if (ch) {
+        if (ch === "mic") post("/api/mic/mute", { on: muted });
+        else post("/api/mixer/mute", { channel: ch, on: muted });
+      }
     }
     var t = window.PF && window.PF.toasts;
     if (t && typeof t[muted ? "err" : "ok"] === "function") {

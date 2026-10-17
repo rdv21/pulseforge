@@ -42,7 +42,10 @@
     "/api/mixer/stream":            { on: "enabled" },
     /* C.4 — mic scalar routes whose real key is not `value` */
     "/api/mic/deepvqe/strength":    { value: "strength" },
-    "/api/mic/ambient_nr/level":    { value: "level" }
+    "/api/mic/ambient_nr/level":    { value: "level" },
+    /* C.5 — MIC strip: mic is NOT a mixer group; use the dedicated mic routes */
+    "/api/mic/volume":             { value: "volume" },
+    "/api/mic/stream":             { on: "enabled" }
   };
 
   /* Error surface: PF.shell.toasts.err -> PF.toasts.err -> no-op. */
