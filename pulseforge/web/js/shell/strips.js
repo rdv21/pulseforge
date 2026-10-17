@@ -1,0 +1,364 @@
+/* PulseForge shell — channel strips (P2-SHELL).
+   Owns the 6 strips the mock layer renders into #strips (SPEC 4.1): faders,
+   toggles, meters. The DOM contract is the demo/template markup (.fader[data-fader]
+   .fcol, .tbtn, .vbar[data-vu], .strip[data-ch]).
+
+   Writes (backend is truth; no optimistic UI, §11.6):
+     VOL fader    -> POST /api/mixer/volume          {channel,value}
+     STR fader    -> POST /api/mixer/stream-volume   {channel,value}
+     STR toggle   -> POST /api/mixer/stream          {channel,on}
+     MUTE toggle  -> POST /api/mixer/mute            {channel,on}
+   Semantic params only: PF.api is the single wire boundary and encodes the
+   backend's real keys (channel / volume / enabled / muted).
+
+   Faders THROTTLE >=40 ms (mixer/volume ~13.5 ms PipeWire write) and emit the
+   LAST value on drag-end. Meters are fed by PF.ws.start(onVu) (push-only).
+   fitMeters delegates to PF.view.fitMeters so the resting pixel geometry is
+   identical to the demo layer's.
+
+   Registers:  PF.shell.strips = { init, onVu, applyVu, setAllMuted, fitMeters,
+                                   THROTTLE_MS } */
+(function () {
+  "use strict";
+
+  var THROTTLE_MS = 40;    /* > mixer/volume's ~13.5 ms write cost */
+  var METER_MIN = 56;
+  var METER_MAX = 158;
+
+  var raf = (typeof window !== "undefined" && window.requestAnimationFrame)
+    ? window.requestAnimationFrame
+    : function (cb) { return setTimeout(function () { cb(Date.now()); }, 16); };
+
+  /* per-fader throttle state, keyed by the .fader element */
+  function stateFor(f) {
+    if (!f.__pfFader) {
+      f.__pfFader = {
+        timer: 0, pending: null, sent: null, last: 0,
+        channel: null, kind: "vol", inFlight: false, again: false
+      };
+    }
+    return f.__pfFader;
+  }
+
+  function post(path, params) {
+    var a = window.PF && window.PF.api;
+    if (a && typeof a.post === "function") {
+      try { return a.post(path, params); } catch (e) { return null; }
+    }
+    return null;
+  }
+
+  function sendWrite(f) {
+    var st = stateFor(f);
+    if (!st.channel) return;
+    var path = st.kind === "str" ? "/api/mixer/stream-volume" : "/api/mixer/volume";
+    var val = st.pending;
+    st.sent = val;
+    st.again = false;
+    st.inFlight = true;
+
+    function done() {
+      st.inFlight = false;
+      if (st.again) { st.again = false; sendWrite(f); }
+    }
+
+    var res = post(path, { channel: st.channel, value: val });
+    if (res && typeof res.then === "function") res.then(done, done);
+    else done();
+  }
+
+  /* Throttled write: at most one POST per THROTTLE_MS; the newest desired value
+     is what is sent (intermediate moves collapse to the last one). */
+  function enqueue(f, value) {
+    var st = stateFor(f);
+    st.pending = value;
+    if (st.inFlight) { st.again = true; return; }
+    var now = Date.now();
+    var elapsed = now - st.last;
+    if (elapsed >= THROTTLE_MS) {
+      st.last = now;
+      sendWrite(f);
+    } else if (!st.timer) {
+      st.timer = setTimeout(function () {
+        st.timer = 0;
+        st.last = Date.now();
+        sendWrite(f);
+      }, Math.max(0, THROTTLE_MS - elapsed));
+    }
+  }
+
+  /* Emit the final value on drag-end: flush the pending move unless it is
+     already the last value we sent. */
+  function flush(f) {
+    var st = stateFor(f);
+    if (st.timer) { clearTimeout(st.timer); st.timer = 0; }
+    if (st.pending == null || st.pending === st.sent) return;
+    if (st.inFlight) { st.again = true; return; }
+    st.last = 0;
+    sendWrite(f);
+  }
+
+  function channelOf(f) {
+    var s = f.closest ? f.closest(".strip") : null;
+    return (s && s.dataset && s.dataset.ch) ? s.dataset.ch : null;
+  }
+
+  function kindOf(f) {
+    var col = f.closest ? f.closest(".fcol") : null;
+    var lab = col ? col.querySelector(".fcLab") : null;
+    var text = lab ? lab.textContent.trim().toUpperCase() : "";
+    return (text === "STR" || text === "S") ? "str" : "vol";
+  }
+
+  /* Paint one fader: handle + fill + pct. Geometry matches the demo exactly. */
+  function setFader(f, v) {
+    v = Math.max(0, Math.min(1, v));
+    var h = f.querySelector(".fhand");
+    var fl = f.querySelector(".ffill");
+    var pct = v * 100;
+    if (h) h.style.bottom = pct + "%";
+    if (fl) fl.style.height = pct + "%";
+    f.dataset.val = String(v);
+    var col = f.closest(".fcol");
+    var p = col ? col.querySelector(".pct") : null;
+    if (p) p.textContent = Math.round(pct) + "%";
+  }
+
+  function disabled() {
+    var de = document.documentElement;
+    return !!(de && de.hasAttribute && de.hasAttribute("data-pf-no-bind"));
+  }
+
+  function bindFader(f) {
+    if (f.__pfBound) return;
+    f.__pfBound = true;
+    var st = stateFor(f);
+    st.channel = channelOf(f);
+    st.kind = kindOf(f);
+    setFader(f, parseFloat(f.dataset.val) || 0.8);
+    if (disabled()) return;
+
+    function valFrom(e) {
+      var r = f.getBoundingClientRect();
+      return 1 - ((e.clientY - r.top) / r.height);
+    }
+    var dragging = false;
+    f.addEventListener("pointerdown", function (e) {
+      dragging = true;
+      try { f.setPointerCapture(e.pointerId); } catch (x) {}
+      setFader(f, valFrom(e));
+      e.preventDefault();
+    });
+    f.addEventListener("pointermove", function (e) {
+      if (!dragging) return;
+      setFader(f, valFrom(e));
+      enqueue(f, Math.max(0, Math.min(1, parseFloat(f.dataset.val) || 0)));
+    });
+    f.addEventListener("pointerup", function () {
+      if (!dragging) return;
+      dragging = false;
+      flush(f);
+    });
+    f.addEventListener("dblclick", function () {
+      setFader(f, 1);
+      enqueue(f, 1);
+      flush(f);
+    });
+  }
+
+  /* .tbtn semantics by label: STR -> stream toggle, MUTE -> mute toggle. Any
+     other label (the master strip's M/S, which have no backend bus — SPEC 6.2
+     marks MASTER M+S MISSING) toggles visually but issues no write. */
+  function toggleKind(b) {
+    var label = b.textContent.trim().toUpperCase();
+    if (label.indexOf("MUTE") >= 0) return "mute";
+    if (label.indexOf("STR") >= 0) return "stream";
+    return null;
+  }
+
+  function toggleToast(ch, kind, on) {
+    var t = window.PF && window.PF.toasts;
+    if (!t || typeof t.info !== "function") return;
+    var name = (ch || "channel").toUpperCase();
+    var what = (kind === "mute" ? "MUTE" : "STR");
+    t[mutedKind(kind, on)](name + " " + what + " " + (on ? "enabled" : "disabled"));
+  }
+  function mutedKind(kind, on) { return (kind === "mute" && on) ? "err" : "info"; }
+
+  function bindToggle(b) {
+    if (b.__pfBound) return;
+    b.__pfBound = true;
+    var kind = toggleKind(b);
+    if (disabled()) return;
+    b.addEventListener("click", function () {
+      var on = !b.classList.contains("on");
+      b.classList.toggle("on", on);
+      b.classList.remove("g", "r");
+      b.classList.add(kind === "mute" ? "r" : "g");
+      if (!kind) return;
+      var s = b.closest(".strip");
+      var ch = (s && s.dataset && s.dataset.ch) ? s.dataset.ch : null;
+      if (!ch) return;
+      post(kind === "mute" ? "/api/mixer/mute" : "/api/mixer/stream", { channel: ch, on: on });
+      toggleToast(ch, kind, on);
+    });
+  }
+
+  /* ── meters ── */
+  var lastVu = null;
+  var vuScheduled = false;
+
+  function num(v) { return (typeof v === "number" && isFinite(v)) ? v : 0; }
+
+  function vuChannels(payload) {
+    var d = (payload && payload.data) ? payload.data : payload;
+    return (d && d.channels) ? d.channels : {};
+  }
+
+  function peakFor(stripCh, kind, payload) {
+    var d = (payload && payload.data) ? payload.data : payload;
+    if (!d) return 0;
+    if (stripCh === "master") return num(d.master);
+    if (stripCh === "mic") return num(d.mic);
+    var c = vuChannels(payload)[stripCh];
+    if (!c) return 0;
+    return kind === "str" ? num(c.stream) : num(c.main);
+  }
+
+  function meterEls() {
+    return Array.prototype.slice.call(document.querySelectorAll(".strip .vbar[data-vu]"));
+  }
+
+  function paint(vu) {
+    var bars = meterEls();
+    for (var i = 0; i < bars.length; i++) {
+      var m = bars[i];
+      var strip = m.closest(".strip");
+      var col = m.closest(".fcol");
+      var lab = col ? col.querySelector(".fcLab") : null;
+      var labText = lab ? lab.textContent.trim().toUpperCase() : "";
+      var kind = (labText === "STR" || labText === "S") ? "str" : "vol";
+      var peak = peakFor(strip ? strip.dataset.ch : null, kind, vu);
+      var pct = Math.max(0, Math.min(100, peak * 100));
+      m.style.height = pct.toFixed(1) + "%";
+      var hold = parseFloat(m.dataset.hold) || 0;
+      if (pct > hold) hold = pct; else hold = Math.max(0, hold - 1.6);
+      m.dataset.hold = String(hold);
+      var pk = m.parentNode ? m.parentNode.querySelector(".peak") : null;
+      if (pk) pk.style.bottom = hold + "%";
+      var led = m.parentNode ? m.parentNode.querySelector(".clipLed") : null;
+      if (led) led.classList.toggle("on", pct >= 98);
+    }
+  }
+
+  function schedulePaint() {
+    if (vuScheduled) return;
+    vuScheduled = true;
+    raf(function () {
+      vuScheduled = false;
+      paint(lastVu);
+    });
+  }
+
+  function onVu(payload) {
+    lastVu = payload;
+    schedulePaint();
+  }
+
+  function applyVu(payload) { onVu(payload); }
+
+  function setAllMuted(muted) {
+    var btns = document.querySelectorAll(".strip .tbtn");
+    for (var i = 0; i < btns.length; i++) {
+      var b = btns[i];
+      if (!toggleKind(b) || b.textContent.indexOf("MUTE") < 0) continue;
+      var s = b.closest(".strip");
+      var ch = (s && s.dataset && s.dataset.ch) ? s.dataset.ch : null;
+      b.classList.toggle("on", muted);
+      b.classList.toggle("r", muted);
+      if (ch) post("/api/mixer/mute", { channel: ch, on: muted });
+    }
+    var t = window.PF && window.PF.toasts;
+    if (t && typeof t[muted ? "err" : "ok"] === "function") {
+      t[muted ? "err" : "ok"](muted ? "All channels muted" : "All channels unmuted");
+    }
+  }
+
+  /* Prefer PF.view.fitMeters (single implementation, shared with the demo);
+     fall back to a faithful copy if the core module is not present. */
+  function fitMeters() {
+    var v = window.PF && window.PF.view;
+    if (v && typeof v.fitMeters === "function") { try { return v.fitMeters(); } catch (e) { /* fall through */ } }
+    return fallbackFitMeters();
+  }
+
+  function fallbackFitMeters() {
+    var strips = Array.prototype.slice.call(document.querySelectorAll(".strip"));
+    if (!strips.length) return;
+    var h = Infinity;
+    strips.forEach(function (s) {
+      var cs = getComputedStyle(s);
+      var rowGap = parseFloat(cs.rowGap) || 6;
+      var padY = (parseFloat(cs.paddingTop) || 0) + (parseFloat(cs.paddingBottom) || 0);
+      var used = 0;
+      Array.prototype.slice.call(s.children).forEach(function (ch) {
+        if (ch.classList.contains("fwrap")) return;
+        used += ch.offsetHeight;
+      });
+      var gaps = rowGap * Math.max(0, s.children.length - 1);
+      var col = s.querySelector(".fcol");
+      var colUsed = 0, colKids = 0, colGap = 0;
+      if (col) {
+        var ccs = getComputedStyle(col);
+        colGap = parseFloat(ccs.rowGap) || 3;
+        Array.prototype.slice.call(col.children).forEach(function (ch) {
+          colKids++;
+          if (ch.classList.contains("vbar")) return;
+          colUsed += ch.offsetHeight;
+        });
+      }
+      var nonMeter = colUsed + colGap * Math.max(0, colKids - 1);
+      var avail = s.clientHeight - padY - used - gaps - nonMeter - 2;
+      h = Math.min(h, avail);
+    });
+    if (!isFinite(h)) return;
+    h = Math.max(METER_MIN, Math.min(METER_MAX, h));
+    document.documentElement.style.setProperty("--meter-h", h + "px");
+  }
+
+  var bound = false;
+  var ro = null;
+
+  function init() {
+    var i;
+    var faders = document.querySelectorAll(".strip .fader[data-fader]");
+    for (i = 0; i < faders.length; i++) bindFader(faders[i]);
+    var toggles = document.querySelectorAll(".strip .tbtn");
+    for (i = 0; i < toggles.length; i++) bindToggle(toggles[i]);
+    fitMeters();
+
+    if (!bound) {
+      bound = true;
+      window.addEventListener("resize", fitMeters);
+      if (typeof ResizeObserver !== "undefined") {
+        var host = document.getElementById("strips");
+        if (host) { ro = new ResizeObserver(function () { fitMeters(); }); ro.observe(host); }
+      }
+    }
+
+    /* subscribe to the VU push (push-only; never poll levels) */
+    var w = window.PF && window.PF.ws;
+    if (w && typeof w.start === "function") { try { w.start(onVu); } catch (e) {} }
+  }
+
+  window.PF = window.PF || {};
+  window.PF.shell = window.PF.shell || {};
+  window.PF.shell.strips = {
+    init: init,
+    onVu: onVu,
+    applyVu: applyVu,
+    setAllMuted: setAllMuted,
+    fitMeters: fitMeters,
+    THROTTLE_MS: THROTTLE_MS
+  };
+})();
