@@ -463,6 +463,16 @@ class WebServer:
 
     # ─── API routing ───
 
+    @staticmethod
+    def _soundboard_backend(bridge):
+        """Resolve the SoundboardBackend from the bridge, or None.
+
+        Used by routes whose logic lives on the backend but has no QML-slot
+        equivalent on the bridge (parameter passing avoids a signature drift).
+        """
+        return getattr(bridge, "_soundboard", None)
+
+
     def _route_api(self, method, path, params, body, bridge):
         """Route an API request to the appropriate bridge method.
 
@@ -582,6 +592,103 @@ class WebServer:
             bridge.setSoundboardOutput(target)
             return {"status": "ok", "target": target}
 
+        # ─── Soundboard tabs (mirrors getSoundboardTabNames / add/delete/rename) ───
+        if path == "/api/soundboard/tabs" and method == "GET":
+            return {"tabs": bridge.getSoundboardTabNames(),
+                    "count": bridge.getSoundboardTabCount()}
+
+        if path == "/api/soundboard/tab/add" and method == "POST":
+            index = bridge.addSoundboardTab()
+            return {"status": "ok", "index": index,
+                    "tabs": bridge.getSoundboardTabNames()}
+
+        if path == "/api/soundboard/tab/delete" and method == "POST":
+            index = int(params.get("index", 0))
+            ok = bridge.deleteSoundboardTab(index)
+            return {"status": "ok" if ok else "refused", "deleted": ok,
+                    "tabs": bridge.getSoundboardTabNames()}
+
+        if path == "/api/soundboard/tab/rename" and method == "POST":
+            index = int(params.get("index", 0))
+            name = params.get("name", "")
+            final = bridge.renameSoundboardTab(index, name)
+            return {"status": "ok", "name": final,
+                    "tabs": bridge.getSoundboardTabNames()}
+
+        if path == "/api/soundboard/stop-all" and method == "POST":
+            stop_all = getattr(bridge, "stopAllSounds", None)
+            if callable(stop_all):
+                stop_all()
+            else:
+                sb = self._soundboard_backend(bridge)
+                if sb is not None:
+                    sb.stop_all_sounds()
+            return {"status": "ok"}
+
+        if path == "/api/soundboard/master-volume" and method == "POST":
+            # UI sends 0–100 (percent); the backend stores 0.0–1.0.
+            raw = params.get("volume", params.get("value", "100"))
+            value = float(raw)
+            volume = value / 100.0 if value > 1.0 else value
+            bridge.setSoundboardMasterVolume(max(0.0, min(1.0, volume)))
+            return {"status": "ok", "volume": bridge.getSoundboardMasterVolume()}
+
+        # ─── Multi-channel mix capture (WP-J) ───
+        # These use the SoundboardBackend directly (main.py's bridge has no
+        # QML-slot equivalents for them yet); private access matches the same
+        # pattern already used above for _bridge._vu_poller / _bridge._config.
+        if path == "/api/soundboard/capture-all" and method == "POST":
+            sb = self._soundboard_backend(bridge)
+            clip = sb.capture_all() if sb is not None else None
+            if clip is None:
+                return {"available": False, "channels": []}
+            return sb.get_multi_clip_info()
+
+        if path == "/api/soundboard/mix/info" and method == "GET":
+            sb = self._soundboard_backend(bridge)
+            if sb is None:
+                return {"available": False, "channels": []}
+            return sb.get_multi_clip_info()
+
+        if path == "/api/soundboard/mix/trim" and method == "POST":
+            sb = self._soundboard_backend(bridge)
+            if sb is None:
+                # Surface the failure instead of a silent no-op ok (WP-J gap ii).
+                raise Exception("Soundboard backend unavailable")
+            start = float(params.get("start", 0))
+            end = float(params.get("end", 0))
+            sb.set_multi_clip_trim(start, end)
+            # Optional mix gain (SPEC §6.5 lists it under mix/trim params).
+            gain = params.get("gain")
+            if gain is not None:
+                sb.set_multi_clip_gain(float(gain))
+            return {"status": "ok"}
+
+        if path == "/api/soundboard/mix/publish" and method == "POST":
+            sb = self._soundboard_backend(bridge)
+            if sb is None:
+                # Surface the failure instead of a silent path:null ok (WP-J gap ii).
+                raise Exception("Soundboard backend unavailable")
+            raw = params.get("channels", "")
+            channels = [c for c in raw.replace(",", " ").split() if c] or None
+            name = params.get("name", "")
+            overwrite = params.get("overwrite", "false").lower() == "true"
+            trim_start = params.get("trim_start")
+            trim_end = params.get("trim_end")
+            gain = params.get("gain")
+            path_result = sb.publish_mix(
+                channels,
+                name,
+                None if trim_start is None else float(trim_start),
+                None if trim_end is None else float(trim_end),
+                None if gain is None else float(gain),
+                overwrite,
+            )
+            result = {"path": path_result}
+            if not path_result:
+                result["conflict"] = sb.get_last_conflict()
+            return result
+
         # ─── Devices (input / aux external input) ───
         if path == "/api/devices/aux-input" and method == "GET":
             return {"devices": bridge.getAuxInputDevices()}
@@ -594,6 +701,16 @@ class WebServer:
         # ─── Mixer ───
         if path == "/api/mixer/channels" and method == "GET":
             return {"channels": bridge.getChannelGroups()}
+
+        if path == "/api/mixer/route" and method == "POST":
+            app_name = params.get("app", "")
+            group = params.get("group", "")
+            sink_input_id = int(params.get("sinkInputId", params.get("sink_input_id", -1)))
+            bridge.moveAppToGroup(app_name, group, sink_input_id)
+            return {"status": "ok", "app": app_name, "group": group}
+
+        if path == "/api/apps" and method == "GET":
+            return {"apps": bridge.getApps()}
 
         if path == "/api/mixer/channel" and method == "GET":
             channel = params.get("channel", "")

@@ -52,6 +52,51 @@ class SoundSlot:
 
 
 @dataclass
+class MultiChannelClip:
+    """A synchronised snapshot of every recording channel at one instant.
+
+    Produced by SoundboardBackend.capture_all(). Unlike AudioClip (one
+    channel, becomes the editor clip), this holds one buffer per channel so a
+    subset can later be summed into a single output file by publish_mix().
+
+    `buffers` maps channel name -> float32 array of shape (N, ch). Every buffer
+    is aligned to the same frame count, so frame i of each track is the same
+    wall-clock moment; `start_time` is the timestamp of frame 0.
+    """
+    buffers: dict = field(default_factory=dict)  # channel -> (N, ch) float32
+    start_time: float = 0.0
+    duration: float = 0.0
+    sample_rate: int = SAMPLE_RATE
+    # Edit region (seconds) — shared across all channels so the mix stays in sync
+    trim_start: float = 0.0
+    trim_end: float = 0.0
+    # Editor gain for the mix: 0.0–2.0, 1.0 = unity
+    gain: float = 1.0
+
+    def channel_list(self) -> list:
+        """Channel names held by this snapshot, in insertion order."""
+        return list(self.buffers.keys())
+
+    @property
+    def frame_count(self) -> int:
+        """Number of aligned frames (0 when empty)."""
+        return min((len(b) for b in self.buffers.values()), default=0)
+
+    @property
+    def trimmed_frames(self) -> tuple:
+        """(start, end) sample indices of the trim region, clamped to the data."""
+        n = self.frame_count
+        s = max(0, min(int(self.trim_start * self.sample_rate), n))
+        e = max(s, min(int(self.trim_end * self.sample_rate), n))
+        return s, e
+
+    @property
+    def trimmed_duration(self) -> float:
+        s, e = self.trimmed_frames
+        return (e - s) / float(self.sample_rate)
+
+
+@dataclass
 class AudioClip:
     """A captured audio clip from a channel recording."""
     channel: str
@@ -367,6 +412,9 @@ class SoundboardBackend:
         # Current clip being edited
         self._current_clip: Optional[AudioClip] = None
 
+        # Last synchronised multi-channel snapshot (capture_all → publish_mix)
+        self._multi_clip: Optional[MultiChannelClip] = None
+
         # Last published clip (for slot assignment flow)
         self._last_published_path: str = ""
         self._last_published_name: str = ""
@@ -666,6 +714,23 @@ class SoundboardBackend:
             return any(p.poll() is None for p in slot._procs)
         return False
 
+    def stop_all_sounds(self) -> int:
+        """Stop playback of every soundboard slot. Returns the number stopped.
+
+        Used by the /api/soundboard/stop-all route (there is no QML slot for
+        this yet). Saves a running process walk by only touching slots that
+        actually hold a live handle.
+        """
+        stopped = 0
+        for page_idx, page in enumerate(self.pages):
+            for slot_idx, slot in enumerate(page):
+                if slot._procs:
+                    self.stop_playback(page_idx, slot_idx)
+                    stopped += 1
+        self._reap()
+        print(f"  Soundboard: stop-all — stopped {stopped} slot(s)")
+        return stopped
+
     # ─── Always-On Channel Recording ───
 
     def start_all_recording(self, channel_monitor_map: dict):
@@ -734,6 +799,239 @@ class SoundboardBackend:
     def get_current_clip(self) -> Optional[AudioClip]:
         """Return the currently captured clip for editing."""
         return self._current_clip
+
+    # ─── Multi-Channel Mix Capture (WP-J) ───
+
+    # Headroom applied to the summed mix before the ±1.0 safety clamp (−3 dB).
+    # All recorders share the same rate (48 kHz) and channel layout, so the mix
+    # is a plain sample-wise sum. Uncorrelated channels sum well below 0 dBFS;
+    # two perfectly correlated channels hit it exactly, and a fixed −3 dB keeps
+    # that worst case in range. The final clamp is a safety net for pathological
+    # sums, not the primary level control.
+    MIX_HEADROOM = 0.7071067811865476
+
+    def capture_all(self) -> Optional[MultiChannelClip]:
+        """Freeze a synchronised snapshot of ALL recording channels at one instant.
+
+        Snapshots every live ChannelRecorder ring buffer, then aligns them to
+        their common (shortest) length so the tracks stay sample-accurate with
+        each other. The result is kept as self._multi_clip for
+        get_multi_clip_info() / set_multi_clip_trim() / publish_mix().
+
+        capture_clip() is untouched: this is the multi-channel sibling and does
+        not become the single-clip editor state.
+        """
+        self._reap()
+        buffers: dict = {}
+        for channel, recorder in list(self._recorders.items()):
+            if not recorder.is_running:
+                continue
+            samples = recorder._snapshot()
+            if samples is None:
+                continue
+            ch = recorder.channels
+            usable = (len(samples) // ch) * ch
+            if usable == 0:
+                continue
+            buffers[channel] = samples[:usable].reshape(-1, ch)
+
+        if not buffers:
+            print("  Soundboard: capture_all — no live channel buffers")
+            return None
+
+        # Align to the shortest snapshot (keep the most recent frames).
+        frames = min(len(b) for b in buffers.values())
+        for channel in list(buffers.keys()):
+            buffers[channel] = buffers[channel][-frames:]
+
+        clip = MultiChannelClip(
+            buffers=buffers,
+            start_time=time.time() - frames / SAMPLE_RATE,
+            duration=frames / SAMPLE_RATE,
+            sample_rate=SAMPLE_RATE,
+        )
+        clip.trim_start = 0.0
+        clip.trim_end = clip.duration
+        self._multi_clip = clip
+        print(f"  Soundboard: captured multi-channel snapshot "
+              f"({len(buffers)} channels, {clip.duration:.1f}s)")
+        return clip
+
+    def get_multi_clip(self) -> Optional[MultiChannelClip]:
+        """Return the last capture_all() snapshot (None if there is none)."""
+        return self._multi_clip
+
+    def clear_multi_clip(self):
+        """Discard the current multi-channel snapshot."""
+        self._multi_clip = None
+
+    def set_multi_clip_trim(self, trim_start: float, trim_end: float):
+        """Set the shared trim region on the multi-channel snapshot (seconds)."""
+        clip = self._multi_clip
+        if not clip:
+            return
+        clip.trim_start = max(0.0, min(float(trim_start), clip.duration))
+        clip.trim_end = max(clip.trim_start, min(float(trim_end), clip.duration))
+
+    def set_multi_clip_gain(self, gain: float):
+        """Set the editor gain on the multi-channel snapshot (clamped 0.0–2.0)."""
+        clip = self._multi_clip
+        if not clip:
+            return
+        clip.gain = max(0.0, min(2.0, float(gain)))
+
+    def get_multi_clip_info(self) -> dict:
+        """Return info about the multi-channel snapshot for the UI."""
+        clip = self._multi_clip
+        if not clip:
+            return {
+                "available": False, "channels": [], "channel_count": 0,
+                "duration": 0.0, "sample_rate": SAMPLE_RATE,
+                "trim_start": 0.0, "trim_end": 0.0,
+                "trimmed_duration": 0.0, "gain": 1.0,
+            }
+        return {
+            "available": True,
+            "channels": clip.channel_list(),
+            "channel_count": len(clip.buffers),
+            "duration": clip.duration,
+            "sample_rate": clip.sample_rate,
+            "trim_start": clip.trim_start,
+            "trim_end": clip.trim_end,
+            "trimmed_duration": clip.trimmed_duration,
+            "gain": float(clip.gain),
+        }
+
+    @staticmethod
+    def _as_stereo(segment: np.ndarray, channels: int) -> np.ndarray:
+        """Return a (N, CHANNELS) view of a channel segment (mono duplicates L/R)."""
+        if segment.ndim == 2 and segment.shape[1] == CHANNELS:
+            return segment
+        if segment.ndim == 1 or segment.shape[1] == 1:
+            mono = segment if segment.ndim == 1 else segment[:, 0]
+            return np.repeat(mono.reshape(-1, 1), CHANNELS, axis=1)
+        # Non-stereo layout (e.g. 5.1): take the front pair.
+        return segment[:, :CHANNELS]
+
+    def mix_channels(self, channels: list = None) -> Optional[np.ndarray]:
+        """Sum selected channels of the last capture_all() into one stereo array.
+
+        Strategy: plain sample-wise sum of the trimmed regions, scaled by
+        MIX_HEADROOM (−3 dB) and then the mix gain, hard-clamped to ±1.0.
+        Returns float32 (N, 2), or None when there is no usable snapshot.
+        """
+        clip = self._multi_clip
+        if clip is None:
+            return None
+        names = [c for c in (channels or clip.channel_list()) if c in clip.buffers]
+        if not names:
+            return None
+        start, end = clip.trimmed_frames
+        if end <= start:
+            return None
+
+        out = np.zeros((end - start, CHANNELS), dtype=np.float32)
+        for name in names:
+            segment = self._as_stereo(clip.buffers[name][start:end], CHANNELS)
+            out += segment.astype(np.float32, copy=False)
+
+        out *= self.MIX_HEADROOM * float(clip.gain)
+        clipped = int(np.count_nonzero(np.abs(out) > 1.0))
+        if clipped:
+            print(f"  Soundboard: mix clamped {clipped} sample(s) at full scale")
+            np.clip(out, -1.0, 1.0, out=out)
+        return out
+
+    @staticmethod
+    def _auto_mix_base_name(channels: list) -> str:
+        """Default name for a mix publish when the UI leaves the name empty."""
+        timestamp = time.strftime("%Y-%m-%d_%H-%M-%S")
+        tag = "-".join(channels) if channels else "mix"
+        return f"mix_{tag}_{timestamp}"
+
+    def _export_mix_wav(self, samples: np.ndarray, output_path: str,
+                        sample_rate: int = SAMPLE_RATE) -> bool:
+        """Write an already-mixed float32 array to a 16-bit PCM WAV file."""
+        try:
+            int_samples = (samples * 32767).clip(-32768, 32767).astype(np.int16)
+            with wave.open(output_path, "w") as wf:
+                wf.setnchannels(samples.shape[1] if samples.ndim == 2 else 1)
+                wf.setsampwidth(2)
+                wf.setframerate(sample_rate)
+                wf.writeframes(int_samples.tobytes())
+            return True
+        except Exception as e:
+            print(f"  Soundboard: mix WAV export error: {e}")
+            return False
+
+    def publish_mix(self, channels: list = None, name: str = "",
+                    trim_start: float = None, trim_end: float = None,
+                    gain: float = None, overwrite: bool = False) -> Optional[str]:
+        """Mix a subset of the last capture_all() snapshot into ONE WAV file.
+
+        Args:
+            channels:   Channel names to include (default: all captured).
+            name:       Output filename stem. Empty → mix_<channels>_<timestamp>.
+            trim_start/trim_end: Override the snapshot's trim region (seconds).
+            gain:       Override the mix gain (0.0–2.0).
+            overwrite:  False (default) aborts on a name collision instead of
+                        replacing the existing file.
+        Returns the path to the written WAV, or None on failure/conflict.
+
+        WAV (not MP3) on purpose: a mix is a raw multi-source capture and MP3
+        adds encoder padding, which would break exact trim-window lengths.
+        """
+        clip = self._multi_clip
+        if clip is None:
+            print("  Soundboard: publish_mix — no multi-channel capture")
+            return None
+
+        if trim_start is not None or trim_end is not None:
+            self.set_multi_clip_trim(
+                clip.trim_start if trim_start is None else trim_start,
+                clip.trim_end if trim_end is None else trim_end,
+            )
+        if gain is not None:
+            self.set_multi_clip_gain(gain)
+
+        names = [c for c in (channels or clip.channel_list()) if c in clip.buffers]
+        if not names:
+            print("  Soundboard: publish_mix — no channels selected")
+            return None
+
+        mix = self.mix_channels(names)
+        if mix is None or len(mix) == 0:
+            print("  Soundboard: publish_mix — empty mix window")
+            return None
+
+        PUBLISH_DIR.mkdir(parents=True, exist_ok=True)
+        base = self._sanitize_name(name) if (name and name.strip()) \
+            else self._auto_mix_base_name(names)
+        ext = "wav"
+        out_path = PUBLISH_DIR / f"{base}.{ext}"
+
+        if out_path.exists() and not overwrite:
+            suggestion_stem = self._unique_name(base, ext)
+            self._last_publish_conflict = {
+                "name": out_path.name,
+                "stem": base,
+                "exists": True,
+                "suggestion": f"{suggestion_stem}.{ext}",
+                "suggestion_stem": suggestion_stem,
+                "dir": str(PUBLISH_DIR),
+            }
+            print(f"  Soundboard: mix publish blocked — '{out_path.name}' already "
+                  f"exists (suggest '{suggestion_stem}.{ext}')")
+            return None
+
+        if not self._export_mix_wav(mix, str(out_path), clip.sample_rate):
+            return None
+
+        self._last_publish_conflict = {}
+        self._last_published_path = str(out_path)
+        self._last_published_name = Path(out_path).stem
+        print(f"  Soundboard: published mix '{' + '.join(names)}' → {out_path}")
+        return str(out_path)
 
     def get_clip_waveform(self, num_peaks: int = 200) -> list:
         """Return waveform peaks for the current clip."""
