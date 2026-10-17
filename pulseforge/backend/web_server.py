@@ -185,6 +185,9 @@ class WebServer:
         self._ws_lock = threading.Lock()
         self._vu_thread: threading.Thread | None = None
         self._web_dir = Path(__file__).parent.parent / "web"
+        # /api/status sink-count cache (sink enumeration is the ~11 ms class).
+        self._sinks_cache: tuple = ()
+        self._sinks_cache_at = 0.0
 
         # MIME types for static file serving
         self._mime_types = {
@@ -464,6 +467,29 @@ class WebServer:
     # ─── API routing ───
 
     @staticmethod
+    def _read_version():
+        """Read the repo VERSION file (falls back to 0.0.0)."""
+        try:
+            vf = Path(__file__).resolve().parent.parent.parent / "VERSION"
+            return vf.read_text().strip() or "0.0.0"
+        except Exception:
+            return "0.0.0"
+
+    def _live_sink_count(self):
+        """Count live PulseForge sinks, cached ~2 s (SPEC §11.6 slow class)."""
+        now = time.time()
+        if self._sinks_cache and (now - self._sinks_cache_at) < 2.0:
+            return self._sinks_cache[0]
+        try:
+            from . import pipewire_ctl as pw
+            n = len([s for s in pw.list_sinks() if s.name.startswith("pulseforge")])
+        except Exception:
+            n = 0
+        self._sinks_cache = (n,)
+        self._sinks_cache_at = now
+        return n
+
+    @staticmethod
     def _soundboard_backend(bridge):
         """Resolve the SoundboardBackend from the bridge, or None.
 
@@ -471,7 +497,6 @@ class WebServer:
         equivalent on the bridge (parameter passing avoids a signature drift).
         """
         return getattr(bridge, "_soundboard", None)
-
 
     def _route_api(self, method, path, params, body, bridge):
         """Route an API request to the appropriate bridge method.
@@ -690,6 +715,15 @@ class WebServer:
             return result
 
         # ─── Devices (input / aux external input) ───
+        if path == "/api/devices/output" and method == "GET":
+            return {"devices": bridge.getOutputDevices()}
+
+        if path == "/api/devices/input" and method == "GET":
+            return {"devices": bridge.getInputDevices()}
+
+        if path == "/api/devices/stream" and method == "GET":
+            return {"devices": bridge.getStreamDevices()}
+
         if path == "/api/devices/aux-input" and method == "GET":
             return {"devices": bridge.getAuxInputDevices()}
 
@@ -711,6 +745,22 @@ class WebServer:
 
         if path == "/api/apps" and method == "GET":
             return {"apps": bridge.getApps()}
+
+        # ─── Master layer (gaming bus → hardware) ───
+        if path == "/api/mixer/master/volume" and method == "POST":
+            volume = float(params.get("volume", params.get("value", 1.0)))
+            bridge.setMasterVolume(max(0.0, min(1.0, volume)))
+            return {"status": "ok"}
+
+        if path == "/api/mixer/master/mute" and method == "POST":
+            muted = params.get("muted", params.get("mute", "false")).lower() == "true"
+            bridge.setMasterMute(muted)
+            return {"status": "ok", "muted": muted}
+
+        if path == "/api/mixer/master/stream" and method == "POST":
+            enabled = params.get("enabled", "false").lower() == "true"
+            bridge.setMasterStream(enabled)
+            return {"status": "ok", "enabled": enabled}
 
         if path == "/api/mixer/channel" and method == "GET":
             channel = params.get("channel", "")
@@ -743,6 +793,11 @@ class WebServer:
         # ─── Mic ───
         if path == "/api/mic/state" and method == "GET":
             return bridge.getMicState()
+
+        if path == "/api/mic/processing" and method == "POST":
+            enabled = params.get("enabled", "true").lower() == "true"
+            bridge.setMicProcessingEnabled(enabled)
+            return {"status": "ok", "enabled": enabled}
 
         if path == "/api/mic/settings" and method == "GET":
             return bridge.getMicSettings()
@@ -899,8 +954,28 @@ class WebServer:
         if path == "/api/mic/eq/bands" and method == "GET":
             return {"bands": bridge.getEqBands()}
 
+        # ─── EQ presets (backend slots already exist: main.py save/load/list) ───
+        if path == "/api/mic/eq/preset/list" and method == "GET":
+            return {"presets": bridge.getEqPresets(),
+                    "current": bridge.getCurrentPreset()}
+
+        if path == "/api/mic/eq/preset/save" and method == "POST":
+            name = params.get("name", "")
+            bridge.saveEqPreset(name)
+            return {"status": "ok", "name": name}
+
+        if path == "/api/mic/eq/preset/load" and method == "POST":
+            name = params.get("name", "")
+            bridge.loadEqPreset(name)
+            return {"status": "ok", "name": name}
+
         # ─── Misc ───
         if path == "/api/status" and method == "GET":
-            return {"status": "running", "version": "0.1.0"}
+            return {
+                "status": "running",
+                "version": self._read_version(),
+                "sinks": self._live_sink_count(),
+                "rate": bridge.getSampleRate(),
+            }
 
         raise Exception(f"Unknown endpoint: {method} {path}")

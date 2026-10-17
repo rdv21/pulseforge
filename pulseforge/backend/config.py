@@ -16,6 +16,7 @@ DEFAULT_CONFIG = {
         "stream": None,   # stream destination sink node name
     },
     "groups": {
+        "master": {"output_volume": 1.0, "stream_volume": 1.0, "stream_enabled": False, "mute": False, "solo": False},
         "chat":   {"output_volume": 1.0, "stream_volume": 1.0, "stream_enabled": True,  "muted": False, "solo": False},
         "game":   {"output_volume": 1.0, "stream_volume": 1.0, "stream_enabled": True,  "muted": False, "solo": False},
         "media":  {"output_volume": 1.0, "stream_volume": 1.0, "stream_enabled": False, "muted": False, "solo": False},
@@ -25,6 +26,7 @@ DEFAULT_CONFIG = {
         "volume": 1.0,
         "muted": False,
         "monitor": False,
+        "processing_enabled": True,
         "gate":      {"threshold": -50.0, "enabled": True, "attack": 25.0, "hold": 300.0, "release": 200.0, "range": -25.0, "auto_threshold": False, "offset": 12.0},
         "eq":        {"enabled": True, "bands": []},  # populated from preset
         "deepvqe":   {"enabled": False, "strength": 0.7},  # AI denoiser (ONNX)

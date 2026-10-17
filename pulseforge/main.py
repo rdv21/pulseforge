@@ -100,6 +100,11 @@ class PulseForgeBridge(QObject):
         config_dir = Path.home() / ".config" / "pulseforge"
         self._soundboard = SoundboardBackend(config_dir)
 
+        # Master layer: the gaming→hardware loopback module id (untracked
+        # before P5). Set in _create_gaming_to_hw_loopback; used by the
+        # mixer/master/* slots to scale the whole (gaming) bus to hardware.
+        self._master_loopback_mod: Optional[int] = None
+
     # ─── Lifecycle ───
 
     def start(self):
@@ -301,11 +306,21 @@ class PulseForgeBridge(QObject):
         gaming_internal = pw._VIRTUAL_SINK_INTERNAL["gaming"]
         gaming_monitor = pw.get_sink_monitor_source(gaming_internal) or f"{gaming_internal}.monitor"
         existing = pw.list_loopbacks()
-        for _, src, sink in existing:
+        for idx, src, sink in existing:
             if src == gaming_monitor and sink == hw_sink_name:
+                # Track the live module id so mixer/master/{volume,mute} can
+                # apply to the real master bus (gaming.monitor → hw).
+                self._master_loopback_mod = idx
                 return
-        pw.create_loopback(gaming_monitor, hw_sink_name,
+        mod_idx = pw.create_loopback(gaming_monitor, hw_sink_name,
                             initial_volume=0.0, ramp_to=1.0, ramp_ms=150)
+        if mod_idx is not None:
+            self._master_loopback_mod = mod_idx
+            # Re-apply the persisted master level/mute over the fresh loopback.
+            master_cfg = self._config.get("groups", {}).get("master", {})
+            self._set_loopback_volume(mod_idx, master_cfg.get("output_volume", 1.0))
+            if master_cfg.get("mute", False):
+                self._set_loopback_mute(mod_idx, True)
 
     def _restore_mic_stream(self):
         """Restore mic → stream and mic → monitor loopbacks if enabled in config.
@@ -842,7 +857,25 @@ class PulseForgeBridge(QObject):
 
     @Slot(result='QVariant')
     def getChannelGroups(self):
-        return ["game", "chat", "media", "aux"]
+        # "master" is advertised first: it is a real layer over game/chat/media/aux
+        # (the gaming→hw loopback), so /api/mixer/volume?channel=master is coherent.
+        return ["master", "game", "chat", "media", "aux"]
+
+    @Slot(result=int)
+    def getSinkCount(self):
+        """Count live PulseForge sinks (for the /api/status payload)."""
+        try:
+            return len([s for s in pw.list_sinks() if s.name.startswith("pulseforge")])
+        except Exception:
+            return 0
+
+    @Slot(result=int)
+    def getSampleRate(self):
+        """Configured sample rate (Hz) for the /api/status payload."""
+        try:
+            return int(self._config.get("sample_rate", 48000))
+        except Exception:
+            return 48000
 
     @Slot(str)
     def logMessage(self, msg: str):
@@ -868,6 +901,7 @@ class PulseForgeBridge(QObject):
             "mute": m.get("muted", False),
             "stream_enabled": m.get("stream_enabled", False),
             "monitor": m.get("monitor", False),
+            "processing_enabled": m.get("processing_enabled", True),
         }
 
     @Slot(str, float)
@@ -876,11 +910,90 @@ class PulseForgeBridge(QObject):
         # Control volume via the loopback sink-input (channel → gaming),
         # NOT the channel sink itself. This keeps the channel's .monitor
         # at 100% so stream loopbacks are independent of main mix fader.
+        if channel == "master":
+            # MASTER = scale the gaming bus to hardware (the real master layer).
+            self.setMasterVolume(volume)
+            return
         mod_idx = self._channel_loopback_mods.get(channel)
         if mod_idx is not None:
             self._set_loopback_volume(mod_idx, volume)
         self._config.setdefault("groups", {}).setdefault(channel, {})["output_volume"] = volume
         config.save_config(self._config)
+
+    # ─── MASTER layer (gaming → hardware loopback) ───
+
+    @Slot(float)
+    def setMasterVolume(self, volume: float):
+        """Master volume: scale the gaming→hw loopback (whole master bus)."""
+        volume = max(0.0, min(volume, 1.0))
+        if self._master_loopback_mod is not None:
+            self._set_loopback_volume(self._master_loopback_mod, volume)
+        self._config.setdefault("groups", {}).setdefault("master", {})["output_volume"] = volume
+        config.save_config(self._config)
+
+    @Slot(bool)
+    def setMasterMute(self, muted: bool):
+        """Master mute: mute the gaming→hw loopback (whole master bus)."""
+        if self._master_loopback_mod is not None:
+            self._set_loopback_mute(self._master_loopback_mod, muted)
+        self._config.setdefault("groups", {}).setdefault("master", {})["mute"] = muted
+        config.save_config(self._config)
+        self.mixerStateChanged.emit("master")
+
+    @Slot(bool)
+    def setMasterStream(self, enabled: bool):
+        """Master stream send: route the gaming bus monitor into pulseforge_stream.
+
+        The master layer's stream send is the gaming.monitor → stream loopback
+        (the whole mixed bus), independent of the per-channel stream sends.
+        """
+        enabled = bool(enabled)
+        self._config.setdefault("groups", {}).setdefault("master", {})["stream_enabled"] = enabled
+        config.save_config(self._config)
+
+        gaming_internal = pw._VIRTUAL_SINK_INTERNAL["gaming"]
+        gaming_monitor = pw.get_sink_monitor_source(gaming_internal) or f"{gaming_internal}.monitor"
+        stream_sink = pw._VIRTUAL_SINK_INTERNAL.get("stream", "pulseforge_stream")
+
+        if enabled:
+            exists = any(src == gaming_monitor and sink == stream_sink
+                         for _, src, sink in pw.list_loopbacks())
+            if not exists:
+                vol = self._config.get("groups", {}).get("master", {}).get("stream_volume", 1.0)
+                pw.create_loopback(gaming_monitor, stream_sink,
+                                   initial_volume=0.0, ramp_to=vol, ramp_ms=150)
+                print(f"  Master stream: {gaming_monitor} → {stream_sink}")
+        else:
+            for idx, src, sink in pw.list_loopbacks():
+                if src == gaming_monitor and sink == stream_sink:
+                    pw.remove_loopback_ramped(idx, ramp_ms=100)
+                    print(f"  Master stream: removed {gaming_monitor} → {stream_sink}")
+        self.mixerStateChanged.emit("master")
+
+    @Slot(bool)
+    def setMicProcessingEnabled(self, enabled: bool):
+        """Master bypass: flip every mic-chain block's enabled flag (decision 3).
+
+        No _process_loop surgery — DSP still runs, every block is a pass-through
+        when off. Persists mic.processing_enabled and is surfaced by getMicState().
+        """
+        enabled = bool(enabled)
+        c = self._mic_chain
+        c.set_gate(enabled=enabled)
+        c.set_eq_enabled(enabled)
+        c.set_hpf(enabled=enabled)
+        c.set_ambient_nr(enabled=enabled)
+        c.set_mb_compressor(enabled=enabled)
+        c.set_limiter(enabled=enabled)
+        c.set_deepvqe(enabled=enabled)
+        c.set_compressor(enabled=enabled)
+        self._config.setdefault("mic", {})["processing_enabled"] = enabled
+        # Mirror the per-block config flags so a restart restores the same state.
+        for key in ("gate", "eq", "hpf", "ambient_nr", "mbcomp", "limiter", "deepvqe", "compressor"):
+            self._config.setdefault("mic", {}).setdefault(key, {})["enabled"] = enabled
+        config.save_config(self._config)
+        self.statusMessage.emit("Mic processing " + ("enabled" if enabled else "bypassed"))
+        self.micStateChanged.emit()
 
     @Slot(str, float)
     def setChannelStreamVolume(self, channel: str, volume: float):
@@ -902,6 +1015,10 @@ class PulseForgeBridge(QObject):
     @Slot(str, bool)
     def setChannelStream(self, channel: str, enabled: bool):
         """Toggle streaming for a channel — routes channel audio to pulseforge_stream."""
+        if channel == "master":
+            # MASTER = route the whole gaming bus monitor into the stream mix.
+            self.setMasterStream(enabled)
+            return
         self._config.setdefault("groups", {}).setdefault(channel, {})["stream_enabled"] = enabled
         config.save_config(self._config)
 
@@ -1480,6 +1597,10 @@ class PulseForgeBridge(QObject):
     @Slot(str, bool)
     def setChannelMute(self, channel: str, muted: bool):
         """Mute is global — mutes both the main mix loopback and stream loopback."""
+        if channel == "master":
+            # MASTER = mute the gaming→hw loopback (the whole master bus).
+            self.setMasterMute(muted)
+            return
         self._config.setdefault("groups", {}).setdefault(channel, {})["mute"] = muted
         config.save_config(self._config)
         # Mute the main mix loopback (channel → gaming)
