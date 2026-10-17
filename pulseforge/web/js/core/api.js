@@ -31,11 +31,18 @@
     /* C.2 — semantic-key divergences */
     "/api/mic/gate/auto_threshold":  { auto_threshold: "auto" },
     "/api/mic/eq/band":              { band: "idx" },     // freq/gain/q pass through
-    "/api/mixer/mute":               { mute: "muted" },
+    "/api/mixer/mute":               { mute: "muted", on: "muted" },
     "/api/mic/mute":                 { mute: "muted" },
     "/api/soundboard/output":        { output: "target" },
     "/api/mixer/route":              { app_name: "app", sink_input_id: "sinkInputId" },
-    "/api/soundboard/master-volume": { value: "volume" }
+    "/api/soundboard/master-volume": { value: "volume" },
+    /* C.3 — mixer routes read the VALUE key, and use enabled/muted (not on) */
+    "/api/mixer/volume":             { value: "volume" },
+    "/api/mixer/stream-volume":      { value: "volume" },
+    "/api/mixer/stream":            { on: "enabled" },
+    /* C.4 — mic scalar routes whose real key is not `value` */
+    "/api/mic/deepvqe/strength":    { value: "strength" },
+    "/api/mic/ambient_nr/level":    { value: "level" }
   };
 
   /* Error surface: PF.shell.toasts.err -> PF.toasts.err -> no-op. */
