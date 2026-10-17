@@ -1,7 +1,7 @@
 /* PulseForge shell — channel strips (P2-SHELL).
    Owns the 6 strips the mock layer renders into #strips (SPEC 4.1): faders,
    toggles, meters. The DOM contract is the demo/template markup (.fader[data-fader]
-   .fcol, .tbtn, .vbar[data-vu], .strip[data-ch]).
+   .fcol, .tbtn, .vf[data-vu], .strip[data-ch]).
 
    Writes (backend is truth; no optimistic UI, §11.6):
      VOL fader    -> POST /api/mixer/volume          {channel,value}
@@ -129,6 +129,62 @@
     return !!(de && de.hasAttribute && de.hasAttribute("data-pf-no-bind"));
   }
 
+  /* Set a toggle button's on/off visual WITHOUT issuing a write (used when
+     applying saved state; never posts). */
+  function setToggle(b, on) {
+    b.classList.toggle("on", !!on);
+    b.classList.remove("g", "r");
+    var k = toggleKind(b);
+    if (on) b.classList.add(k === "mute" ? "r" : "g");
+  }
+
+  /* Apply one channel's saved state to its strip (faders + toggles). Backend is
+     truth (no optimistic UI): only apply fields that are actually present. */
+  function applyChannelState(strip, data) {
+    if (!strip || !data) return;
+    var faders = strip.querySelectorAll(".fader[data-fader]");
+    for (var i = 0; i < faders.length; i++) {
+      var f = faders[i];
+      if (kindOf(f) === "str") {
+        if (data.stream_volume != null) setFader(f, num(data.stream_volume));
+      } else if (data.volume != null) {
+        setFader(f, num(data.volume));
+      }
+    }
+    var btns = strip.querySelectorAll(".tbtn");
+    for (var j = 0; j < btns.length; j++) {
+      var b = btns[j];
+      var k = toggleKind(b);
+      if (k === "stream") setToggle(b, data.stream_enabled === true);
+      else if (k === "mute") setToggle(b, data.mute === true || data.muted === true);
+    }
+  }
+
+  /* Load saved state for every channel on init so the faders/toggles reflect
+     what is persisted (not the mock's placeholder values). Reads only; each
+     GET is guarded and tolerant — a missing route leaves the resting view
+     unchanged (never throws, never blanks a strip). */
+  function loadState() {
+    var api = window.PF && window.PF.api;
+    if (!api || typeof api.get !== "function") return;
+    var strips = document.querySelectorAll(".strip[data-ch]");
+    for (var i = 0; i < strips.length; i++) {
+      (function (strip) {
+        var ch = strip.dataset.ch;
+        if (!ch) return;
+        var isMic = (ch === "mic");
+        var path = isMic ? "/api/mic/state" : "/api/mixer/channel";
+        var params = isMic ? null : { channel: ch };
+        var res;
+        try { res = api.get(path, params, { quiet: true }); } catch (e) { return; }
+        if (!res || typeof res.then !== "function") return;
+        res.then(function (r) {
+          if (r && r.ok && r.data) { try { applyChannelState(strip, r.data); } catch (e) {} }
+        });
+      })(strips[i]);
+    }
+  }
+
   function bindFader(f) {
     if (f.__pfBound) return;
     f.__pfBound = true;
@@ -226,7 +282,10 @@
   }
 
   function meterEls() {
-    return Array.prototype.slice.call(document.querySelectorAll(".strip .vbar[data-vu]"));
+    /* `data-vu` lives on the inner fill `.vf` (the element whose height
+       animates), NOT on the `.vbar` track — matching the real markup produced
+       by demo.js: '<div class="vbar"><div class="vf" data-vu ...>'. */
+    return Array.prototype.slice.call(document.querySelectorAll(".strip .vf[data-vu]"));
   }
 
   function paint(vu) {
@@ -336,6 +395,9 @@
     var toggles = document.querySelectorAll(".strip .tbtn");
     for (i = 0; i < toggles.length; i++) bindToggle(toggles[i]);
     fitMeters();
+
+    /* reflect saved state (backend is truth); reads only, tolerant */
+    loadState();
 
     if (!bound) {
       bound = true;
