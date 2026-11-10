@@ -750,6 +750,41 @@ class ClipSessionStore:
         return None
 
 
+def _ordered_mono(tail: np.ndarray, head: Optional[np.ndarray],
+                  channels: int) -> np.ndarray:
+    """Oldest-first mono downmix of a (possibly wrapped) ring snapshot.
+
+    ``tail`` is the view from the ring write cursor to the end of the buffer;
+    ``head`` is the view from the buffer start to the cursor (``None`` when the
+    snapshot does not wrap). The result is exactly
+    ``np.concatenate([tail, head]).reshape(-1, channels).mean(axis=1)`` —
+    including when the wrap point falls mid-frame — but the intermediate
+    interleaved array is never materialised as Python bytes (PF-perf-4).
+    """
+    if head is None or len(head) == 0:
+        ordered = tail
+    else:
+        ordered = np.concatenate((tail, head))
+    if channels > 1:
+        usable = (len(ordered) // channels) * channels
+        ordered = ordered[:usable].reshape(-1, channels).mean(axis=1)
+    return ordered
+
+
+def _waveform_buckets(mono: np.ndarray, num_peaks: int) -> list:
+    """Peak/RMS per bucket for a mono waveform — vectorised, no Python loop."""
+    if len(mono) == 0:
+        return []
+    chunk = max(1, len(mono) // num_peaks)
+    nblocks = len(mono) // chunk
+    if nblocks < 1:
+        return []
+    trimmed = mono[:nblocks * chunk].reshape(nblocks, chunk)
+    peaks = np.abs(trimmed).max(axis=1)
+    rms = np.sqrt((trimmed.astype(np.float32) ** 2).mean(axis=1))
+    return [{"peak": float(p), "rms": float(r)} for p, r in zip(peaks, rms)]
+
+
 class ChannelRecorder:
     """Records a 15-second ring buffer from a PipeWire channel sink monitor.
 
@@ -957,24 +992,30 @@ class ChannelRecorder:
         """Return waveform peaks for QML display.
 
         Returns list of {peak, rms} values, 0.0-1.0 normalized.
+
+        Reduces straight off zero-copy views of the ring buffer while holding
+        the lock for the duration of the (small) reduction, instead of copying
+        the whole 15 s buffer to Python ``bytes`` first (PF-perf-4). The result
+        is numerically identical to snapshot→reshape→mean→bucket.
         """
-        samples = self._snapshot()
-        if samples is None or len(samples) == 0:
-            return []
-        ch = self.channels
-        usable = (len(samples) // ch) * ch
-        samples = samples[:usable].reshape(-1, ch)
-        mono = samples.mean(axis=1) if ch > 1 else samples
-        # Vectorized peak/RMS per bucket — no Python per-block loop.
-        chunk = max(1, len(mono) // num_peaks)
-        nblocks = len(mono) // chunk
-        if nblocks < 1:
-            return []
-        trimmed = mono[:nblocks * chunk].reshape(nblocks, chunk)
-        peaks = np.abs(trimmed).max(axis=1)
-        rms = np.sqrt((trimmed.astype(np.float32) ** 2).mean(axis=1))
-        return [{"peak": float(p), "rms": float(r)}
-                for p, r in zip(peaks, rms)]
+        with self._lock:
+            filled = self._filled
+            if filled == 0:
+                return []
+            ch = self.channels
+            cap = self._max_samples
+            mv = memoryview(self._buf)
+            start = self._write_pos - filled  # sample index; may be negative
+            if start >= 0:
+                tail = np.frombuffer(
+                    mv[start * 4:(start + filled) * 4], dtype=np.float32)
+                head = None
+            else:
+                head = np.frombuffer(mv[0:self._write_pos * 4], dtype=np.float32)
+                tail = np.frombuffer(
+                    mv[(cap + start) * 4:cap * 4], dtype=np.float32)
+            mono = _ordered_mono(tail, head, ch)
+            return _waveform_buckets(mono, num_peaks)
 
     @property
     def is_running(self) -> bool:
@@ -1016,6 +1057,14 @@ class SoundboardBackend:
 
         # Browser-preview children (separate from slot playback).
         self._preview_procs: list = []
+
+        # Playing-state cache (PF-perf-10). `playing_state(force=False)` reuses
+        # the last computed list unless something changed it — set on every
+        # play/stop so the aurora updates immediately, while idle sessions skip
+        # the 810-slot reap + poll walk every frame. A naturally ended clip is
+        # still noticed by the forced ~1 s safety tick in the web push loop.
+        self._playing_dirty = True
+        self._last_playing_state: Optional[dict] = None
 
         # Channel recorders — always running
         self._recorders: dict[str, ChannelRecorder] = {}
@@ -1396,6 +1445,7 @@ class SoundboardBackend:
                 slot._procs.append(proc)
             except Exception as e:
                 print(f"  Soundboard: playback error ({target}): {e}")
+        self._playing_dirty = True
 
     def stop_playback(self, page: int, index: int):
         """Stop playback of a slot."""
@@ -1411,6 +1461,7 @@ class SoundboardBackend:
                     except Exception:
                         pass
             slot._procs.clear()
+            self._playing_dirty = True
 
     def is_playing(self, page: int, index: int) -> bool:
         self._reap()
@@ -3150,6 +3201,7 @@ class SoundboardBackend:
             except Exception as e:
                 print(f"  Soundboard: preview error ({target}): {e}")
         self._preview_procs = procs
+        self._playing_dirty = True
         return bool(procs)
 
     def stop_preview(self):
@@ -3164,6 +3216,7 @@ class SoundboardBackend:
                 except Exception:
                     pass
         self._preview_procs = []
+        self._playing_dirty = True
 
     def is_previewing(self) -> bool:
         self._reap()
@@ -3179,9 +3232,22 @@ class SoundboardBackend:
                     playing.append({"page": page_idx, "index": slot_idx})
         return playing
 
-    def playing_state(self) -> dict:
-        """Push payload for the aurora (SPEC §3.2)."""
-        return {"playing": self.get_playing_slots(), "preview": self.is_previewing()}
+    def playing_state(self, force: bool = True) -> dict:
+        """Push payload for the aurora (SPEC §3.2).
+
+        ``force=True`` (the default, so every API read is fresh) always
+        recomputes. The web push loop calls ``force=False`` so an idle session
+        reuses the last computed list instead of walking every slot + calling
+        ``poll()`` at 30 fps (PF-perf-10); any play/stop marks it dirty and the
+        forced ~1 s safety tick still notices a clip that ended on its own.
+        """
+        if not force and not self._playing_dirty and self._last_playing_state is not None:
+            return self._last_playing_state
+        state = {"playing": self.get_playing_slots(),
+                 "preview": self.is_previewing()}
+        self._playing_dirty = False
+        self._last_playing_state = state
+        return state
 
     def is_recording_enabled(self) -> bool:
         """Whether soundboard recording is enabled (persisted flag).
