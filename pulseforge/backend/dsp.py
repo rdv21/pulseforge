@@ -823,6 +823,8 @@ class MultibandCompressor:
         self._x = [_LinkwitzRiley4(f) for f in crossovers]
         n_bands = len(crossovers) + 1
         self._comps: list[CompressorProcessor] = []
+        # Pre-allocated band-sum accumulator, reused every block (PF-perf-14).
+        self._mix_buf = None
         for i in range(n_bands):
             p = (band_params[i] if band_params and i < len(band_params) else {})
             self._comps.append(CompressorProcessor(
@@ -856,9 +858,20 @@ class MultibandCompressor:
             low, remaining = x.split(remaining)
             bands.append(low)
         bands.append(remaining)
-        out = None
+        # Sum compressed bands into one pre-allocated accumulator (PF-perf-14):
+        # was a fresh (480,) array per `out + y`, ~300 allocs/s on the audio
+        # thread. In-place adds preserve the exact left-to-right f32 result.
+        out = self._mix_buf
+        if out is None or out.shape != block.shape or out.dtype != block.dtype:
+            out = np.empty_like(block)
+            self._mix_buf = out
+        first = True
         for comp, band in zip(self._comps, bands):
             y = comp.process(band)
-            out = y if out is None else out + y
+            if first:
+                np.copyto(out, y)
+                first = False
+            else:
+                out += y
         return out
 

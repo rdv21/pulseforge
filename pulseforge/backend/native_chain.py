@@ -77,19 +77,36 @@ def _compute_spectrum(samples: np.ndarray, fft_size: int, num_points: int) -> li
     magnitude = np.maximum(magnitude, 1e-10)
     db = 20.0 * np.log10(magnitude)
 
-    # Resample to log-spaced points using pre-computed indices
-    points = []
-    for i in range(num_points):
-        idx = _SPEC_BIN_IDX[i]
-        lo = max(0, idx - 1)
-        hi = min(len(db) - 1, idx + 1)
-        level = float(np.mean(db[lo:hi + 1]))
-        # Fixed scale: -60dB..+6dB → 0.0..1.0
-        level = max(-60.0, min(6.0, level))
-        level = (level + 60.0) / 66.0
-        points.append({"freq": float(_LOG_FREQS[i]), "level": level})
+    # Resample to log-spaced points using pre-computed indices.
+    # Vectorised (PF-perf-13): gather all 3-tap windows in one reduction
+    # instead of 64 tiny ``np.mean`` dispatches. Values are bit-identical to
+    # the previous per-point mean (same elements, same order, same reduction).
+    n = int(num_points)
+    idx = _SPEC_BIN_IDX[:n]
+    length = len(db)
+    means = np.empty(n, dtype=np.float64)
+    if length >= 3:
+        windows = np.lib.stride_tricks.sliding_window_view(db, 3)  # windows[k] = db[k:k+3]
+        interior = (idx >= 1) & (idx <= length - 2)
+        if interior.any():
+            means[interior] = windows[idx[interior] - 1].mean(axis=1)
+        left = idx == 0
+        if left.any():
+            means[left] = db[:2].mean()
+        right = idx == length - 1
+        if right.any():
+            means[right] = db[-2:].mean()
+    else:
+        for i in range(n):
+            lo = max(0, int(idx[i]) - 1)
+            hi = min(length - 1, int(idx[i]) + 1)
+            means[i] = float(np.mean(db[lo:hi + 1]))
 
-    return points
+    # Fixed scale: -60dB..+6dB → 0.0..1.0
+    levels = np.clip(means, -60.0, 6.0)
+    levels = (levels + 60.0) / 66.0
+    return [{"freq": float(f), "level": float(lv)}
+            for f, lv in zip(_LOG_FREQS[:n], levels)]
 
 
 # Node names
