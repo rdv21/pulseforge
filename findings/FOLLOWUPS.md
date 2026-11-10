@@ -279,6 +279,26 @@ next wave.
 
 ---
 
+### PF-followup-16 — Backend-misc residuals (non-blocking)
+- **severity**: low
+- **concern**: hardening
+- **location**: pulseforge/backend/soundboard.py (`overwrite_source_file`, `MAX_CLIP_BYTES`), pulseforge/backend/vu_meter.py (`_fallback_loop`)
+- **evidence**: backend-misc verdict (`findings/verify/backend-misc.md`):
+  `overwrite_source_file` (~3045) still calls ffmpeg with no `timeout=` (bounded
+  local input, lower risk); `MAX_CLIP_BYTES` is a post-buffer reject so the true
+  memory bound is `-t 600` (~220 MiB/request) and the comment slightly
+  overstates; `_fallback_loop` has `except Exception: pass` but is dead code.
+- **why**: Minor robustness/comment accuracy; the decode path's real bound is
+  the timeout + `-t`.
+- **fix**: Add a `timeout=` to `overwrite_source_file`; correct the
+  `MAX_CLIP_BYTES` comment (or add a pre-buffer streamed cap); remove the dead
+  `_fallback_loop`.
+- **gate_risk**: low
+- **needs_runtime**: no
+- **status**: open
+
+---
+
 ### PF-followup-2 — Scalar-param validation must be exhaustive, not per-route
 - **severity**: low
 - **concern**: hardening
