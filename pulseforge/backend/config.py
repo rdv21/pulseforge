@@ -31,6 +31,12 @@ _CONFIG_LOCK = threading.RLock()
 _CONFIG_CACHE = None
 _ROUTING_CACHE = None
 
+# Process-wide cache of a LAN token minted when it could not be persisted.
+# Server and ui_host both call ensure_web_token(); without this they could each
+# mint a DIFFERENT random token when config.json is unwritable, so the LAN panel
+# would 401 on every request. One source of truth (PF-hardening-1 verify nit 4).
+_GENERATED_WEB_TOKEN = None
+
 CONFIG_DIR = Path.home() / ".config" / "pulseforge"
 CONFIG_FILE = CONFIG_DIR / "config.json"
 ROUTING_FILE = CONFIG_DIR / "app-routing.json"
@@ -97,6 +103,24 @@ DEFAULT_CONFIG = {
         "wing": 292,
         "tab": None,
     },
+    # Web control panel (PF-hardening-1 / DECISIONS D-1). The panel binds
+    # loopback by default; exposing it on the LAN is an EXPLICIT opt-in that
+    # then REQUIRES a bearer token on every HTTP route and the WebSocket
+    # handshake, and replaces the old wildcard CORS with an allow-list.
+    #   allow_lan:       LAN exposure. Default off — never implicit.
+    #   bind_host:       interface to bind when allow_lan is on (ignored
+    #                    otherwise; default 0.0.0.0 = every NIC).
+    #   token:           shared secret for LAN mode. When left empty and
+    #                    allow_lan is on, one is generated, persisted here and
+    #                    printed once at startup.
+    #   allowed_origins: extra CORS origins accepted in LAN mode. Loopback
+    #                    origins are always accepted; `*` is never sent.
+    "web": {
+        "allow_lan": False,
+        "bind_host": "0.0.0.0",
+        "token": "",
+        "allowed_origins": [],
+    },
     "sample_rate": 48000,
 }
 
@@ -125,7 +149,7 @@ def _fsync_dir(directory):
         os.close(dfd)
 
 
-def _atomic_write_json(path, data):
+def _atomic_write_json(path, data, mode=None):
     """Serialise *data* to *path* atomically.
 
     Writes to a temp file in the same directory and ``os.replace``s it over the
@@ -134,6 +158,10 @@ def _atomic_write_json(path, data):
     one, never a mix. The destination's mode is preserved (a fresh file gets the
     usual umask-respecting 0666 default), and the directory is fsynced after the
     rename for durability. See PF-hardening-3 / PF-architecture-7.
+
+    When *mode* is given it OVERRIDES the preserved/default mode — used for the
+    secret-bearing ``config.json`` (0644 -> 0600) so a LAN auth token is never
+    world-readable (PF-hardening-1 verify nit 2).
     """
     try:
         prev_mode = os.stat(path).st_mode & 0o777
@@ -147,7 +175,9 @@ def _atomic_write_json(path, data):
             json.dump(data, f, indent=2)
             f.flush()
             os.fsync(f.fileno())
-        if prev_mode is not None:
+        if mode is not None:
+            os.chmod(tmp_name, mode)
+        elif prev_mode is not None:
             os.chmod(tmp_name, prev_mode)
         else:
             umask = os.umask(0)
@@ -232,7 +262,7 @@ def save_config(config=None):
     with _CONFIG_LOCK:
         if config is None:
             config = _CONFIG_CACHE if _CONFIG_CACHE is not None else load_config()
-        _atomic_write_json(CONFIG_FILE, config)
+        _atomic_write_json(CONFIG_FILE, config, mode=0o600)
         _CONFIG_CACHE = config
 
 
@@ -275,7 +305,7 @@ def save_routing(routing=None):
     with _CONFIG_LOCK:
         if routing is None:
             routing = _ROUTING_CACHE if _ROUTING_CACHE is not None else load_routing()
-        _atomic_write_json(ROUTING_FILE, routing)
+        _atomic_write_json(ROUTING_FILE, routing, mode=0o600)
         _ROUTING_CACHE = routing
 
 
@@ -286,6 +316,90 @@ def update_routing(mutator):
         result = mutator(routing)
         save_routing(routing)
         return result
+
+
+# ─── Web control-panel binding + auth (PF-hardening-1 / DECISIONS D-1) ────────
+# Loopback is the only implicit bind target. Anything else must be asked for
+# via `web.allow_lan`, and LAN mode always carries a token.
+LOCALHOST_BIND_HOST = "127.0.0.1"
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1", "[::1]"})
+
+
+def is_loopback_host(host) -> bool:
+    """True when *host* names the local machine (and so needs no auth)."""
+    return str(host or "").strip().lower() in _LOOPBACK_HOSTS
+
+
+def resolve_web_settings(cfg=None) -> dict:
+    """Resolve the EFFECTIVE web-server bind + auth settings from config.
+
+    LAN exposure is opt-in: unless ``web.allow_lan`` is true the bind host is
+    forced to loopback, so a config can never expose the panel implicitly.
+    Returns ``{host, allow_lan, token, allowed_origins}``.
+
+    Passing *cfg* inspects that mapping; omitting it reads the shared config.
+    """
+    if cfg is None:
+        cfg = load_config()
+    web = cfg.get("web") or {}
+    allow_lan = bool(web.get("allow_lan", False))
+    bind_host = str(web.get("bind_host") or DEFAULT_CONFIG["web"]["bind_host"]).strip()
+    if not bind_host:
+        bind_host = DEFAULT_CONFIG["web"]["bind_host"]
+    host = bind_host if allow_lan else LOCALHOST_BIND_HOST
+    token = str(web.get("token") or "").strip()
+    origins = [
+        str(o).strip()
+        for o in (web.get("allowed_origins") or [])
+        if str(o).strip()
+    ]
+    return {
+        "host": host,
+        "allow_lan": allow_lan,
+        "token": token,
+        "allowed_origins": origins,
+    }
+
+
+def generate_web_token() -> str:
+    """A fresh, URL-safe random token for LAN auth."""
+    import secrets
+
+    return secrets.token_urlsafe(32)
+
+
+def ensure_web_token(cfg=None) -> str:
+    """Return the LAN auth token, generating + persisting one if needed.
+
+    No-op (returns ``""``) while LAN mode is off — the default localhost panel
+    has no login, so we never invent a token the user did not ask for. Once LAN
+    mode is on and no token is set, a random one is written to ``web.token`` so
+    it stays stable across restarts (and is printed once at startup).
+    """
+    settings = resolve_web_settings(cfg)
+    if not settings["allow_lan"]:
+        return settings["token"]
+    if settings["token"]:
+        return settings["token"]
+
+    global _GENERATED_WEB_TOKEN
+    if _GENERATED_WEB_TOKEN:
+        return _GENERATED_WEB_TOKEN
+
+    token = generate_web_token()
+    _GENERATED_WEB_TOKEN = token
+
+    def _set(c):
+        c.setdefault("web", {})["token"] = token
+
+    try:
+        update_config(_set)
+    except Exception:
+        # Persisting failed — still return the SAME cached token on every call
+        # so the server and ui_host always agree (and this run is authenticated);
+        # the operator can set web.token explicitly.
+        logger.warning("could not persist generated web.token; using it in-memory")
+    return token
 
 
 def list_eq_presets():

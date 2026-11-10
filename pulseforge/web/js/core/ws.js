@@ -70,7 +70,9 @@
   function connect(){
     if (!running) return;
     var proto = (window.location && window.location.protocol === "https:") ? "wss:" : "ws:";
-    var url = proto + "//" + window.location.host + "/ws";
+    var token = (PF.api && typeof PF.api.token === "function") ? PF.api.token() : "";
+    var url = proto + "//" + window.location.host + "/ws"
+      + (token ? "?token=" + encodeURIComponent(token) : "");
     try { sock = new WebSocket(url); }
     catch (e) { sock = null; schedule(); return; }
 
