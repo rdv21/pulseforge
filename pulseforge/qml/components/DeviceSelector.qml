@@ -12,11 +12,11 @@ Item {
     // ─── Signal ───
     signal deviceSelected(string name)
 
-    readonly property color bgCard: "#16161f"
-    readonly property color borderColor: "#252533"
-    readonly property color accent: "#4a9eff"
-    readonly property color textColor: "#c8c8d0"
-    readonly property color textDim: "#6a6a78"
+    readonly property color bgCard: Theme.card
+    readonly property color borderColor: Theme.raised
+    readonly property color accent: Theme.accent
+    readonly property color textColor: Theme.text
+    readonly property color textDim: Theme.textDim
 
     implicitWidth: 200
     implicitHeight: 28
@@ -27,7 +27,7 @@ Item {
 
         Text {
             text: root.label + ":"
-            font.pixelSize: 10
+            font.pixelSize: Theme.sc(10)
             font.bold: true
             color: root.textDim
         }
@@ -48,7 +48,7 @@ Item {
                 anchors.leftMargin: 8
                 anchors.verticalCenter: parent.verticalCenter
                 text: root.selected
-                font.pixelSize: 10
+                font.pixelSize: Theme.sc(10)
                 color: root.textColor
                 elide: Text.ElideRight
                 width: parent.width - 24
@@ -59,7 +59,7 @@ Item {
                 anchors.rightMargin: 6
                 anchors.verticalCenter: parent.verticalCenter
                 text: "▾"
-                font.pixelSize: 10
+                font.pixelSize: Theme.sc(10)
                 color: root.textDim
             }
 
@@ -114,7 +114,7 @@ Item {
                             anchors.leftMargin: 8
                             anchors.verticalCenter: parent.verticalCenter
                             text: modelData
-                            font.pixelSize: 10
+                            font.pixelSize: Theme.sc(10)
                             color: modelData === root.selected ? "white" : root.textColor
                             elide: Text.ElideRight
                             width: parent.width - 16

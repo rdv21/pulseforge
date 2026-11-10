@@ -16,11 +16,11 @@ Item {
     // ─── Signal ───
     signal volChanged(real value)
 
-    readonly property color accent: "#4a9eff"
-    readonly property color accentDim: "#2a5a8a"
-    readonly property color bgDark: "#0e0e16"
-    readonly property color textColor: "#c8c8d0"
-    readonly property color textDim: "#6a6a78"
+    readonly property color accent: Theme.accent
+    readonly property color accentDim: Theme.accentDeep
+    readonly property color bgDark: Theme.bg
+    readonly property color textColor: Theme.text
+    readonly property color textDim: Theme.textDim
 
     // ─── Internal ───
     // _sliderValue: 0.0 (bottom = mute) → 1.0 (top = 100%)
@@ -43,7 +43,7 @@ Item {
         Text {
             visible: fader.showLabel
             text: fader.label
-            font.pixelSize: 10
+            font.pixelSize: Theme.sc(10)
             font.bold: true
             color: fader.textDim
             Layout.alignment: Qt.AlignHCenter
@@ -66,7 +66,7 @@ Item {
                 radius: 4
                 color: fader.bgDark
                 border.width: 1
-                border.color: "#22222e"
+                border.color: Theme.insetLine
                 y: 8
             }
 

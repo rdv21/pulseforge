@@ -7,9 +7,9 @@ import "components"
 ApplicationWindow {
     id: root
     visible: true
-    minimumHeight: 620
+    minimumHeight: Theme.sc(620)
     title: "PulseForge"
-    color: "#0d0d14"
+    color: Theme.bg
     flags: Qt.Window | Qt.WindowStaysOnTopHint
 
     // Close to tray instead of quitting
@@ -18,29 +18,29 @@ ApplicationWindow {
         root.hide()
     }
 
-    // ─── Theme ───────────────────────────────────────────
-    readonly property color bgDark: "#0d0d14"
-    readonly property color bgCard: "#16161f"
-    readonly property color bgCardHover: "#1c1c28"
-    readonly property color borderColor: "#252533"
-    readonly property color accent: "#4a9eff"
-    readonly property color accentDim: "#2a5a8a"
-    readonly property color textColor: "#c8c8d0"
-    readonly property color textDim: "#7a7a88"
-    readonly property color muteRed: "#c04040"
-    readonly property color streamGreen: "#3a8a4a"
+    // ─── Theme ─── (single shared palette: qml/components/Theme.qml, PF-visual-3,9)
+    readonly property color bgDark: Theme.bg
+    readonly property color bgCard: Theme.card
+    readonly property color bgCardHover: Theme.cardHover
+    readonly property color borderColor: Theme.raised
+    readonly property color accent: Theme.accent
+    readonly property color accentDim: Theme.accentDeep
+    readonly property color textColor: Theme.text
+    readonly property color textDim: Theme.textDim
+    readonly property color muteRed: Theme.muteRed
+    readonly property color streamGreen: Theme.streamGreen
 
-    // ─── Layout constants ────────────────────────────────
-    readonly property int stripWidth: 195
-    readonly property int stripSpacing: 6
-    readonly property int layoutMargin: 14
+    // ─── Layout constants ─── (scaled by Theme.scale, PF-visual-14)
+    readonly property int stripWidth: Theme.sc(195)
+    readonly property int stripSpacing: Theme.sc(6)
+    readonly property int layoutMargin: Theme.sc(14)
     readonly property int numStrips: 6
 
     readonly property int minContentWidth: numStrips * stripWidth + (numStrips - 1) * stripSpacing
     readonly property int minWindowWidth: minContentWidth + layoutMargin * 2 + 4
 
     width: minWindowWidth
-    height: 660
+    height: Theme.sc(660)
     minimumWidth: minWindowWidth
 
     // ─── Data from backend ────────────────────────────────
@@ -207,7 +207,7 @@ ApplicationWindow {
 
             Text {
                 text: "PulseForge"
-                font.pixelSize: 16
+                font.pixelSize: Theme.sc(16)
                 font.bold: true
                 color: root.accent
             }
@@ -396,7 +396,7 @@ ApplicationWindow {
 
             Text {
                 text: "🔊 Soundboard"
-                font.pixelSize: 12
+                font.pixelSize: Theme.sc(12)
                 font.bold: true
                 color: root.accent
                 Layout.fillWidth: true
@@ -408,7 +408,7 @@ ApplicationWindow {
                 height: 24
                 contentItem: Text {
                     text: parent.text
-                    font.pixelSize: 11
+                    font.pixelSize: Theme.sc(11)
                     font.bold: true
                     color: parent.pressed ? root.accent : root.textDim
                     anchors.fill: parent
@@ -416,7 +416,7 @@ ApplicationWindow {
                     verticalAlignment: Text.AlignVCenter
                 }
                 background: Rectangle {
-                    color: parent.pressed ? "#1c1c28" : root.bgCard
+                    color: parent.pressed ? Theme.cardHover : root.bgCard
                     border.color: root.borderColor
                     border.width: 1
                     radius: 5
@@ -457,8 +457,8 @@ ApplicationWindow {
         anchors.left: parent.left
         anchors.right: parent.right
         height: message.length > 0 ? 28 : 0
-        color: isError ? "#3a1515" : "#0f1f2a"
-        border.color: isError ? "#5a2525" : root.accentDim
+        color: isError ? Theme.dangerSurface : Theme.accentSurface
+        border.color: isError ? Theme.dangerBorder : root.accentDim
         border.width: 1
         visible: message.length > 0
 
@@ -468,7 +468,7 @@ ApplicationWindow {
             anchors.centerIn: parent
             text: statusBar.message
             color: statusBar.msgColor
-            font.pixelSize: 11
+            font.pixelSize: Theme.sc(11)
             font.family: "monospace"
         }
 
@@ -485,7 +485,7 @@ ApplicationWindow {
         function show(msg, isErr) {
             message = msg
             isError = isErr || false
-            msgColor = isError ? "#ff5555" : root.accent
+            msgColor = isError ? Theme.red : root.accent
             statusTimer.restart()
         }
     }

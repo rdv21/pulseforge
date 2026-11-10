@@ -1,6 +1,6 @@
 # Ship the full web panel (css/js/img live in subdirectories that the
 # per-package globs in pyproject.toml must reach) and the DeepVQE model binary.
 recursive-include pulseforge/web *
-recursive-include pulseforge/qml *.qml *.png
+recursive-include pulseforge/qml *.qml *.png qmldir
 include pulseforge/models/*.onnx
 include pulseforge/Icon.png

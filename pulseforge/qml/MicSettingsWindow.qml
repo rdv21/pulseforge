@@ -8,12 +8,12 @@ Window {
     id: micWindow
     visible: false
     // Dynamic height: fit content, but never exceed 90% of screen
-    width: 600
-    height: Math.min(860, Screen.desktopAvailableHeight * 0.9)
-    minimumWidth: 540
-    minimumHeight: 600
+    width: Theme.sc(600)
+    height: Math.min(Theme.sc(860), Screen.desktopAvailableHeight * 0.9)
+    minimumWidth: Theme.sc(540)
+    minimumHeight: Theme.sc(600)
     title: "PulseForge — Mic Settings"
-    color: "#0d0d14"
+    color: Theme.bg
     flags: Qt.Window | Qt.WindowStaysOnTopHint
 
     property var micSpectrum: []
@@ -30,14 +30,15 @@ Window {
         }
     }
 
-    readonly property color bgDark: "#0d0d14"
-    readonly property color bgCard: "#16161f"
-    readonly property color bgCardHover: "#1c1c28"
-    readonly property color borderColor: "#252533"
-    readonly property color accent: "#4a9eff"
-    readonly property color textColor: "#c8c8d0"
-    readonly property color textDim: "#7a7a88"
-    readonly property color streamGreen: "#3a8a4a"
+    // ─── Theme ─── (shared palette, PF-visual-3,9)
+    readonly property color bgDark: Theme.bg
+    readonly property color bgCard: Theme.card
+    readonly property color bgCardHover: Theme.cardHover
+    readonly property color borderColor: Theme.raised
+    readonly property color accent: Theme.accent
+    readonly property color textColor: Theme.text
+    readonly property color textDim: Theme.textDim
+    readonly property color streamGreen: Theme.streamGreen
 
     Component.onCompleted: loadSettings()
 
@@ -56,7 +57,7 @@ Window {
         dvEnableCheckbox.checked = dv.enabled
         dvCard.sliderValue = dv.strength || 70
         dvStatusText.text = dv.available ? "AI model loaded" : "Model unavailable"
-        dvStatusText.color = dv.available ? micWindow.streamGreen : "#aa4444"
+        dvStatusText.color = dv.available ? micWindow.streamGreen : Theme.red
         // Chain extras (advanced)
         var hpf = s.hpf || {}
         hpfCard.cardEnabled = hpf.enabled !== false
@@ -100,7 +101,7 @@ Window {
 
                 Text {
                     text: "🎤 Mic Settings"
-                    font.pixelSize: 15
+                    font.pixelSize: Theme.sc(15)
                     font.bold: true
                     color: micWindow.accent
                 }
@@ -111,7 +112,7 @@ Window {
                     height: 26
                     contentItem: Text {
                         text: parent.text
-                        font.pixelSize: 11
+                        font.pixelSize: Theme.sc(11)
                         font.bold: true
                         color: parent.pressed ? micWindow.accent : micWindow.textDim
                         anchors.fill: parent
@@ -146,7 +147,7 @@ Window {
                         Text {
                             anchors.centerIn: parent
                             text: modelData
-                            font.pixelSize: 11
+                            font.pixelSize: Theme.sc(11)
                             font.bold: true
                             color: micWindow.micTab === index ? "white" : micWindow.textDim
                         }
@@ -166,7 +167,7 @@ Window {
                 spacing: 8
                 Text {
                     text: "Monitor (route mic to mix)"
-                    font.pixelSize: 11
+                    font.pixelSize: Theme.sc(11)
                     color: micWindow.textDim
                     Layout.fillWidth: true
                 }
@@ -202,7 +203,7 @@ Window {
 
                         Text {
                             text: "Parametric EQ — 8 Band"
-                            font.pixelSize: 12
+                            font.pixelSize: Theme.sc(12)
                             font.bold: true
                             color: micWindow.textDim
                         }
@@ -217,7 +218,7 @@ Window {
                             Text {
                                 anchors.centerIn: parent
                                 text: "✓"
-                                font.pixelSize: 11
+                                font.pixelSize: Theme.sc(11)
                                 font.bold: true
                                 color: "white"
                                 visible: parent.checked
@@ -233,13 +234,13 @@ Window {
                         }
                         Text {
                             text: "Enable"
-                            font.pixelSize: 10
+                            font.pixelSize: Theme.sc(10)
                             color: micWindow.textColor
                         }
                         Item { Layout.fillWidth: true }
                         Text {
                             text: "Preset:"
-                            font.pixelSize: 10
+                            font.pixelSize: Theme.sc(10)
                             color: micWindow.textDim
                         }
                         Rectangle {
@@ -256,14 +257,14 @@ Window {
                                 spacing: 4
                                 Text {
                                     text: micWindow.currentPreset || "Select..."
-                                    font.pixelSize: 10
+                                    font.pixelSize: Theme.sc(10)
                                     color: micWindow.textColor
                                     Layout.fillWidth: true
                                     elide: Text.ElideRight
                                 }
                                 Text {
                                     text: "▾"
-                                    font.pixelSize: 9
+                                    font.pixelSize: Theme.sc(9)
                                     color: micWindow.textDim
                                 }
                             }
@@ -304,7 +305,7 @@ Window {
                                                 anchors.leftMargin: 10
                                                 anchors.verticalCenter: parent.verticalCenter
                                                 text: modelData
-                                                font.pixelSize: 10
+                                                font.pixelSize: Theme.sc(10)
                                                 font.bold: modelData === micWindow.currentPreset
                                                 color: modelData === micWindow.currentPreset ? "white" : micWindow.textColor
                                             }
@@ -337,7 +338,7 @@ Window {
                                             anchors.leftMargin: 10
                                             anchors.verticalCenter: parent.verticalCenter
                                             text: "+ Save current as..."
-                                            font.pixelSize: 10
+                                            font.pixelSize: Theme.sc(10)
                                             color: micWindow.accent
                                         }
                                         MouseArea {
@@ -367,7 +368,7 @@ Window {
 
                     Text {
                         text: "Drag points · Scroll = Q · Double-click = reset"
-                        font.pixelSize: 8
+                        font.pixelSize: Theme.sc(8)
                         color: micWindow.textDim
                         Layout.alignment: Qt.AlignHCenter
                     }
@@ -396,7 +397,7 @@ Window {
 
                         Text {
                             text: "🧠 AI Denoise — DeepVQE"
-                            font.pixelSize: 12
+                            font.pixelSize: Theme.sc(12)
                             font.bold: true
                             color: micWindow.textDim
                             Layout.fillWidth: true
@@ -404,7 +405,7 @@ Window {
                         Text {
                             id: dvStatusText
                             text: "Checking..."
-                            font.pixelSize: 10
+                            font.pixelSize: Theme.sc(10)
                             color: micWindow.textDim
                         }
                         Rectangle {
@@ -418,7 +419,7 @@ Window {
                             Text {
                                 anchors.centerIn: parent
                                 text: "✓"
-                                font.pixelSize: 11
+                                font.pixelSize: Theme.sc(11)
                                 font.bold: true
                                 color: "white"
                                 visible: parent.checked
@@ -434,7 +435,7 @@ Window {
                         }
                         Text {
                             text: "Enable"
-                            font.pixelSize: 10
+                            font.pixelSize: Theme.sc(10)
                             color: micWindow.textColor
                         }
                     }
@@ -474,7 +475,7 @@ Window {
                         spacing: 6
                         Text {
                             text: "🌫 Ambient NR — Room Tone"
-                            font.pixelSize: 12
+                            font.pixelSize: Theme.sc(12)
                             font.bold: true
                             color: micWindow.textDim
                             Layout.fillWidth: true
@@ -487,7 +488,7 @@ Window {
                             border.width: 1
                             border.color: checked ? micWindow.accent : micWindow.borderColor
                             property bool checked: true
-                            Text { anchors.centerIn: parent; text: "✓"; font.pixelSize: 11; font.bold: true; color: "white"; visible: parent.checked }
+                            Text { anchors.centerIn: parent; text: "✓"; font.pixelSize: Theme.sc(11); font.bold: true; color: "white"; visible: parent.checked }
                             MouseArea {
                                 anchors.fill: parent
                                 cursorShape: Qt.PointingHandCursor
@@ -497,7 +498,7 @@ Window {
                                 }
                             }
                         }
-                        Text { text: "Enable"; font.pixelSize: 10; color: micWindow.textColor }
+                        Text { text: "Enable"; font.pixelSize: Theme.sc(10); color: micWindow.textColor }
                     }
                     ProcessingCard {
                         id: anrCard
@@ -574,7 +575,7 @@ Window {
                     spacing: 6
                     Text {
                         text: "🎚 Multiband Compressor (4-band)"
-                        font.pixelSize: 12
+                        font.pixelSize: Theme.sc(12)
                         font.bold: true
                         color: micWindow.textDim
                         Layout.fillWidth: true
@@ -587,7 +588,7 @@ Window {
                         border.width: 1
                         border.color: checked ? micWindow.accent : micWindow.borderColor
                         property bool checked: true
-                        Text { anchors.centerIn: parent; text: "✓"; font.pixelSize: 11; font.bold: true; color: "white"; visible: parent.checked }
+                        Text { anchors.centerIn: parent; text: "✓"; font.pixelSize: Theme.sc(11); font.bold: true; color: "white"; visible: parent.checked }
                         MouseArea {
                             anchors.fill: parent
                             cursorShape: Qt.PointingHandCursor
@@ -597,7 +598,7 @@ Window {
                             }
                         }
                     }
-                    Text { text: "Enable"; font.pixelSize: 10; color: micWindow.textColor }
+                    Text { text: "Enable"; font.pixelSize: Theme.sc(10); color: micWindow.textColor }
                 }
             }
 
@@ -616,7 +617,7 @@ Window {
                     spacing: 6
                     Text {
                         text: "🚪 Gate Auto-Threshold (track noise floor)"
-                        font.pixelSize: 12
+                        font.pixelSize: Theme.sc(12)
                         font.bold: true
                         color: micWindow.textDim
                         Layout.fillWidth: true
@@ -629,7 +630,7 @@ Window {
                         border.width: 1
                         border.color: checked ? micWindow.accent : micWindow.borderColor
                         property bool checked: false
-                        Text { anchors.centerIn: parent; text: "✓"; font.pixelSize: 11; font.bold: true; color: "white"; visible: parent.checked }
+                        Text { anchors.centerIn: parent; text: "✓"; font.pixelSize: Theme.sc(11); font.bold: true; color: "white"; visible: parent.checked }
                         MouseArea {
                             anchors.fill: parent
                             cursorShape: Qt.PointingHandCursor
@@ -639,7 +640,7 @@ Window {
                             }
                         }
                     }
-                    Text { text: "Auto"; font.pixelSize: 10; color: micWindow.textColor }
+                    Text { text: "Auto"; font.pixelSize: Theme.sc(10); color: micWindow.textColor }
                 }
             }
 
@@ -717,7 +718,7 @@ Window {
             TextField {
                 id: presetNameField
                 placeholderText: "Preset name..."
-                font.pixelSize: 12
+                font.pixelSize: Theme.sc(12)
                 Layout.fillWidth: true
                 focus: true
                 onAccepted: {
