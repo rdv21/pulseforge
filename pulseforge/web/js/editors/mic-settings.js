@@ -407,9 +407,12 @@
   /* ── cross-surface sync (Mic Settings window <-> wing) ───────────────────
      The wing and this editor are SEPARATE DOM copies; in the desktop host they
      are separate OS windows, so a write in one leaves the other stale. The
-     backend nudges every WS client on a mic write (web_server {"type":"mic"})
-     and on a preset change ({"type":"preset"}); this window repaints `#popMic`
-     from /api/mic/*. Mirrors panels/mic.js. NO POLLING — nudge-driven only. */
+     backend nudges every WS client on a mic write (web_server {"type":"mic"});
+     this window repaints `#popMic` from /api/mic/*. Mirrors panels/mic.js. NO
+     POLLING — nudge-driven only.
+
+     PF-bug-11: the {"type":"preset"} nudge was dropped (the server never emits
+     it); see onWsMsg below. */
   function refresh() {
     var a = api();
     if (!a || typeof a.get !== "function") return null;
@@ -430,9 +433,11 @@
   function onWsMsg(msg) {
     if (!msg) return;
     if (msg.type === "mic") { try { refresh(); } catch (e) {} }
-    /* a preset changed anywhere (wing profile / another window): refresh the
-       dropdown so it reflects the new `current` without polling. */
-    else if (msg.type === "preset") { try { refreshPresets(); } catch (e) {} }
+    /* PF-bug-11: the `{"type":"preset"}` branch was REMOVED — the server never
+       emits that type, so the dropdown "refresh on preset change anywhere" it
+       promised never fired. Preset changes refresh on the pane's own control;
+       restoring cross-window sync needs a server-side `broadcast_type("preset")`
+       after the EQ preset save/load routes. */
   }
 
   var hydrated = false;

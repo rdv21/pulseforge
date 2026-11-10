@@ -496,9 +496,15 @@
   /* ── cross-surface sync (wing <-> Mic Settings OS window) ───────────────
      The wing and the window are SEPARATE DOM copies — and in the desktop host
      two separate OS windows — so a write in one leaves the other stale. The
-     backend nudges every WS client on a mic write (`{"type":"mic"}`) and on a
-     preset change (`{"type":"preset"}`); each surface re-reads the routes it
-     actually renders here. Mirrors editors/mic-settings.js. */
+     backend nudges every WS client on a mic write (`{"type":"mic"}`); each
+     surface re-reads the routes it actually renders here. Mirrors
+     editors/mic-settings.js.
+
+     PF-bug-11: the `{"type":"preset"}` branch was REMOVED — the server never
+     emits that type (no `broadcast_type("preset")` exists anywhere), so the
+     handler advertised a cross-window preset sync that never fired. Keeping it
+     would imply a working nudge. Restoring it requires a server-side
+     `broadcast_type("preset")` after the EQ preset save/load routes. */
   /* Containment (not equality): DOM labels carry markup/emoji prefixes. */
   function setSwitch(root, label, on) {
     if (!root) return;
@@ -537,8 +543,7 @@
 
     function onWsMsg(msg) {
     if (!msg) return;
-    if (msg.type === "mic") { try { refresh(); } catch (e) {} return; }
-    if (msg.type === "preset") { try { loadPresetsW(); } catch (e) {} }
+    if (msg.type === "mic") { try { refresh(); } catch (e) {} }
   }
 
   /* ── event takeover ─────────────────────────────────────────────────────── */

@@ -122,16 +122,60 @@
     }
     toast(muted ? "All channels muted" : "All channels unmuted", muted ? "err" : "ok");
   }
-  function audition() {
-    post("/api/soundboard/channel/start", { channel: "game" });
-    toast("Auditioning: Game", "info");
+  function clipEditor() {
+    return window.PF && window.PF.editors && window.PF.editors.clip;
   }
+
+  /* §6.5 "audition channel" maps to the backend's per-channel transport and is a
+     TOGGLE, exactly like the equivalent editor action (PF.editors.clip.audition:
+     start -> stop). A one-shot start left the recorder running with no way to
+     stop it from the palette (PF-bug-14), so a repeat run stops the channel we
+     started instead of starting a second one. */
+  var auditioning = null;
+  function audition() {
+    if (auditioning) {
+      post("/api/soundboard/channel/stop", { channel: auditioning });
+      toast("Audition stopped", "info");
+      auditioning = null;
+      return null;
+    }
+    auditioning = "game";
+    post("/api/soundboard/channel/start", { channel: auditioning });
+    toast("Auditioning: Game", "info");
+    return null;
+  }
+
+  /* Publish the LOADED subject, matching the editor's own Publish flow
+     (PF.editors.clip): a mix/capture goes through /mix/publish and a single clip
+     through /clip/publish, and BOTH inspect the response's path/conflict (the
+     editor resolves a name clash via /clip/publish/resolve) rather than trusting
+     a bare HTTP 200. Delegating keeps ONE writer and ONE conflict path
+     (PF-bug-14: the old code always used /clip/publish and reported success on a
+     200 that actually carried {path:null, conflict:{...}}). */
   function publish() {
+    var C = clipEditor();
+    if (C) {
+      var mix = true;                         /* the editor's own default is a mix */
+      try {
+        if (typeof C.showingMix === "function") mix = !!C.showingMix();
+        else if (typeof C.subjectOf === "function") mix = (C.subjectOf().kind === "mix");
+      } catch (e) { mix = true; }
+      var fn = mix ? C.publishMix : C.publishClip;
+      if (typeof fn === "function") { try { fn.call(C); return; } catch (e2) { /* fall through */ } }
+    }
+    /* No clip-editor module: publish the SINGLE clip but still honour conflict
+       state — a 200 with {path:null, conflict:{...}} is a FAILURE, not a save. */
     var inp = document.getElementById("clTitle");
     var name = (inp && inp.value) ? inp.value : "Teamfight Mix";
     var res = post("/api/soundboard/clip/publish", { name: name, overwrite: "false" });
     if (res && typeof res.then === "function") {
-      res.then(function (r) { if (r && r.ok) toast("Published \u201c" + name + "\u201d \u2192 ~/Music/Soundboard REC/", "ok"); });
+      res.then(function (r) {
+        var d = (r && r.data) || {};
+        if (d.path) { toast("Published \u201c" + name + "\u201d \u2192 ~/Music/Soundboard REC/", "ok"); return; }
+        if (d.conflict) { toast("Name in use \u2014 \u201c" + name + "\u201d not saved", "err"); return; }
+        if (r && r.ok) { toast("Publish returned no path", "err"); return; }
+        toast("Publish failed", "err");
+      });
     }
   }
   function pad(n) { return String(n).padStart(2, "0"); }
