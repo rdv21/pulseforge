@@ -8,9 +8,13 @@
      6.5:1 on --s3, still > --txf. */
   --ac:#9CD4F7; --acd:#3DAEE9;
   --amber:#E3B261; --green:#6FD68A; --red:#FF6B7A; --violet:#B18CF7;
-  /* amber used as *text* on a surface; equals --amber in dark, darkened in light
-     so it clears AA on the light mixer strip (verifier nit 3). */
-  --amber-ink:var(--amber);
+  /* Semantic *ink* tokens: the colour a semantic hue is painted with when it is
+     used as TEXT/label on a surface or on its own tinted fill. Equal to the base
+     palette in dark; darkened in light so each clears WCAG AA there. This is the
+     "label-on-fill" ink the strip/clip labels need (PF-followup-6 a/b); the base
+     --amber/--green/... stay free for fills, borders, glows and dots. */
+  --amber-ink:var(--amber); --green-ink:var(--green);
+  --violet-ink:var(--violet); --red-ink:var(--red);
   --railw:72px; --wingw:350px; --r:17px; --r2:12px;
   --meter-h:128px;
   /* transparent margin around #frame in the frameless host, carrying the drop
@@ -41,16 +45,22 @@ html[data-accent="custom"]{--ac:#9CD4F7;--acd:#3DAEE9}
 html[data-theme="light"]{
   --bg:#E9ECF2; --win:#F6F8FB; --s1:#FFFFFF; --s2:#EEF1F6; --s3:#E2E7EF;
   --line:rgba(0,0,0,.08); --line2:rgba(0,0,0,.14);
-  /* PF-visual-2: --txf darkened for AA on light surfaces. #5E6673 is 4.9:1 on
-     --bg and 4.7:1 on --s3 (was #7B8492 = 3.2:1/3.0:1). */
-  --tx:#1B2028; --txd:#4E5765; --txf:#5E6673;
+  /* PF-visual-2: --txf darkened for AA on light surfaces. #5E6673 was 4.9:1 on
+     --bg but only 4.59:1 on the real light mixer strip (#E2E5EB) — razor-thin.
+     #565E6B lifts it to 5.5:1 on --bg, 5.3:1 worst-case --s3, 5.2:1 on the strip
+     (PF-followup-6 d: headroom). */
+  --tx:#1B2028; --txd:#4E5765; --txf:#565E6B;
   /* PF-visual-1: darken the default accent for light theme so accent *text*
-     clears AA. #1A6BA3 = 4.8:1 on --bg, 4.6:1 on the worst light surface --s3
-     (was #9CD4F7 = 1.35:1 on --bg). Per-accent ramps follow below. */
-  --ac:#1A6BA3; --acd:#0E4C77;
-  /* verifier nit 3: amber-as-text on the light strip (strip.mic .sname). #8A5A12
-     is 4.7:1 on the light strip surface (~#E2E5EB). */
-  --amber-ink:#8A5A12;
+     clears AA. #1A6BA3 was 4.83:1 on --bg but 4.53:1 on the light strip.
+     #155F93 = 5.7:1 on --bg, 5.5:1 worst-case --s3, 5.4:1 on the strip
+     (PF-followup-6 d: headroom). Per-accent ramps follow below. */
+  --ac:#155F93; --acd:#0E4C77;
+  /* Semantic inks: darkened so each clears >=4.5:1 on the light strip AND on its
+     own tinted fill. green #166B2E 5.2:1 strip / 4.9:1 on the green fill;
+     amber #7A4E0E 5.7:1 strip / 5.2:1 on the amber fill; violet #6B3FBF 5.4:1;
+     red #A32027 5.9:1 strip / 5.1:1 on the red fill. */
+  --amber-ink:#7A4E0E; --green-ink:#166B2E;
+  --violet-ink:#6B3FBF; --red-ink:#A32027;
   --shadow:0 18px 40px -20px rgba(20,30,50,.35);
 }
 /* PF-visual-1: light-theme accent ramps. Each --ac clears >=4.5:1 on the worst
