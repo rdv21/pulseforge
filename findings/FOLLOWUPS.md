@@ -299,6 +299,25 @@ next wave.
 
 ---
 
+### PF-followup-17 — Visual-polish residuals (non-blocking)
+- **severity**: low
+- **concern**: visual
+- **location**: pulseforge/web/css/app.css (`.sw2.custom`), dark non-default accents in `#popClip`
+- **evidence**: visual-polish final verdict (`findings/verify/visual-polish.md`):
+  `.sw2.custom`'s "+" is `color:#fff` on a theme-independent rainbow gradient
+  (1.21–1.49:1 — equally bad in both themes, pre-existing, not an accent
+  gradient); and with accents now flowing into `#popClip`, the *extreme* dark
+  violet/indigo gradient corner is 4.31/3.82:1 — but the label's glyph band
+  (t≈0.3–0.7) is 5.5–7.0:1, so it is not a reachable text regression.
+- **why**: Pre-existing / unreachable; disclosed rather than hidden.
+- **fix**: Give `.sw2.custom` a theme-aware mark colour; optionally cap the dark
+  accent ramp so its deep corner stays AA.
+- **gate_risk**: low
+- **needs_runtime**: no
+- **status**: open
+
+---
+
 ### PF-followup-2 — Scalar-param validation must be exhaustive, not per-route
 - **severity**: low
 - **concern**: hardening
