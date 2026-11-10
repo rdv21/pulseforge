@@ -245,6 +245,40 @@ next wave.
 
 ---
 
+### PF-followup-14 — Palette audition state duplication + orphaned preset refresh
+- **severity**: low
+- **concern**: ux
+- **location**: pulseforge/web/js/shell/palette.js (audition toggle), pulseforge/web/js/editors/mic-settings.js:660-661 (`refreshPresets`)
+- **evidence**: web-misc verdict (`findings/verify/web-misc.md`): the palette
+  Audition toggle uses a palette-private `auditioning` var instead of delegating
+  to `PF.editors.clip.audition`, so it can desync from the editor / capture-pane
+  state; and `refreshPresets()` is now orphaned (unreferenced, stale comment).
+- **why**: Minor state-desync + dead code.
+- **fix**: Delegate palette Audition to the editor's audition entry point; remove
+  or rewire `refreshPresets`.
+- **gate_risk**: low
+- **needs_runtime**: no
+- **status**: open
+
+---
+
+### PF-followup-15 — Emit `broadcast_type("preset")` on EQ preset save/load
+- **severity**: low
+- **concern**: bug
+- **location**: pulseforge/backend/web_server.py (EQ preset save/load routes)
+- **evidence**: web-misc fix (`findings/verify/web-misc.md`): no code path emits
+  `"preset"`; the dead client handlers were removed. Cross-window EQ-preset sync
+  (`#eqPresetW`) therefore cannot work.
+- **why**: A preset change in one window does not repaint the other's dropdown.
+- **fix**: Add `server.broadcast_type("preset")` after the preset save/load
+  routes and restore the (now-removed) client handlers in `panels/mic.js` and
+  `editors/mic-settings.js`.
+- **gate_risk**: low
+- **needs_runtime**: no
+- **status**: open
+
+---
+
 ### PF-followup-2 — Scalar-param validation must be exhaustive, not per-route
 - **severity**: low
 - **concern**: hardening
