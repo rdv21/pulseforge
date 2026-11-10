@@ -850,6 +850,13 @@ class MultibandCompressor:
             )
 
     def process(self, block: np.ndarray) -> np.ndarray:
+        """Compress each crossover band and sum them.
+
+        The sum is accumulated in an internal, reused scratch buffer to avoid a
+        fresh allocation per ``out + y`` band add (PF-perf-14). The returned
+        array is an independent copy owned by the caller, so retaining it across
+        a later ``process()`` call is safe.
+        """
         if not self.enabled:
             return block
         bands = []
@@ -873,5 +880,8 @@ class MultibandCompressor:
                 first = False
             else:
                 out += y
-        return out
+        # Hand back an independent array: `out` aliases the reused scratch, so
+        # returning it directly would let the next process() silently corrupt a
+        # caller that retained the result.
+        return out.copy()
 
