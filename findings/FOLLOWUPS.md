@@ -130,6 +130,24 @@ next wave.
 
 ---
 
+### PF-followup-8 — `save_config` cache-swap trap + unconditional save (from config re-verification)
+- **severity**: low
+- **concern**: hardening
+- **location**: pulseforge/backend/config.py (`save_config`, `update_config`)
+- **evidence**: Verifier re-verification (`findings/verify/config.md`):
+  (S1) `save_config(fresh_dict)` swaps the shared cache; a thread still holding
+  the previous object can resurrect it — an API trap, unreachable in production
+  (no caller passes a fresh dict); (S4) `update_config` always writes even when
+  the mutator returns `False` (a redundant fsync).
+- **why**: Latent footguns for future callers, not current bugs.
+- **fix**: Make `save_config` merge into the existing cache rather than replace
+  it; skip the write when the mutator signals "no change".
+- **gate_risk**: low
+- **needs_runtime**: no
+- **status**: open
+
+---
+
 ### PF-followup-2 — Scalar-param validation must be exhaustive, not per-route
 - **severity**: low
 - **concern**: hardening
