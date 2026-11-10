@@ -150,31 +150,35 @@
 
   /* PF-bug-1/6: cross-surface ordering for the output/main-mix state. Both this
      panel and the Settings shell read the same GET /api/soundboard/output, and
-     either surface can write it, so the guard lives on ONE shared object
-     (window.PF.soundboardOutputSync) rather than a per-file counter:
-       readSeq   — monotonic; the newest-issued read wins among reads
+     either surface can write it. The WRITE markers therefore live on ONE shared
+     object (window.PF.soundboardOutputSync) so a write in either module freezes
+     reads in both:
        writeSeq  — monotonic; bumped when a write STARTS (a write's own read-back
                    applies only if no newer write started)
        settleSeq — monotonic; bumped when a write SETTLES (a read issued before the
                    settle must not apply)
        inflight  — writes in flight now (a read must not apply while > 0, because
                    its GET may predate the write it races)
+     The newest-READ tracking is PER MODULE (local `outReadSeq`), NOT shared: a
+     failed/404 newest read in one module must not discard a valid older read in
+     the other, and the two modules' nudge reads must not compete.
      RULE: writes beat reads. A hydrate applies only when it is still the newest
-     read, no write is in flight, AND no write has settled since it was issued.
-     This closes the mirror race where a first-open hydrate issued AFTER a toggle
-     returns pre-write server state but would otherwise carry the newer token. */
+     read in THIS module, no write is in flight, AND no write has settled since
+     it was issued. */
   function outSync() {
     var g = window.PF || (window.PF = {});
     var s = g.soundboardOutputSync;
     if (!s || typeof s !== "object") {
-      s = g.soundboardOutputSync = { readSeq: 0, writeSeq: 0, settleSeq: 0, inflight: 0 };
+      s = g.soundboardOutputSync = { writeSeq: 0, settleSeq: 0, inflight: 0 };
     }
     return s;
   }
-  /* A read may apply iff it is the newest read, no write is in flight, and no
-     write has settled since the read was issued. */
+  /* Per-module newest-read token (see outReadFresh). */
+  var outReadSeq = 0;
+  /* A read may apply iff it is the newest read in THIS module, no write is in
+     flight, and no write has settled since the read was issued. */
   function outReadFresh(S, rseq, sseq) {
-    return rseq === S.readSeq && S.inflight === 0 && sseq === S.settleSeq;
+    return rseq === outReadSeq && S.inflight === 0 && sseq === S.settleSeq;
   }
   /* Begin a write: bump writeSeq (so this write's own read-back loses to a newer
      write) and mark it in flight, which freezes reads until `settle()`. */
@@ -1841,7 +1845,7 @@
      must never toast or blank the pane. */
   function loadOutputState() {
     var S = outSync();
-    var rseq = ++S.readSeq;     /* PF-bug-1: newest read wins */
+    var rseq = ++outReadSeq;    /* PF-bug-1: newest read wins (per module) */
     var sseq = S.settleSeq;     /* writes that settle after this read invalidate it */
     return read(getR("/api/soundboard/output"), function (res) {
       if (!outReadFresh(S, rseq, sseq)) return;   /* writes beat reads; stale reads are dropped */

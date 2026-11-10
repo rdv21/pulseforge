@@ -61,22 +61,24 @@
 
   var SINKS = { aux: "pulseforge_aux", stream: "pulseforge_stream" };
 
-  /* PF-bug-6: cross-surface ordering for the output/main-mix pills. The guard is
-     SHARED with the soundboard panel (window.PF.soundboardOutputSync) so a write
-     in one module can invalidate a hydrate in the other. See panels/soundboard.js
-     for the field semantics. RULE: writes beat reads — a read applies only if it
-     is the newest read, no write is in flight, and no write settled since the
-     read was issued. */
+  /* PF-bug-6: cross-surface ordering for the output/main-mix pills. The WRITE
+     markers are SHARED with the soundboard panel (window.PF.soundboardOutputSync)
+     so a write in one module freezes reads in the other; the newest-READ token is
+     PER MODULE so a failed read here cannot discard a valid read in the panel and
+     the two nudge reads do not compete. See panels/soundboard.js for the field
+     semantics. RULE: writes beat reads. */
   function outSync() {
     var g = window.PF || (window.PF = {});
     var s = g.soundboardOutputSync;
     if (!s || typeof s !== "object") {
-      s = g.soundboardOutputSync = { readSeq: 0, writeSeq: 0, settleSeq: 0, inflight: 0 };
+      s = g.soundboardOutputSync = { writeSeq: 0, settleSeq: 0, inflight: 0 };
     }
     return s;
   }
+  /* Per-module newest-read token (kept local so it cannot couple the panel's). */
+  var outReadSeq = 0;
   function outReadFresh(S, rseq, sseq) {
-    return rseq === S.readSeq && S.inflight === 0 && sseq === S.settleSeq;
+    return rseq === outReadSeq && S.inflight === 0 && sseq === S.settleSeq;
   }
   function outWriteBegin() {
     var S = outSync();
@@ -536,7 +538,7 @@
     var a = api();
     if (!a || typeof a.get !== "function") return;
     var S = outSync();
-    var rseq = ++S.readSeq;                /* newest read wins */
+    var rseq = ++outReadSeq;               /* newest read wins (per module) */
     var sseq = S.settleSeq;                /* a write settling later invalidates this read */
     a.get(R_OUT, null, { quiet: true }).then(function (r) {
       if (!outReadFresh(S, rseq, sseq)) return;   /* writes beat reads; stale reads dropped */
@@ -551,7 +553,7 @@
     var a = api();
     if (!a || typeof a.get !== "function") { applyOutState(fallback); return; }
     var S = outSync();
-    var rseq = ++S.readSeq;
+    var rseq = ++outReadSeq;
     var sseq = S.settleSeq;
     a.get(R_OUT, null, { quiet: true }).then(function (g) {
       if (!outReadFresh(S, rseq, sseq)) return;   /* a newer write/read owns the paint */
