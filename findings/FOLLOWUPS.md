@@ -28,6 +28,44 @@ next wave.
 
 ---
 
+### PF-followup-3 — Residual nits from the clip-security fix (non-blocking)
+- **severity**: low
+- **concern**: hardening
+- **location**: pulseforge/backend/web_server.py (`_coerce_float`), soundboard.py (`set_sound_folder`)
+- **evidence**: Verifier pass-2 verdict (`findings/verify/clip-security.md`):
+  (a) `_coerce_float` accepts `nan`, `inf`, `1e400` → HTTP 200 with a non-finite
+  value instead of 400; (b) `set_sound_folder(<missing target>)` is a silent
+  no-op that keeps the old folder (arguably fine, but undocumented); (c) the
+  hardlink case is not covered by the containment tests.
+- **why**: Non-finite gains/trims could propagate into DSP math as NaN; the
+  rest is polish.
+- **fix**: Reject non-finite in `_coerce_float` (400); document the
+  missing-target no-op; add a hardlink test.
+- **gate_risk**: low
+- **needs_runtime**: no
+- **status**: open
+
+---
+
+### PF-followup-4 — Sound-folder anchor is still repointable to any existing dir (deferred to auth)
+- **severity**: medium
+- **concern**: hardening
+- **location**: pulseforge/backend/web_server.py (`/api/settings/sound-folder` route), soundboard.py (`set_sound_folder`)
+- **evidence**: Verifier pass-2 verdict: `set_sound_folder` now refuses `/`,
+  symlinks-to-`/`, missing and non-dir targets, but an API caller can still
+  repoint the anchor to any **existing** directory (`/etc`, `/tmp`, `$HOME`),
+  which then satisfies `is_allowed_source_path` for files under it.
+- **why**: With the current unauthenticated network surface this widens the
+  blast radius of PF-hardening-1. Blocked in practice only by the missing auth.
+- **fix**: Do not chase this in isolation — resolve together with **D-1**
+  (PF-hardening-1: localhost-by-default + LAN token auth). Possibly also pin
+  the sound folder to a user-writable location at the config layer.
+- **gate_risk**: low
+- **needs_runtime**: no
+- **status**: open (deferred to the auth wave)
+
+---
+
 ### PF-followup-2 — Scalar-param validation must be exhaustive, not per-route
 - **severity**: low
 - **concern**: hardening
