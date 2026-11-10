@@ -49,8 +49,35 @@ STREAM_SINK = "pulseforge_stream"
 # Audio extensions accepted by the sound-folder browser (SPEC §2.8).
 AUDIO_EXTS = {".wav", ".mp3", ".ogg", ".flac", ".opus"}
 
+# Editor-clip decode limits (PF-hardening-8). load_sound_file() shells out to
+# ffmpeg and buffers the ENTIRE decoded stream, so an unbounded/hanging input
+# could pin a request thread (ThreadingHTTPServer) or exhaust memory. `-t`
+# bounds the decoded duration at the source, before buffering, and the timeout
+# bounds a wedged ffmpeg. 10 minutes is far longer than any real soundboard clip.
+MAX_CLIP_SECONDS = 600
+CLIP_DECODE_TIMEOUT = 120  # seconds
+# Hard ceiling on the decoded byte count (float32 stereo @ SAMPLE_RATE). A
+# muxer/misbehaving ffmpeg that ignores `-t` still cannot hand us an unbounded
+# buffer: anything past this is rejected.
+MAX_CLIP_BYTES = MAX_CLIP_SECONDS * SAMPLE_RATE * CHANNELS * 4
+
 # Our own scratch exports; never list them as user sounds.
 SCRATCH_FILES = {"_preview.wav", "_publish.wav"}
+
+
+class TabLimitReached(Exception):
+    """Raised by ``SoundboardBackend.add_tab`` once ``MAX_TABS`` is reached.
+
+    The UI caps its page count at 16 as an early hint, but the tab model lives
+    in the backend, so the cap is enforced there too (PF-hardening-6,
+    PF-bug-15): a non-UI caller (or a replayed HTTP request) can no longer grow
+    the board — and the on-disk ``soundboard.json`` — without limit.
+    """
+
+    def __init__(self, max_tabs: int):
+        super().__init__("tab limit reached (%d)" % max_tabs)
+        self.max_tabs = int(max_tabs)
+
 
 # ─── Session store (SPEC §2.13–2.15 / §3.3) ───
 # The last SESSION_KEEP clips/sessions are held newest-first OUTSIDE the sound
@@ -1147,6 +1174,12 @@ class SoundboardBackend:
 
     # ─── Tab model constants ───
     MIN_TABS = 3
+    # Backend cap on the number of tabs. The UI draws the same 16-page rail as
+    # a hint, but `add_tab` refuses past this so the state (and the persisted
+    # config) cannot be inflated by a non-UI/HTTP caller (PF-hardening-6,
+    # PF-bug-15). A board loaded from an OLDER config may exceed it; only new
+    # tabs are refused — reorder/delete of an oversized board still work.
+    MAX_TABS = 16
     SLOTS_PER_TAB = 9
     MAX_TAB_NAME_LEN = 24
 
@@ -1290,10 +1323,14 @@ class SoundboardBackend:
     def add_tab(self) -> int:
         """Append a new empty tab (auto-named) and return its index.
 
-        No backend cap — the UI enforces its own 16-tab display limit.
+        Refuses with ``TabLimitReached`` once ``MAX_TABS`` (16) tabs exist
+        (PF-hardening-6, PF-bug-15). The UI's own 16-page check stays as an
+        early hint; this is the authoritative cap, since the state lives here.
         """
         with self._lock:
             self._reap_locked()
+            if len(self.pages) >= self.MAX_TABS:
+                raise TabLimitReached(self.MAX_TABS)
             self.pages.append([SoundSlot() for _ in range(self.SLOTS_PER_TAB)])
             self.tab_names.append(self._next_free_tab_name())
             self._save_config()
@@ -2889,10 +2926,13 @@ class SoundboardBackend:
         """Decode an audio file into the editor as the current clip.
 
         Uses ffmpeg to decode any supported container to raw float32 PCM
-        (stereo, 48 kHz) — no length cap, so multi-minute files load whole.
-        Re-uses self._current_clip so every existing editor API (info,
-        waveform, trim, preview, publish) works unchanged. Returns True on
-        success; on failure the previous clip (if any) is left untouched.
+        (stereo, 48 kHz). Bounded by `-t`/`timeout` (PF-hardening-8): the decode
+        is capped at MAX_CLIP_SECONDS and a wedged ffmpeg is killed after
+        CLIP_DECODE_TIMEOUT, so a crafted/long input can neither hang the
+        request thread nor grow the buffer without limit. Re-uses
+        self._current_clip so every existing editor API (info, waveform, trim,
+        preview, publish) works unchanged. Returns True on success; on failure
+        the previous clip (if any) is left untouched.
         """
         if not path:
             return False
@@ -2901,13 +2941,22 @@ class SoundboardBackend:
                 return False
             cmd = [
                 "ffmpeg", "-v", "error", "-i", path,
+                "-t", str(MAX_CLIP_SECONDS),
                 "-f", "f32le", "-acodec", "pcm_f32le",
                 "-ac", str(CHANNELS), "-ar", str(SAMPLE_RATE), "-",
             ]
-            result = subprocess.run(cmd, capture_output=True)
+            result = subprocess.run(
+                cmd, capture_output=True, timeout=CLIP_DECODE_TIMEOUT
+            )
             if result.returncode != 0 or not result.stdout:
                 err = result.stderr.decode("utf-8", "replace")[:200]
                 print(f"  Soundboard: load failed for '{Path(path).name}': {err}")
+                return False
+            # Belt-and-braces: a stream longer than the cap (e.g. a muxer that
+            # ignored `-t`) is refused rather than loaded whole.
+            if len(result.stdout) > MAX_CLIP_BYTES:
+                print(f"  Soundboard: load refused for '{Path(path).name}': "
+                      f"decoded {len(result.stdout)} bytes > cap {MAX_CLIP_BYTES}")
                 return False
             samples = np.frombuffer(result.stdout, dtype=np.float32)
             usable = (len(samples) // CHANNELS) * CHANNELS
