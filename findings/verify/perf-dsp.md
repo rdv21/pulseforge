@@ -195,3 +195,124 @@ runtime-reachable path.
    (rfft→complex64) but is numpy-version-dependent; a one-line note that this
    relies on numpy's single-precision FFT would harden it. Not a correctness
    issue on 2.5.4.
+
+---
+
+# Re-verification (pass 2 — final)
+
+Fixer commit `831925e` ("only bypass a unity EQ band when its delay line is
+consistent"). Change under test: `if self._unity and x1 == y1 and x2 == y2:`
+(bitwise), falling through to the verbatim legacy recursion when inconsistent.
+New harnesses in `/tmp/opencode/perf-dsp/p2_*.py`; the "legacy" side is again
+the verbatim pre-commit module. `PYTHONPATH=$PWD`, numpy 2.5.4.
+
+Gate / suite:
+```
+$ make gate                                                       → gate passed
+        ruff OK; smoke-static OK; pytest -q: 82 passed; eslint clean; qmllint clean
+$ PYTHONPATH=$PWD .venv/bin/python -m pytest tests/test_perf_optimizations.py -q
+        → 17 passed
+```
+Gate rules not weakened (commit touches only `dsp.py` and test additions).
+
+## PF-perf-1 — transition click — **UPHELD (fixed); no reachable artifact**
+
+**1) Exact prior repro** (`BiquadPeak(1000 Hz, Q=10)`, 1 kHz sine 0.9, 3×0 dB →
+3×+12 dB → 3×0 dB):
+```
+BEFORE (ece2167): worst |new−legacy| = 2.4142   rel 2.68   (block 6, the click)
+NOW  (831925e):   worst |new−legacy| = 2.50e-5  rel 2.78e-5
+                  transition block 6 diff = 1.42e-5
+```
+The output at the transition now comes from the legacy recursion (skip is not
+taken while inconsistent), so the 2.4-peak ring-out is no longer dropped — only
+the pre-existing static rounding residual remains. 8-band default `EQProcessor`,
+band 4 0→+6→0, 1 kHz sine 0.9: prior rel 0.44 → **now 1.74e-4**.
+
+Starting balanced (boost first, so no static residual precedes the toggle) the
+whole run is **bit-identical** to legacy for all four of my configs
+(1000/Q10/+12, 60/Q10/+12, 250/Q4/−12, 1000/Q1/+6): whole-run and first
+post-toggle block identical.
+
+**2) New-hole hunt — no reachable hole found:**
+- *Rapid toggles*: 2000 blocks toggling +12↔0 **every** block, 3 configs →
+  worst |new−legacy| = **0.0** (the conditioned path never skips while
+  inconsistent; `x1==y1 and x2==y2` is exactly the state-consistency test, and
+  with `b==a` bitwise, that is sufficient for exact identity).
+- *Cascade*: each `BiquadPeak` carries its own state; `EQProcessor` only calls
+  `BiquadPeak.process` (grep: the only production caller of `eq.process` is
+  `native_chain.py:612`). All 8 flat bands skip on every one of 1000 blocks.
+- *Stale/unity*: the condition is per-band and computed from the live delay line;
+  NaN state ⇒ `x1==y1` is False ⇒ recursion (no mis-skip). A coeff change that
+  stays unity (freq/Q change at 0 dB) keeps `b==a`, state stays consistent, skip
+  is exact.
+- *State advance on skip*: for the normal 480-sample block the skip writes
+  `x1n=block[-1], y1n=float(block[-1])` (equal) and `x2n=block[-2],
+  y2n=float(block[-2])` (equal) ⇒ self-sustaining; a later +12 starts correctly
+  (first boosted block after a long skip differs from legacy by 1.5e-5, rel 3e-5).
+- *Steady-state residual*: within the UI-reachable range (freq 60…12000, Q
+  0.3…6.0 — both `ParametricEQ.qml:267` and `eq-display.js:407` clamp Q≤6;
+  web `freqMin:60`) my 60×7 sweep found worst **6.6e-4** (60 Hz/Q6), so the
+  rewritten bound (3e-3) is honest for reachable params. The optimised bypass
+  returns the input **exactly** (`np.array_equal(a,x)` held in every trial); the
+  residual is entirely legacy's own numerical error.
+
+**3) Prior commit genuinely fails the new tests** (extracted `ece2167` dsp.py
+read-only into `/tmp/opencode/perf-dsp/ece_pkg`, current test file copied there):
+```
+PYTHONPATH=/tmp/opencode/perf-dsp/ece_pkg pytest tests/test_perf_optimizations.py
+   → 2 failed (test_eq_unity_skip_bit_identical_across_gain_transition,
+               test_eq_processor_transition_bit_identical), 15 passed
+current worktree → 17 passed
+```
+The two `np.array_equal` transition tests are the exact regression guards and
+correctly discriminate old vs new.
+
+### Non-blocking nits (not reachable / not regressions)
+1. **Short-block skip state advance diverges from legacy** (`blen` 1). After a
+   `blen==1` block the skip sets `x2n=x1, y2n=y2`; legacy's return tuple for
+   `blen==1` reads the *reassigned* local `y2`, which equals the old `y1`, so the
+   two disagree and new's state is left inconsistent. Traced:
+   `blen=2 z=[0,0.3]` → new `[0.114, 0.525]`, legacy `[0, 0.3]`. **Unreachable**:
+   `native_chain` always reads exactly `BUFFER_BYTES` (480) or restarts
+   (`< BUFFER_BYTES` → restart), and `EQProcessor.process` has no other caller.
+   (`blen==0` also diverges — new skip returns cleanly, legacy raises
+   `IndexError` — likewise unreachable.)
+2. **Documented 3e-3 bound is a reachable-range bound, not a global one.**
+   Outside the UI clamp the residual grows: 20 Hz/Q20 ≈ 1.0e-2, 30 Hz/Q100 ≈
+   2.6e-2 (bounded/oscillating, not unbounded). Since `Q≤6`/`freq≥60` are
+   enforced in both UIs and `new == input` exactly (legacy is the one with the
+   error — its unity recursion is numerically lossy at high Q), this is a
+   doc/coverage nit, not an artifact. The test's own comment ("4000 random
+   configs") should say "within reachable freq/Q".
+3. **Perf caveat:** after any gain excursion back to unity the band's state stays
+   inconsistent, so the skip never re-engages (still False after 2000 blocks of
+   sine/noise/zeros) — that band runs the recursion for the rest of the session.
+   Correct, just loses the optimisation. The stated win ("0 loops for the steady
+   flat-EQ default") still holds: a never-touched default EQ skips on every block.
+4. **`float64` input dtype differs by path** (skip preserves input dtype;
+   recursion coerces to the `float32` `_out_buf`). Pre-existing from `ece2167`,
+   unreachable (chain is `float32`).
+
+## PF-perf-2 — re-confirmed **UPHELD** (untouched by `831925e`)
+
+Re-ran pass-1 harness against the verbatim base: 30 mixed-stream seeds +
+200-seed random-parameter fuzz → **0 mismatches** (`equal_nan`); dtypes/promotion
+unchanged (float32 out for f32/f64/int16); 13 scratch ids stable; returned array
+owned and not aliased (mutation + re-run matches a fresh reference); all-NaN
+block → finite zeros and next block bit-identical. NaN guard verbatim.
+
+## Non-finite guards / dependencies
+Unchanged: only `dsp.py` + tests in `831925e`; no import added (numpy-only);
+NR `np.nan_to_num(self._out, …)` intact; `native_chain.py` untouched (its
+sanitizer and 7 per-stage `isfinite` guards remain). Disabled EQ/multiband still
+true identities.
+
+## Pass-2 overall: **PASS-WITH-NITS**
+
+The pass-1 REFUTED is resolved: the non-unity → unity transition no longer drops
+the ring-out (rel 2.68 → 2.8e-5 on the exact repro; 0 on every-block toggles;
+bit-identical to legacy from a balanced start), and the two new transition tests
+fail on `ece2167` and pass now. PF-perf-2 remains bit-identical. The four
+remaining items are documentation/coverage/perf nits with no reachable
+correctness impact. Gate green (82 passed).

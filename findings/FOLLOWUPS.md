@@ -224,6 +224,27 @@ next wave.
 
 ---
 
+### PF-followup-13 — Unity-EQ skip: docs/coverage nits (non-blocking)
+- **severity**: low
+- **concern**: perf
+- **location**: pulseforge/backend/dsp.py (`BiquadPeak` unity skip), documented tolerance
+- **evidence**: perf-dsp final verdict (`findings/verify/perf-dsp.md`):
+  (1) `blen < 2` skip state-advance diverges from legacy, but the chain always
+  uses 480-sample blocks (unreachable); (2) the documented `3e-3` static bound
+  holds only inside the UI clamp (freq≥60, Q≤6) — outside it the residual is
+  legacy's own numerical error, and `new == input` exactly anyway; (3) after a
+  gain excursion a band's skip may not re-engage (perf loss for that band only;
+  flat-EQ default still skips every block); (4) float64-input path differs
+  (pre-existing, unreachable).
+- **why**: No reachable artifact or regression; documentation/coverage polish.
+- **fix**: Guard `blen < 2`; scope/justify the tolerance comment to the UI
+  clamp; optionally resume skipping when the line is consistent again.
+- **gate_risk**: low
+- **needs_runtime**: no
+- **status**: open
+
+---
+
 ### PF-followup-2 — Scalar-param validation must be exhaustive, not per-route
 - **severity**: low
 - **concern**: hardening
