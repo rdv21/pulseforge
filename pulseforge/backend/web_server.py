@@ -337,14 +337,24 @@ class WebServer:
             return bool(self._ws_clients)
 
     def _broadcast(self, message: str):
-        """Send a message to all connected WebSocket clients."""
+        """Send a message to all connected WebSocket clients.
+
+        The client set is snapshotted under ``_ws_lock`` and the lock is released
+        before the (blocking) ``sendall`` calls, so one slow/back-pressured tab
+        can no longer stall every other client's frames or the 30 fps VU push
+        thread (PF-perf-9). Dead connections are collected then discarded under
+        the lock.
+        """
         with self._ws_lock:
-            dead = []
-            for client in self._ws_clients:
-                if not client.send_text(message):
-                    dead.append(client)
-            for client in dead:
-                self._ws_clients.discard(client)
+            clients = list(self._ws_clients)
+        dead = []
+        for client in clients:
+            if not client.send_text(message):
+                dead.append(client)
+        if dead:
+            with self._ws_lock:
+                for client in dead:
+                    self._ws_clients.discard(client)
 
     def broadcast_type(self, kind: str):
         """Nudge every client that a state family changed.
@@ -456,7 +466,7 @@ class WebServer:
         if sb is None:
             return
         try:
-            state = sb.playing_state()
+            state = sb.playing_state(force=force)
         except Exception:
             return
         if not force and state == self._last_sb_state:
