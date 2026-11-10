@@ -48,7 +48,7 @@ include = ["pulseforge*"]
 [tool.setuptools.package-data]
 "pulseforge" = ["Icon.png"]
 "pulseforge.qml" = ["*.qml", "*.png"]
-"pulseforge.qml.components" = ["*.qml"]
+"pulseforge.qml.components" = ["*.qml", "qmldir"]
 "pulseforge.models" = ["*.onnx"]
 # The panel lives in subdirectories (css/, js/**/, img/); globs must reach them.
 "pulseforge.web" = ["index.html", "css/*.css", "js/**/*.js", "img/*"]

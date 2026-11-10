@@ -1,0 +1,11 @@
+module components
+singleton Theme 1.0 Theme.qml
+AppRoutingPanel 1.0 AppRoutingPanel.qml
+ChannelStrip 1.0 ChannelStrip.qml
+DeviceSelector 1.0 DeviceSelector.qml
+Fader 1.0 Fader.qml
+ParametricEQ 1.0 ParametricEQ.qml
+ProcessingCard 1.0 ProcessingCard.qml
+SliderRow 1.0 SliderRow.qml
+ToggleButton 1.0 ToggleButton.qml
+VUMeter 1.0 VUMeter.qml

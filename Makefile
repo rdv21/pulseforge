@@ -46,6 +46,7 @@ install:
 	install -m644 $(QML_DIR)/*.qml $(DESTDIR)$(PYTHON_SITE)/pulseforge/qml/
 	install -m644 $(QML_DIR)/*.png $(DESTDIR)$(PYTHON_SITE)/pulseforge/qml/
 	install -m644 $(QML_CMP)/*.qml $(DESTDIR)$(PYTHON_SITE)/pulseforge/qml/components/
+	install -m644 $(QML_CMP)/qmldir $(DESTDIR)$(PYTHON_SITE)/pulseforge/qml/components/
 	install -m644 $(QML_DIR)/__init__.py $(DESTDIR)$(PYTHON_SITE)/pulseforge/qml/
 	install -m644 $(QML_CMP)/__init__.py $(DESTDIR)$(PYTHON_SITE)/pulseforge/qml/components/
 	# Web panel: css/js/img live in subdirectories, so copy the tree recursively

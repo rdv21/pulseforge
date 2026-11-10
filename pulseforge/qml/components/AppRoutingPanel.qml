@@ -8,21 +8,21 @@ Rectangle {
     property var apps: []
     signal appMoved(string appName, string group, int sinkInputId)
 
-    readonly property color bgDark: "#0d0d14"
-    readonly property color bgCard: "#16161f"
-    readonly property color bgCardHover: "#1c1c28"
-    readonly property color borderColor: "#252533"
-    readonly property color accent: "#4a9eff"
-    readonly property color accentDim: "#2a5a8a"
-    readonly property color textColor: "#c8c8d0"
-    readonly property color textDim: "#6a6a78"
+    readonly property color bgDark: Theme.bg
+    readonly property color bgCard: Theme.card
+    readonly property color bgCardHover: Theme.cardHover
+    readonly property color borderColor: Theme.raised
+    readonly property color accent: Theme.accent
+    readonly property color accentDim: Theme.accentDeep
+    readonly property color textColor: Theme.text
+    readonly property color textDim: Theme.textDim
 
     readonly property var groups: ["GAME", "CHAT", "MEDIA", "AUX"]
 
     // Card sizing
-    readonly property int cardWidth: 153
-    readonly property int cardHeight: 117
-    readonly property int cardSpacing: 10
+    readonly property int cardWidth: Theme.sc(153)
+    readonly property int cardHeight: Theme.sc(117)
+    readonly property int cardSpacing: Theme.sc(10)
 
     color: bgDark
     radius: 0
@@ -40,7 +40,7 @@ Rectangle {
 
             Text {
                 text: "Apps"
-                font.pixelSize: 10
+                font.pixelSize: Theme.sc(10)
                 font.bold: true
                 color: root.textDim
             }
@@ -49,7 +49,7 @@ Rectangle {
 
             Text {
                 text: root.apps.length + " active"
-                font.pixelSize: 9
+                font.pixelSize: Theme.sc(9)
                 color: root.textDim
             }
         }
@@ -97,11 +97,11 @@ Rectangle {
                             color: {
                                 var g = (appCard.appData.group || "aux").toUpperCase()
                                 switch(g) {
-                                    case "GAME": return "#4a9eff"
-                                    case "CHAT": return "#d0a030"
-                                    case "MEDIA": return "#a050d0"
-                                    case "AUX": return "#50a080"
-                                    default: return "#50a080"
+                                    case "GAME": return Theme.accent
+                                    case "CHAT": return Theme.amber
+                                    case "MEDIA": return Theme.violet
+                                    case "AUX": return Theme.green
+                                    default: return Theme.green
                                 }
                             }
                         }
@@ -115,7 +115,7 @@ Rectangle {
                             // App name (top)
                             Text {
                                 text: appCard.appData.name || "?"
-                                font.pixelSize: 10
+                                font.pixelSize: Theme.sc(10)
                                 font.bold: true
                                 color: root.textColor
                                 Layout.alignment: Qt.AlignHCenter
@@ -150,7 +150,7 @@ Rectangle {
                                 Text {
                                     anchors.centerIn: parent
                                     text: appCard.appData.name ? appCard.appData.name.charAt(0).toUpperCase() : "?"
-                                    font.pixelSize: 22
+                                    font.pixelSize: Theme.sc(22)
                                     font.bold: true
                                     color: root.accent
                                     visible: !iconImg.visible || iconImg.status !== Image.Ready
@@ -180,7 +180,7 @@ Rectangle {
                                 // Display text
                                 contentItem: Text {
                                     text: channelCombo.currentText
-                                    font.pixelSize: 10
+                                    font.pixelSize: Theme.sc(10)
                                     font.bold: true
                                     color: root.accent
                                     horizontalAlignment: Text.AlignHCenter
@@ -190,9 +190,9 @@ Rectangle {
 
                                 // Button background
                                 background: Rectangle {
-                                    color: channelCombo.popup.visible ? root.bgCardHover : "#22222e"
+                                    color: channelCombo.popup.visible ? root.bgCardHover : Theme.inset
                                     border.width: 1
-                                    border.color: channelCombo.popup.visible ? root.accent : "#33333f"
+                                    border.color: channelCombo.popup.visible ? root.accent : Theme.insetHi
                                     radius: 4
                                     implicitHeight: 24
                                     implicitWidth: 117
@@ -231,7 +231,7 @@ Rectangle {
                                                     anchors.leftMargin: 10
                                                     anchors.verticalCenter: parent.verticalCenter
                                                     text: modelData
-                                                    font.pixelSize: 10
+                                                    font.pixelSize: Theme.sc(10)
                                                     font.bold: true
                                                     color: modelData === (appCard.appData.group || "aux").toUpperCase()
                                                         ? "white"

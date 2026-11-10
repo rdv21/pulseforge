@@ -34,18 +34,18 @@ Rectangle {
     signal streamVolChanged(real vol)
     signal settingsClicked()
 
-    // ─── Theme ───
-    readonly property color bgCard: "#16161f"
-    readonly property color bgCardHover: "#1c1c28"
-    readonly property color borderColor: "#252533"
-    readonly property color accent: "#4a9eff"
-    readonly property color textColor: "#c8c8d0"
-    readonly property color textDim: "#7a7a88"
-    readonly property color muteRed: "#c04040"
-    readonly property color streamGreen: "#2a8a4a"
-    readonly property color streamGreenBright: "#3aaa5a"
+    // ─── Theme ─── (shared palette, PF-visual-3,9)
+    readonly property color bgCard: Theme.card
+    readonly property color bgCardHover: Theme.cardHover
+    readonly property color borderColor: Theme.raised
+    readonly property color accent: Theme.accent
+    readonly property color textColor: Theme.text
+    readonly property color textDim: Theme.textDim
+    readonly property color muteRed: Theme.muteRed
+    readonly property color streamGreen: Theme.streamGreen
+    readonly property color streamGreenBright: Theme.greenFill
 
-    property int controlWidth: 195
+    property int controlWidth: Theme.sc(195)
 
     color: bgCard
     radius: 10
@@ -56,8 +56,8 @@ Rectangle {
         anchors.fill: parent
         radius: parent.radius
         gradient: Gradient {
-            GradientStop { position: 0.0; color: "#1a1a26" }
-            GradientStop { position: 1.0; color: "#14141c" }
+            GradientStop { position: 0.0; color: Qt.lighter(Theme.card, 1.12) }
+            GradientStop { position: 1.0; color: Qt.darker(Theme.card, 1.05) }
         }
         opacity: 0.6
     }
@@ -74,7 +74,7 @@ Rectangle {
 
             Text {
                 text: strip.name
-                font.pixelSize: 13
+                font.pixelSize: Theme.sc(13)
                 font.bold: true
                 color: strip.textColor
                 horizontalAlignment: Text.AlignHCenter
@@ -90,7 +90,7 @@ Rectangle {
                 Text {
                     anchors.centerIn: parent
                     text: "⚙"
-                    font.pixelSize: 14
+                    font.pixelSize: Theme.sc(14)
                     color: strip.textDim
                 }
 
@@ -118,16 +118,16 @@ Rectangle {
                 visible: strip.showStreamFader
                 height: 26
                 radius: 5
-                color: checked ? strip.streamGreenBright : "#22222e"
+                color: checked ? strip.streamGreenBright : Theme.inset
                 border.width: 1
-                border.color: checked ? strip.streamGreen : "#33333f"
+                border.color: checked ? strip.streamGreen : Theme.insetHi
 
                 Text {
                     anchors.centerIn: parent
                     text: "STREAM"
-                    font.pixelSize: 10
+                    font.pixelSize: Theme.sc(10)
                     font.bold: true
-                    color: parent.checked ? "white" : "#888"
+                    color: parent.checked ? "white" : Theme.textDim
                 }
 
                 MouseArea {
@@ -146,16 +146,16 @@ Rectangle {
                 Layout.fillWidth: true
                 height: 26
                 radius: 5
-                color: checked ? strip.muteRed : "#22222e"
+                color: checked ? strip.muteRed : Theme.inset
                 border.width: 1
-                border.color: checked ? strip.muteRed : "#33333f"
+                border.color: checked ? strip.muteRed : Theme.insetHi
 
                 Text {
                     anchors.centerIn: parent
                     text: "MUTE"
-                    font.pixelSize: 10
+                    font.pixelSize: Theme.sc(10)
                     font.bold: true
-                    color: parent.checked ? "white" : "#888"
+                    color: parent.checked ? "white" : Theme.textDim
                 }
 
                 MouseArea {
@@ -184,7 +184,7 @@ Rectangle {
 
                 Text {
                     text: "STR"
-                    font.pixelSize: 10
+                    font.pixelSize: Theme.sc(10)
                     font.bold: true
                     color: strip.streamGreen
                     Layout.alignment: Qt.AlignHCenter
@@ -196,9 +196,9 @@ Rectangle {
                     Layout.preferredWidth: 22
                     Layout.fillHeight: true
                     Layout.preferredHeight: 100
-                    tintGreen: "#3a9a5a"
-                    tintYellow: "#aabd3a"
-                    // Disable mock animation, use real data
+                    // Colours come from the shared VUMeter palette (PF-visual-7):
+                    // no per-strip tint overrides, so channel and master meters
+                    // render the same level in the same colours.
                     mockAnimation: false
                     targetPeak: strip.streamVuValue
                 }
@@ -215,7 +215,7 @@ Rectangle {
 
                 Text {
                     text: Math.round(streamFader._sliderValue * 100) + "%"
-                    font.pixelSize: 9
+                    font.pixelSize: Theme.sc(9)
                     font.family: "monospace"
                     color: strip.streamGreen
                     Layout.alignment: Qt.AlignHCenter
@@ -230,7 +230,7 @@ Rectangle {
 
                 Text {
                     text: "VOL"
-                    font.pixelSize: 10
+                    font.pixelSize: Theme.sc(10)
                     font.bold: true
                     color: strip.accent
                     Layout.alignment: Qt.AlignHCenter
@@ -259,7 +259,7 @@ Rectangle {
 
                 Text {
                     text: Math.round(volFader._sliderValue * 100) + "%"
-                    font.pixelSize: 9
+                    font.pixelSize: Theme.sc(9)
                     font.family: "monospace"
                     color: strip.accent
                     Layout.alignment: Qt.AlignHCenter
@@ -271,7 +271,7 @@ Rectangle {
             visible: strip.showApps
             Layout.fillWidth: true
             text: strip.appsText
-            font.pixelSize: 9
+            font.pixelSize: Theme.sc(9)
             color: strip.textDim
             wrapMode: Text.Wrap
             horizontalAlignment: Text.AlignHCenter

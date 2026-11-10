@@ -7,25 +7,25 @@ import "components"
 Window {
     id: sbWindow
     visible: false
-    width: 560
-    height: 760
-    minimumWidth: 480
-    minimumHeight: 680
+    width: Theme.sc(560)
+    height: Theme.sc(760)
+    minimumWidth: Theme.sc(480)
+    minimumHeight: Theme.sc(680)
     title: "PulseForge — Soundboard"
-    color: "#0d0d14"
+    color: Theme.bg
     flags: Qt.Window | Qt.WindowStaysOnTopHint
 
-    readonly property color bgDark: "#0d0d14"
-    readonly property color bgCard: "#16161f"
-    readonly property color borderColor: "#252533"
-    readonly property color accent: "#4a9eff"
-    readonly property color accentDim: "#2a5a8a"
-    readonly property color textColor: "#c8c8d0"
-    readonly property color textDim: "#7a7a88"
-    readonly property color streamGreen: "#3a8a4a"
-    readonly property color recordRed: "#aa3333"
-    readonly property color trimColor: "#ff8c42"
-    readonly property color publishGold: "#d4a017"
+    readonly property color bgDark: Theme.bg
+    readonly property color bgCard: Theme.card
+    readonly property color borderColor: Theme.raised
+    readonly property color accent: Theme.accent
+    readonly property color accentDim: Theme.accentDeep
+    readonly property color textColor: Theme.text
+    readonly property color textDim: Theme.textDim
+    readonly property color streamGreen: Theme.green
+    readonly property color recordRed: Theme.red
+    readonly property color trimColor: Theme.trim
+    readonly property color publishGold: Theme.gold
 
     property int currentPage: 0
     // Tab strip model (names are parallel to the backend's pages)
@@ -350,7 +350,7 @@ Window {
 
             Text {
                 text: editorMode ? "🔊 Soundboard ← Clip Editor" : "🔊 Soundboard"
-                font.pixelSize: 15
+                font.pixelSize: Theme.sc(15)
                 font.bold: true
                 color: sbWindow.accent
             }
@@ -364,7 +364,7 @@ Window {
                 height: 24
                 contentItem: Text {
                     text: parent.text
-                    font.pixelSize: 10
+                    font.pixelSize: Theme.sc(10)
                     font.bold: true
                     color: parent.pressed ? sbWindow.accent : sbWindow.accentDim
                     anchors.fill: parent
@@ -391,7 +391,7 @@ Window {
                 height: 24
                 contentItem: Text {
                     text: parent.text
-                    font.pixelSize: 11
+                    font.pixelSize: Theme.sc(11)
                     font.bold: true
                     color: parent.pressed ? sbWindow.accent : sbWindow.textDim
                     anchors.fill: parent
@@ -399,7 +399,7 @@ Window {
                     verticalAlignment: Text.AlignVCenter
                 }
                 background: Rectangle {
-                    color: parent.pressed ? "#1c1c28" : sbWindow.bgCard
+                    color: parent.pressed ? Theme.cardHover : sbWindow.bgCard
                     border.color: sbWindow.borderColor
                     border.width: 1
                     radius: 5
@@ -424,7 +424,7 @@ Window {
                 Layout.fillWidth: true
                 height: 32
                 radius: 5
-                color: "#2a2a1a"
+                color: Theme.goldSurface
                 border.width: 1
                 border.color: sbWindow.publishGold
                 visible: assignMode
@@ -436,7 +436,7 @@ Window {
 
                     Text {
                         text: "📎 '" + publishedName + "' — click a slot to assign, or"
-                        font.pixelSize: 11
+                        font.pixelSize: Theme.sc(11)
                         color: sbWindow.publishGold
                         Layout.fillWidth: true
                     }
@@ -447,7 +447,7 @@ Window {
                         height: 20
                         contentItem: Text {
                             text: parent.text
-                            font.pixelSize: 9
+                            font.pixelSize: Theme.sc(9)
                             color: sbWindow.textDim
                             anchors.fill: parent
                             horizontalAlignment: Text.AlignHCenter
@@ -487,7 +487,7 @@ Window {
                     Text {
                         anchors.centerIn: parent
                         text: "‹"
-                        font.pixelSize: 14
+                        font.pixelSize: Theme.sc(14)
                         font.bold: true
                         color: sbWindow.textDim
                     }
@@ -553,7 +553,7 @@ Window {
                                         anchors.rightMargin: tabChip._canDelete ? 15 : 6
                                         anchors.verticalCenter: parent.verticalCenter
                                         text: modelData
-                                        font.pixelSize: 11
+                                        font.pixelSize: Theme.sc(11)
                                         font.bold: sbWindow.currentPage === index
                                         color: sbWindow.currentPage === index ? "white" : sbWindow.textDim
                                         elide: Text.ElideRight
@@ -578,17 +578,17 @@ Window {
                                         width: 14
                                         height: 14
                                         radius: 7
-                                        color: tabXMA.containsMouse ? "#aa3333" : "#1a1a24"
+                                        color: tabXMA.containsMouse ? Theme.red : Theme.inset
                                         border.width: 1
-                                        border.color: tabXMA.containsMouse ? "#ff4444" : "#333340"
+                                        border.color: tabXMA.containsMouse ? Theme.red : Theme.insetHi
                                         z: 10
 
                                         Text {
                                             anchors.centerIn: parent
                                             text: "✕"
-                                            font.pixelSize: 8
+                                            font.pixelSize: Theme.sc(8)
                                             font.bold: true
-                                            color: tabXMA.containsMouse ? "white" : "#7a7a88"
+                                            color: tabXMA.containsMouse ? "white" : Theme.textDim
                                         }
                                         MouseArea {
                                             id: tabXMA
@@ -614,7 +614,7 @@ Window {
                                 Text {
                                     anchors.centerIn: parent
                                     text: "+"
-                                    font.pixelSize: 15
+                                    font.pixelSize: Theme.sc(15)
                                     font.bold: true
                                     color: addMA.containsMouse ? sbWindow.accent : sbWindow.textDim
                                 }
@@ -669,7 +669,7 @@ Window {
                     Text {
                         anchors.centerIn: parent
                         text: "›"
-                        font.pixelSize: 14
+                        font.pixelSize: Theme.sc(14)
                         font.bold: true
                         color: sbWindow.textDim
                     }
@@ -690,7 +690,7 @@ Window {
                 id: tabNameField
                 Layout.fillWidth: true
                 height: 26
-                font.pixelSize: 11
+                font.pixelSize: Theme.sc(11)
                 color: sbWindow.textColor
                 placeholderText: "Tab name"
                 maximumLength: 24
@@ -745,7 +745,7 @@ Window {
 
                 Text {
                     text: "Output:"
-                    font.pixelSize: 10
+                    font.pixelSize: Theme.sc(10)
                     color: sbWindow.textDim
                 }
 
@@ -753,7 +753,7 @@ Window {
                     id: outputCombo
                     Layout.fillWidth: true
                     model: ["Aux", "Stream"]
-                    font.pixelSize: 10
+                    font.pixelSize: Theme.sc(10)
                     onActivated: {
                         var target = _indexToTarget(currentIndex)
                         sbWindow.outputTarget = target
@@ -767,7 +767,7 @@ Window {
                 CheckBox {
                     id: mainMixChk
                     text: "Main mix"
-                    font.pixelSize: 10
+                    font.pixelSize: Theme.sc(10)
                     checked: sbWindow.mainMix
                     onToggled: {
                         sbWindow.mainMix = checked
@@ -780,9 +780,9 @@ Window {
                         x: mainMixChk.leftPadding
                         y: mainMixChk.topPadding + mainMixChk.availableHeight / 2 - height / 2
                         radius: 7
-                        color: mainMixChk.checked ? "#3a8a4a" : "#aa3333"
+                        color: mainMixChk.checked ? Theme.green : Theme.red
                         border.width: 1
-                        border.color: mainMixChk.checked ? "#3a8a4a" : "#aa3333"
+                        border.color: mainMixChk.checked ? Theme.green : Theme.red
                     }
                     contentItem: Text {
                         text: mainMixChk.text
@@ -820,8 +820,8 @@ Window {
                             Layout.fillHeight: true
                             radius: 8
                             color: {
-                                if (assignMode) return "#2a2a1a"
-                                return isAssigned ? "#1a2a3a" : sbWindow.bgDark
+                                if (assignMode) return Theme.goldSurface
+                                return isAssigned ? Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.12) : sbWindow.bgDark
                             }
                             border.width: assignMode ? 2 : 1
                             border.color: {
@@ -843,17 +843,17 @@ Window {
                                 width: 16
                                 height: 16
                                 radius: 8
-                                color: clearMA.containsMouse ? "#aa3333" : "#1a1a24"
+                                color: clearMA.containsMouse ? Theme.red : Theme.inset
                                 border.width: 1
-                                border.color: clearMA.containsMouse ? "#ff4444" : "#333340"
+                                border.color: clearMA.containsMouse ? Theme.red : Theme.insetHi
                                 z: 10
 
                                 Text {
                                     anchors.centerIn: parent
                                     text: "✕"
-                                    font.pixelSize: 9
+                                    font.pixelSize: Theme.sc(9)
                                     font.bold: true
-                                    color: clearMA.containsMouse ? "white" : "#7a7a88"
+                                    color: clearMA.containsMouse ? "white" : Theme.textDim
                                 }
 
                                 MouseArea {
@@ -878,17 +878,17 @@ Window {
                                 width: 16
                                 height: 16
                                 radius: 8
-                                color: pencilMA.containsMouse ? sbWindow.accentDim : "#1a1a24"
+                                color: pencilMA.containsMouse ? sbWindow.accentDim : Theme.inset
                                 border.width: 1
-                                border.color: pencilMA.containsMouse ? sbWindow.accent : "#333340"
+                                border.color: pencilMA.containsMouse ? sbWindow.accent : Theme.insetHi
                                 z: 10
 
                                 Text {
                                     anchors.centerIn: parent
                                     text: "✎"
-                                    font.pixelSize: 9
+                                    font.pixelSize: Theme.sc(9)
                                     font.bold: true
-                                    color: pencilMA.containsMouse ? "white" : "#7a7a88"
+                                    color: pencilMA.containsMouse ? "white" : Theme.textDim
                                 }
 
                                 MouseArea {
@@ -907,7 +907,7 @@ Window {
 
                                 Text {
                                     text: isAssigned ? slotName : (assignMode ? "→ Assign here" : "Empty")
-                                    font.pixelSize: 11
+                                    font.pixelSize: Theme.sc(11)
                                     font.bold: isAssigned || assignMode
                                     color: assignMode ? sbWindow.publishGold : (isAssigned ? sbWindow.textColor : sbWindow.textDim)
                                     Layout.fillWidth: true
@@ -917,14 +917,14 @@ Window {
 
                                 Text {
                                     text: isAssigned ? "▶" : (assignMode ? "📎" : "+")
-                                    font.pixelSize: 24
+                                    font.pixelSize: Theme.sc(24)
                                     color: assignMode ? sbWindow.publishGold : (isAssigned ? sbWindow.accent : sbWindow.textDim)
                                     Layout.alignment: Qt.AlignHCenter
                                 }
 
                                 Text {
                                     text: index + 1
-                                    font.pixelSize: 8
+                                    font.pixelSize: Theme.sc(8)
                                     color: sbWindow.textDim
                                     Layout.alignment: Qt.AlignHCenter | Qt.AlignBottom
                                 }
@@ -964,7 +964,7 @@ Window {
 
                 Text {
                     text: "Master"
-                    font.pixelSize: 11
+                    font.pixelSize: Theme.sc(11)
                     font.bold: true
                     color: sbWindow.textDim
                 }
@@ -985,7 +985,7 @@ Window {
 
                 Text {
                     text: Math.round(masterSlider.value) + "%"
-                    font.pixelSize: 10
+                    font.pixelSize: Theme.sc(10)
                     color: sbWindow.accent
                     font.family: "monospace"
                     Layout.preferredWidth: 40
@@ -1014,7 +1014,7 @@ Window {
 
                         Text {
                             text: "Live Recording (15s ring buffer)"
-                            font.pixelSize: 12
+                            font.pixelSize: Theme.sc(12)
                             font.bold: true
                             color: sbWindow.textDim
                             Layout.fillWidth: true
@@ -1035,9 +1035,9 @@ Window {
                                 x: parent.leftPadding
                                 y: parent.topPadding + parent.availableHeight / 2 - height / 2
                                 radius: 8
-                                color: parent.checked ? sbWindow.streamGreen : "#333340"
+                                color: parent.checked ? sbWindow.streamGreen : Theme.insetHi
                                 border.width: 1
-                                border.color: parent.checked ? "#4a9a5a" : sbWindow.borderColor
+                                border.color: parent.checked ? Theme.greenFill : sbWindow.borderColor
 
                                 Rectangle {
                                     x: parent.parent.checked ? 20 : 2
@@ -1052,7 +1052,7 @@ Window {
 
                             contentItem: Text {
                                 text: parent.checked ? "ON" : "OFF"
-                                font.pixelSize: 9
+                                font.pixelSize: Theme.sc(9)
                                 font.bold: true
                                 color: parent.checked ? sbWindow.streamGreen : sbWindow.textDim
                                 leftPadding: 40
@@ -1081,7 +1081,7 @@ Window {
 
                         Text {
                             text: "● REC"
-                            font.pixelSize: 10
+                            font.pixelSize: Theme.sc(10)
                             font.bold: true
                             color: sbWindow.recordRed
                             visible: sbWindow.recState
@@ -1107,7 +1107,7 @@ Window {
                                 Text {
                                     anchors.centerIn: parent
                                     text: modelData.charAt(0).toUpperCase() + modelData.slice(1)
-                                    font.pixelSize: 10
+                                    font.pixelSize: Theme.sc(10)
                                     font.bold: sbWindow.selectedChannel === modelData
                                     color: sbWindow.selectedChannel === modelData ? "white" : sbWindow.textDim
                                 }
@@ -1137,17 +1137,17 @@ Window {
 
                             onPaint: {
                                 var ctx = getContext("2d")
-                                ctx.fillStyle = "#0d0d14"
+                                ctx.fillStyle = Theme.bg
                                 ctx.fillRect(0, 0, width, height)
                                 var peaks = sbWindow.liveWaveform
                                 if (peaks.length === 0) {
-                                    ctx.strokeStyle = "#252533"
+                                    ctx.strokeStyle = Theme.raised
                                     ctx.lineWidth = 1
                                     ctx.beginPath()
                                     ctx.moveTo(0, height / 2)
                                     ctx.lineTo(width, height / 2)
                                     ctx.stroke()
-                                    ctx.fillStyle = "#7a7a88"
+                                    ctx.fillStyle = Theme.textDim
                                     ctx.font = "10px monospace"
                                     ctx.fillText("Waiting for audio...", 10, height / 2 + 4)
                                     return
@@ -1158,12 +1158,12 @@ Window {
                                     var x = i * barWidth
                                     var peakH = peaks[i].peak * mid
                                     var rmsH = peaks[i].rms * mid
-                                    ctx.fillStyle = "#2a5a8a"
+                                    ctx.fillStyle = Theme.accentDeep
                                     ctx.fillRect(x, mid - rmsH, barWidth - 1, rmsH * 2)
-                                    ctx.fillStyle = "#4a9eff"
+                                    ctx.fillStyle = Theme.accent
                                     ctx.fillRect(x, mid - peakH, barWidth - 1, peakH * 2)
                                 }
-                                ctx.strokeStyle = "#252533"
+                                ctx.strokeStyle = Theme.raised
                                 ctx.lineWidth = 1
                                 ctx.beginPath()
                                 ctx.moveTo(0, mid)
@@ -1184,7 +1184,7 @@ Window {
                             height: 32
                             contentItem: Text {
                                 text: parent.text
-                                font.pixelSize: 12
+                                font.pixelSize: Theme.sc(12)
                                 font.bold: true
                                 color: parent.enabled ? sbWindow.accent : sbWindow.textDim
                                 anchors.fill: parent
@@ -1210,7 +1210,7 @@ Window {
 
                         Text {
                             text: hasClip ? "Clip ready →" : ""
-                            font.pixelSize: 10
+                            font.pixelSize: Theme.sc(10)
                             color: sbWindow.streamGreen
                             visible: hasClip
                         }
@@ -1249,7 +1249,7 @@ Window {
 
                         Text {
                             text: "Waveform Editor"
-                            font.pixelSize: 12
+                            font.pixelSize: Theme.sc(12)
                             font.bold: true
                             color: sbWindow.textDim
                         }
@@ -1258,7 +1258,7 @@ Window {
                         Text {
                             text: "Source: " + sbWindow._basename(sbWindow.clipSource)
                             visible: sbWindow.clipSource !== ""
-                            font.pixelSize: 10
+                            font.pixelSize: Theme.sc(10)
                             color: sbWindow.accent
                             elide: Text.ElideRight
                             Layout.maximumWidth: 200
@@ -1274,7 +1274,7 @@ Window {
                                 var td = (trimEnd - trimStart).toFixed(2)
                                 return ts + "s — " + te + "s (" + td + "s)"
                             }
-                            font.pixelSize: 10
+                            font.pixelSize: Theme.sc(10)
                             color: sbWindow.textColor
                             font.family: "monospace"
                         }
@@ -1292,18 +1292,18 @@ Window {
                             onPaint: {
                                 var ctx = getContext("2d")
                                 var w = width, h = height
-                                ctx.fillStyle = "#0d0d14"
+                                ctx.fillStyle = Theme.bg
                                 ctx.fillRect(0, 0, w, h)
 
                                 var peaks = sbWindow.clipWaveform
                                 if (peaks.length === 0) {
-                                    ctx.strokeStyle = "#252533"
+                                    ctx.strokeStyle = Theme.raised
                                     ctx.lineWidth = 1
                                     ctx.beginPath()
                                     ctx.moveTo(0, h / 2)
                                     ctx.lineTo(w, h / 2)
                                     ctx.stroke()
-                                    ctx.fillStyle = "#7a7a88"
+                                    ctx.fillStyle = Theme.textDim
                                     ctx.font = "12px monospace"
                                     ctx.fillText("No clip captured", 10, h / 2 + 4)
                                     return
@@ -1326,14 +1326,14 @@ Window {
                                     var timePos = frac * sbWindow.clipDuration
                                     var inTrim = timePos >= sbWindow.trimStart && timePos <= sbWindow.trimEnd
 
-                                    ctx.fillStyle = inTrim ? "#2a6a4a" : "#1a2a1a"
+                                    ctx.fillStyle = inTrim ? Theme.greenFill : Theme.textFaint
                                     ctx.fillRect(x, mid - rmsH, barWidth - 1, rmsH * 2)
 
-                                    ctx.fillStyle = inTrim ? "#3a8a4a" : "#2a3a2a"
+                                    ctx.fillStyle = inTrim ? Theme.green : Qt.darker(Theme.textFaint, 1.3)
                                     ctx.fillRect(x, mid - peakH, barWidth - 1, peakH * 2)
                                 }
 
-                                ctx.strokeStyle = "#252533"
+                                ctx.strokeStyle = Theme.raised
                                 ctx.lineWidth = 1
                                 ctx.beginPath()
                                 ctx.moveTo(0, mid)
@@ -1347,7 +1347,7 @@ Window {
                                 ctx.fillRect(0, 0, trimX1, h)
                                 ctx.fillRect(trimX2, 0, w - trimX2, h)
 
-                                ctx.strokeStyle = "#ff8c42"
+                                ctx.strokeStyle = Theme.trim
                                 ctx.lineWidth = 2
                                 ctx.beginPath()
                                 ctx.moveTo(trimX1, 0)
@@ -1356,7 +1356,7 @@ Window {
                                 ctx.lineTo(trimX2, h)
                                 ctx.stroke()
 
-                                ctx.fillStyle = "#ff8c42"
+                                ctx.fillStyle = Theme.trim
                                 ctx.beginPath()
                                 ctx.moveTo(trimX1 - 6, 0)
                                 ctx.lineTo(trimX1 + 6, 0)
@@ -1417,21 +1417,21 @@ Window {
 
                         Text {
                             text: "0.0s"
-                            font.pixelSize: 8
+                            font.pixelSize: Theme.sc(8)
                             color: sbWindow.textDim
                             font.family: "monospace"
                         }
                         Item { Layout.fillWidth: true }
                         Text {
                             text: (clipDuration / 2).toFixed(1) + "s"
-                            font.pixelSize: 8
+                            font.pixelSize: Theme.sc(8)
                             color: sbWindow.textDim
                             font.family: "monospace"
                         }
                         Item { Layout.fillWidth: true }
                         Text {
                             text: clipDuration.toFixed(1) + "s"
-                            font.pixelSize: 8
+                            font.pixelSize: Theme.sc(8)
                             color: sbWindow.textDim
                             font.family: "monospace"
                         }
@@ -1444,7 +1444,7 @@ Window {
 
                         Text {
                             text: "Start"
-                            font.pixelSize: 10
+                            font.pixelSize: Theme.sc(10)
                             color: sbWindow.textDim
                         }
 
@@ -1466,7 +1466,7 @@ Window {
 
                         Text {
                             text: trimStart.toFixed(2) + "s"
-                            font.pixelSize: 10
+                            font.pixelSize: Theme.sc(10)
                             color: sbWindow.trimColor
                             font.family: "monospace"
                             Layout.preferredWidth: 50
@@ -1479,7 +1479,7 @@ Window {
 
                         Text {
                             text: "End"
-                            font.pixelSize: 10
+                            font.pixelSize: Theme.sc(10)
                             color: sbWindow.textDim
                         }
 
@@ -1501,7 +1501,7 @@ Window {
 
                         Text {
                             text: trimEnd.toFixed(2) + "s"
-                            font.pixelSize: 10
+                            font.pixelSize: Theme.sc(10)
                             color: sbWindow.trimColor
                             font.family: "monospace"
                             Layout.preferredWidth: 50
@@ -1515,7 +1515,7 @@ Window {
 
                         Text {
                             text: "Gain"
-                            font.pixelSize: 10
+                            font.pixelSize: Theme.sc(10)
                             color: sbWindow.textDim
                         }
 
@@ -1538,7 +1538,7 @@ Window {
 
                         Text {
                             text: Math.round(sbWindow.clipGain * 100) + "% · " + sbWindow.gainDbText(sbWindow.clipGain * 100)
-                            font.pixelSize: 10
+                            font.pixelSize: Theme.sc(10)
                             color: sbWindow.textColor
                             font.family: "monospace"
                             Layout.preferredWidth: 108
@@ -1551,9 +1551,9 @@ Window {
                             height: 12
                             radius: 2
                             Layout.alignment: Qt.AlignVCenter
-                            color: sbWindow.clipClipping ? "#ff3030" : "#2a2a2a"
+                            color: sbWindow.clipClipping ? Theme.red : Theme.inset
                             border.width: 1
-                            border.color: sbWindow.clipClipping ? "#ff8080" : sbWindow.borderColor
+                            border.color: sbWindow.clipClipping ? Theme.dangerText : sbWindow.borderColor
                             visible: hasClip
                         }
 
@@ -1563,7 +1563,7 @@ Window {
                             height: 26
                             contentItem: Text {
                                 text: parent.text
-                                font.pixelSize: 10
+                                font.pixelSize: Theme.sc(10)
                                 font.bold: true
                                 color: parent.enabled ? sbWindow.textColor : sbWindow.textDim
                                 anchors.fill: parent
@@ -1600,7 +1600,7 @@ Window {
                             height: 30
                             contentItem: Text {
                                 text: parent.text
-                                font.pixelSize: 11
+                                font.pixelSize: Theme.sc(11)
                                 font.bold: true
                                 color: parent.enabled ? (clipPlaying ? sbWindow.recordRed : sbWindow.streamGreen) : sbWindow.textDim
                                 anchors.fill: parent
@@ -1633,7 +1633,7 @@ Window {
                             height: 30
                             contentItem: Text {
                                 text: parent.text
-                                font.pixelSize: 11
+                                font.pixelSize: Theme.sc(11)
                                 color: parent.enabled ? sbWindow.textColor : sbWindow.textDim
                                 anchors.fill: parent
                                 horizontalAlignment: Text.AlignHCenter
@@ -1662,7 +1662,7 @@ Window {
                             id: clipNameInput
                             placeholderText: "Clip name (auto if empty)"
                             text: ""
-                            font.pixelSize: 10
+                            font.pixelSize: Theme.sc(10)
                             color: sbWindow.textColor
                             Layout.preferredWidth: 140
                             height: 30
@@ -1686,7 +1686,7 @@ Window {
                             height: 30
                             contentItem: Text {
                                 text: parent.text
-                                font.pixelSize: 11
+                                font.pixelSize: Theme.sc(11)
                                 font.bold: true
                                 color: parent.enabled ? sbWindow.publishGold : sbWindow.textDim
                                 anchors.fill: parent
@@ -1694,7 +1694,7 @@ Window {
                                 verticalAlignment: Text.AlignVCenter
                             }
                             background: Rectangle {
-                                color: "#1a1a10"
+                                color: Theme.goldSurface
                                 border.color: parent.enabled ? sbWindow.publishGold : sbWindow.borderColor
                                 border.width: 1
                                 radius: 5
@@ -1716,16 +1716,16 @@ Window {
                             height: 30
                             contentItem: Text {
                                 text: parent.text
-                                font.pixelSize: 11
+                                font.pixelSize: Theme.sc(11)
                                 font.bold: true
-                                color: parent.enabled ? "#e08080" : sbWindow.textDim
+                                color: parent.enabled ? Theme.dangerText : sbWindow.textDim
                                 anchors.fill: parent
                                 horizontalAlignment: Text.AlignHCenter
                                 verticalAlignment: Text.AlignVCenter
                             }
                             background: Rectangle {
-                                color: "#1a1010"
-                                border.color: parent.enabled ? "#7a3030" : sbWindow.borderColor
+                                color: Theme.dangerSurface
+                                border.color: parent.enabled ? Theme.dangerBorder : sbWindow.borderColor
                                 border.width: 1
                                 radius: 5
                                 implicitHeight: 30
@@ -1740,8 +1740,8 @@ Window {
                             height: 30
                             contentItem: Text {
                                 text: parent.text
-                                font.pixelSize: 11
-                                color: parent.enabled ? "#aa4444" : sbWindow.textDim
+                                font.pixelSize: Theme.sc(11)
+                                color: parent.enabled ? Theme.dangerText : sbWindow.textDim
                                 anchors.fill: parent
                                 horizontalAlignment: Text.AlignHCenter
                                 verticalAlignment: Text.AlignVCenter
@@ -1767,7 +1767,7 @@ Window {
                     // Hint text
                     Text {
                         text: "Drag orange handles to trim · Click waveform to play · Publish saves MP3 to ~/Music/Soundboard REC/"
-                        font.pixelSize: 8
+                        font.pixelSize: Theme.sc(8)
                         color: sbWindow.textDim
                         Layout.alignment: Qt.AlignHCenter
                     }
@@ -1780,7 +1780,7 @@ Window {
     Rectangle {
         id: collisionOverlay
         anchors.fill: parent
-        color: "#cc000000"
+        color: Theme.scrim
         visible: sbWindow.showCollisionDialog
         z: 1000
 
@@ -1803,21 +1803,21 @@ Window {
 
                 Text {
                     text: "★ Name already exists"
-                    font.pixelSize: 14
+                    font.pixelSize: Theme.sc(14)
                     font.bold: true
                     color: sbWindow.publishGold
                     Layout.fillWidth: true
                 }
                 Text {
                     text: "\"" + sbWindow.collisionName + "\" already exists in the soundboard folder."
-                    font.pixelSize: 11
+                    font.pixelSize: Theme.sc(11)
                     color: sbWindow.textColor
                     wrapMode: Text.WordWrap
                     Layout.fillWidth: true
                 }
                 Text {
                     text: "Save under a different name, or overwrite the existing file:"
-                    font.pixelSize: 10
+                    font.pixelSize: Theme.sc(10)
                     color: sbWindow.textDim
                     wrapMode: Text.WordWrap
                     Layout.fillWidth: true
@@ -1825,7 +1825,7 @@ Window {
                 TextField {
                     id: collisionNameInput
                     text: sbWindow.collisionSuggestionStem
-                    font.pixelSize: 11
+                    font.pixelSize: Theme.sc(11)
                     color: sbWindow.textColor
                     Layout.fillWidth: true
                     height: 30
@@ -1848,7 +1848,7 @@ Window {
                         height: 30
                         contentItem: Text {
                             text: parent.text
-                            font.pixelSize: 11
+                            font.pixelSize: Theme.sc(11)
                             color: sbWindow.textColor
                             anchors.fill: parent
                             horizontalAlignment: Text.AlignHCenter
@@ -1869,15 +1869,15 @@ Window {
                         height: 30
                         contentItem: Text {
                             text: parent.text
-                            font.pixelSize: 11
-                            color: "#e08080"
+                            font.pixelSize: Theme.sc(11)
+                            color: Theme.dangerText
                             anchors.fill: parent
                             horizontalAlignment: Text.AlignHCenter
                             verticalAlignment: Text.AlignVCenter
                         }
                         background: Rectangle {
-                            color: "#1a1010"
-                            border.color: "#7a3030"
+                            color: Theme.dangerSurface
+                            border.color: Theme.dangerBorder
                             border.width: 1
                             radius: 5
                             implicitHeight: 30
@@ -1891,7 +1891,7 @@ Window {
                         height: 30
                         contentItem: Text {
                             text: parent.text
-                            font.pixelSize: 11
+                            font.pixelSize: Theme.sc(11)
                             font.bold: true
                             color: sbWindow.publishGold
                             anchors.fill: parent
@@ -1899,7 +1899,7 @@ Window {
                             verticalAlignment: Text.AlignVCenter
                         }
                         background: Rectangle {
-                            color: "#1a1a10"
+                            color: Theme.goldSurface
                             border.color: sbWindow.publishGold
                             border.width: 1
                             radius: 5
@@ -1917,7 +1917,7 @@ Window {
     Rectangle {
         id: deleteTabOverlay
         anchors.fill: parent
-        color: "#cc000000"
+        color: Theme.scrim
         visible: sbWindow.showDeleteDialog
         z: 1000
 
@@ -1940,21 +1940,21 @@ Window {
 
                 Text {
                     text: "✕ Delete tab?"
-                    font.pixelSize: 14
+                    font.pixelSize: Theme.sc(14)
                     font.bold: true
                     color: sbWindow.recordRed
                     Layout.fillWidth: true
                 }
                 Text {
                     text: "\"" + sbWindow.pendingDeleteLabel + "\" has sounds assigned to it."
-                    font.pixelSize: 11
+                    font.pixelSize: Theme.sc(11)
                     color: sbWindow.textColor
                     wrapMode: Text.WordWrap
                     Layout.fillWidth: true
                 }
                 Text {
                     text: "Deleting the tab unbinds its slots. The sound files on disk are kept."
-                    font.pixelSize: 10
+                    font.pixelSize: Theme.sc(10)
                     color: sbWindow.textDim
                     wrapMode: Text.WordWrap
                     Layout.fillWidth: true
@@ -1963,7 +1963,7 @@ Window {
                 CheckBox {
                     id: deleteDontAskChk
                     text: "Don't ask again"
-                    font.pixelSize: 10
+                    font.pixelSize: Theme.sc(10)
                     Layout.fillWidth: true
                     indicator: Rectangle {
                         implicitWidth: 14
@@ -1977,7 +1977,7 @@ Window {
                         Text {
                             anchors.centerIn: parent
                             text: "✓"
-                            font.pixelSize: 9
+                            font.pixelSize: Theme.sc(9)
                             font.bold: true
                             color: "white"
                             visible: deleteDontAskChk.checked
@@ -1985,7 +1985,7 @@ Window {
                     }
                     contentItem: Text {
                         text: deleteDontAskChk.text
-                        font.pixelSize: 10
+                        font.pixelSize: Theme.sc(10)
                         color: sbWindow.textDim
                         leftPadding: deleteDontAskChk.indicator.width + 6
                         verticalAlignment: Text.AlignVCenter
@@ -2005,7 +2005,7 @@ Window {
                         height: 30
                         contentItem: Text {
                             text: parent.text
-                            font.pixelSize: 11
+                            font.pixelSize: Theme.sc(11)
                             color: sbWindow.textColor
                             anchors.fill: parent
                             horizontalAlignment: Text.AlignHCenter
@@ -2030,16 +2030,16 @@ Window {
                         height: 30
                         contentItem: Text {
                             text: parent.text
-                            font.pixelSize: 11
+                            font.pixelSize: Theme.sc(11)
                             font.bold: true
-                            color: "#e08080"
+                            color: Theme.dangerText
                             anchors.fill: parent
                             horizontalAlignment: Text.AlignHCenter
                             verticalAlignment: Text.AlignVCenter
                         }
                         background: Rectangle {
-                            color: "#1a1010"
-                            border.color: "#7a3030"
+                            color: Theme.dangerSurface
+                            border.color: Theme.dangerBorder
                             border.width: 1
                             radius: 5
                             implicitHeight: 30
@@ -2056,7 +2056,7 @@ Window {
     Rectangle {
         id: overwriteOverlay
         anchors.fill: parent
-        color: "#cc000000"
+        color: Theme.scrim
         visible: sbWindow.showOverwriteDialog
         z: 1001
 
@@ -2068,7 +2068,7 @@ Window {
             anchors.centerIn: parent
             radius: 10
             color: sbWindow.bgCard
-            border.color: "#7a3030"
+            border.color: Theme.dangerBorder
             border.width: 1
 
             ColumnLayout {
@@ -2079,21 +2079,21 @@ Window {
 
                 Text {
                     text: "✎ Overwrite file?"
-                    font.pixelSize: 14
+                    font.pixelSize: Theme.sc(14)
                     font.bold: true
-                    color: "#e08080"
+                    color: Theme.dangerText
                     Layout.fillWidth: true
                 }
                 Text {
                     text: "This will replace \"" + sbWindow._basename(sbWindow.clipSource) + "\" on disk with the trimmed clip."
-                    font.pixelSize: 11
+                    font.pixelSize: Theme.sc(11)
                     color: sbWindow.textColor
                     wrapMode: Text.WordWrap
                     Layout.fillWidth: true
                 }
                 Text {
                     text: "Every soundboard slot using this file will change. This cannot be undone."
-                    font.pixelSize: 10
+                    font.pixelSize: Theme.sc(10)
                     color: sbWindow.textDim
                     wrapMode: Text.WordWrap
                     Layout.fillWidth: true
@@ -2108,7 +2108,7 @@ Window {
                         height: 30
                         contentItem: Text {
                             text: parent.text
-                            font.pixelSize: 11
+                            font.pixelSize: Theme.sc(11)
                             color: sbWindow.textColor
                             anchors.fill: parent
                             horizontalAlignment: Text.AlignHCenter
@@ -2130,16 +2130,16 @@ Window {
                         height: 30
                         contentItem: Text {
                             text: parent.text
-                            font.pixelSize: 11
+                            font.pixelSize: Theme.sc(11)
                             font.bold: true
-                            color: "#e08080"
+                            color: Theme.dangerText
                             anchors.fill: parent
                             horizontalAlignment: Text.AlignHCenter
                             verticalAlignment: Text.AlignVCenter
                         }
                         background: Rectangle {
-                            color: "#1a1010"
-                            border.color: "#7a3030"
+                            color: Theme.dangerSurface
+                            border.color: Theme.dangerBorder
                             border.width: 1
                             radius: 5
                             implicitHeight: 30

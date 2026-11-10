@@ -14,13 +14,34 @@ Canvas {
     property bool clip: false
     property bool mockAnimation: true  // Set false for real data
 
-    // ─── Tintable colors ───
-    property color tintGreen: "#4caf50"
-    property color tintYellow: "#d4a824"
-    property color tintRed: "#e04040"
+    // ─── Tintable colours ─── (shared palette: --green/--amber/--red, PF-visual-6)
+    property color tintGreen: Theme.green
+    property color tintYellow: Theme.amber
+    property color tintRed: Theme.red
 
-    readonly property color bg: "#0e0e16"
+    readonly property color bg: Theme.bg
     readonly property color holdColor: "#ffffff"
+    readonly property color borderColor: Theme.insetLine
+
+    // Level gradient is rebuilt only when the size or a tint changes (PF-perf-8).
+    property var _grad: null
+    property bool _gradDirty: true
+
+    // Rendered-state cache so the timer only repaints on an actual change (PF-perf-8).
+    property real _lastPeak: -1
+    property real _lastHold: -1
+    property bool _lastClip: false
+
+    function _maybeRepaint() {
+        if (Math.abs(peak - _lastPeak) > 0.0005 ||
+            Math.abs(holdPeak - _lastHold) > 0.0005 ||
+            clip !== _lastClip) {
+            _lastPeak = peak;
+            _lastHold = holdPeak;
+            _lastClip = clip;
+            requestPaint();
+        }
+    }
 
     // ─── Animation Timer ───
     Timer {
@@ -47,7 +68,7 @@ Canvas {
             }
 
             if (vu.peak < 0.95) vu.clip = false;
-            vu.requestPaint();
+            vu._maybeRepaint();
         }
     }
 
@@ -66,11 +87,12 @@ Canvas {
         }
     }
 
-    onWidthChanged: requestPaint()
-    onHeightChanged: requestPaint()
-    onTintGreenChanged: requestPaint()
-    onTintYellowChanged: requestPaint()
-    onTintRedChanged: requestPaint()
+    onWidthChanged: { _gradDirty = true; requestPaint() }
+    onHeightChanged: { _gradDirty = true; requestPaint() }
+    onTintGreenChanged: { _gradDirty = true; requestPaint() }
+    onTintYellowChanged: { _gradDirty = true; requestPaint() }
+    onTintRedChanged: { _gradDirty = true; requestPaint() }
+    onBgChanged: requestPaint()
 
     onPaint: {
         var ctx = getContext("2d");
@@ -87,15 +109,18 @@ Canvas {
 
         if (barH > 2) {
             var yTop = h - barH;
-            var grad = ctx.createLinearGradient(0, h, 0, 0);
-            grad.addColorStop(0.0, tintGreen);
-            grad.addColorStop(0.5, tintGreen);
-            grad.addColorStop(0.7, tintGreen);
-            grad.addColorStop(0.8, tintYellow);
-            grad.addColorStop(0.95, tintRed);
-            grad.addColorStop(1.0, tintRed);
+            if (_grad === null || _gradDirty) {
+                _grad = ctx.createLinearGradient(0, h, 0, 0);
+                _grad.addColorStop(0.0, tintGreen);
+                _grad.addColorStop(0.5, tintGreen);
+                _grad.addColorStop(0.7, tintGreen);
+                _grad.addColorStop(0.8, tintYellow);
+                _grad.addColorStop(0.95, tintRed);
+                _grad.addColorStop(1.0, tintRed);
+                _gradDirty = false;
+            }
 
-            ctx.fillStyle = grad;
+            ctx.fillStyle = _grad;
             ctx.beginPath();
             ctx.moveTo(0, h);
             ctx.lineTo(0, yTop + radius);
@@ -120,7 +145,7 @@ Canvas {
             ctx.fillRect(0, 0, w, 4);
         }
 
-        ctx.strokeStyle = "#22222e";
+        ctx.strokeStyle = borderColor;
         ctx.lineWidth = 1;
         ctx.strokeRect(0.5, 0.5, w - 1, h - 1);
     }

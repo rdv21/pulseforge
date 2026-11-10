@@ -11,10 +11,10 @@ Item {
     property real min: 0
     property real max: 100
 
-    readonly property color accent: "#4a9eff"
-    readonly property color accentDim: "#2a5a8a"
-    readonly property color bgDark: "#0d0d14"
-    readonly property color textDim: "#6a6a78"
+    readonly property color accent: Theme.accent
+    readonly property color accentDim: Theme.accentDeep
+    readonly property color bgDark: Theme.bg
+    readonly property color textDim: Theme.textDim
 
     // ─── Signal ───
     signal sliderMoved(real value)
@@ -28,7 +28,7 @@ Item {
 
         Text {
             text: row.label
-            font.pixelSize: 9
+            font.pixelSize: Theme.sc(9)
             color: row.textDim
         }
 
@@ -67,7 +67,7 @@ Item {
                 width: 14
                 height: 14
                 radius: 7
-                color: parent.pressed ? "#3a8eef" : row.accent
+                color: parent.pressed ? Qt.lighter(row.accent, 1.15) : row.accent
                 border.width: 2
                 border.color: row.bgDark
             }
@@ -76,7 +76,7 @@ Item {
 
         Text {
             text: Math.round(row.value) + row.unit
-            font.pixelSize: 9
+            font.pixelSize: Theme.sc(9)
             font.family: "monospace"
             color: row.textDim
             Layout.alignment: Qt.AlignRight

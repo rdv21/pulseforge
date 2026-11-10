@@ -6,22 +6,22 @@ Canvas {
     width: 520
     height: 240
 
-    // ─── Theme ───
-    readonly property color bg: "#0e0e16"
-    readonly property color gridColor: "#1a1a28"
-    readonly property color gridMajor: "#252538"
-    readonly property color textColor: "#5a5a6a"
-    readonly property color curveColor: "#4a9eff"
-    readonly property color curveFill: "#4a9eff"
-    readonly property color spectrumColor: "#3a8a4a"
-    readonly property color spectrumFill: "#2a5a3a"
-    readonly property color spectrumVoiceColor: "#5acc6a"   // brighter green for voice
-    readonly property color spectrumVoiceFill: "#3a8a4a"
-    readonly property color pointColor: "#6ab4ff"
-    readonly property color pointBorder: "#0d0d14"
+    // ─── Theme ─── (shared palette, PF-visual-3)
+    readonly property color bg: Theme.bg
+    readonly property color gridColor: Theme.cardHover
+    readonly property color gridMajor: Theme.raised
+    readonly property color textColor: Theme.textFaint
+    readonly property color curveColor: Theme.accent
+    readonly property color curveFill: Theme.accent
+    readonly property color spectrumColor: Theme.spectrum
+    readonly property color spectrumFill: Theme.spectrumFill
+    readonly property color spectrumVoiceColor: Theme.spectrum  // brighter voice green (web .eqspec.voice)
+    readonly property color spectrumVoiceFill: Theme.spectrum
+    readonly property color pointColor: Theme.accentText
+    readonly property color pointBorder: Theme.bg
     readonly property color pointActive: "#ffffff"
-    readonly property color clipColor: "#ff3a3a"
-    readonly property color vocalRangeColor: "#4a9eff"      // blue tint for vocal range band
+    readonly property color clipColor: Theme.red
+    readonly property color vocalRangeColor: Theme.accent     // blue tint for vocal range band
 
     // ─── Signal: emitted when a band changes ───
     signal bandChanged(int idx, real freq, real gain, real q)
@@ -53,24 +53,31 @@ Canvas {
     onSpectrumChanged: {
         _smoothSpectrum();
         _detectVoice();
+        smoothTimer.restart();
         requestPaint();
     }
 
     function _smoothSpectrum() {
         if (spectrum.length === 0) {
             _smoothedSpectrum = [];
-            return;
+            return 0;
         }
         if (_smoothedSpectrum.length !== spectrum.length) {
             _smoothedSpectrum = spectrum.map(function(p) {
                 return { freq: p.freq, level: p.level };
             });
-            return;
+            return 1.0;   // fresh data — keep the smoothing animation running
         }
         var alpha = 1.0 - smoothFactor;
+        var maxDelta = 0;
         for (var i = 0; i < spectrum.length; i++) {
-            _smoothedSpectrum[i].level = _smoothedSpectrum[i].level * smoothFactor + spectrum[i].level * alpha;
+            var prev = _smoothedSpectrum[i].level;
+            var next = prev * smoothFactor + spectrum[i].level * alpha;
+            var d = Math.abs(next - prev);
+            if (d > maxDelta) maxDelta = d;
+            _smoothedSpectrum[i].level = next;
         }
+        return maxDelta;
     }
 
     // Detect if current spectrum energy is concentrated in vocal range (85Hz-4kHz)
@@ -181,6 +188,25 @@ Canvas {
         return Math.round(f).toString();
     }
 
+    // ─── Cached EQ response curve (PF-perf-5) ───
+    // The 256-point curve costs ~2048 log/exp pairs per build, so it is cached
+    // and only rebuilt when the bands or canvas geometry change; spectrum-only
+    // repaints reuse it verbatim.
+    property var _curvePoints: []
+    property bool _curveDirty: true
+
+    function _rebuildCurve() {
+        var pts = [];
+        var numPoints = 256;
+        for (var i = 0; i < numPoints; i++) {
+            var t = i / (numPoints - 1);
+            var f = freqMin * Math.pow(freqMax / freqMin, t);
+            pts.push({ x: freqToX(f), y: dbToY(eqResponse(f)) });
+        }
+        _curvePoints = pts;
+        _curveDirty = false;
+    }
+
     // ─── Mouse interaction ───
     MouseArea {
         anchors.fill: parent
@@ -207,6 +233,7 @@ Canvas {
                 var newGain = Math.max(eq.minDb, Math.min(eq.maxDb, Math.round(eq.yToDb(mouseY) * 10) / 10));
                 eq.bands[bestIdx].freq = newFreq;
                 eq.bands[bestIdx].gain = newGain;
+                eq._curveDirty = true;
                 eq.requestPaint();
             }
         }
@@ -222,6 +249,7 @@ Canvas {
                 eq.bands[eq.activeBand].freq = newFreq;
                 eq.bands[eq.activeBand].gain = newGain;
                 eq.bandChanged(eq.activeBand, newFreq, newGain, eq.bands[eq.activeBand].q);
+                eq._curveDirty = true;
                 eq.requestPaint();
             }
         }
@@ -237,21 +265,30 @@ Canvas {
             if (bestIdx >= 0) {
                 var delta = wheel.angleDelta.y > 0 ? 0.2 : -0.2;
                 eq.bands[bestIdx].q = Math.max(0.3, Math.min(6.0, Math.round((eq.bands[bestIdx].q + delta) * 10) / 10));
+                eq._curveDirty = true;
                 eq.requestPaint();
             }
         }
     }
 
-    onBandsChanged: requestPaint()
-    onWidthChanged: requestPaint()
-    onHeightChanged: requestPaint()
+    onBandsChanged: { _curveDirty = true; requestPaint() }
+    onWidthChanged: { _curveDirty = true; requestPaint() }
+    onHeightChanged: { _curveDirty = true; requestPaint() }
     onShowSpectrumChanged: requestPaint()
 
+    // Smoothing loop is self-terminating: it stops once the smoothed spectrum
+    // has converged and restarts on the next spectrum push, instead of running
+    // a permanent 60 fps repaint (PF-perf-5).
     Timer {
+        id: smoothTimer
         interval: 16
-        running: _smoothedSpectrum.length > 0
+        running: false
         repeat: true
-        onTriggered: { _smoothSpectrum(); requestPaint(); }
+        onTriggered: {
+            var delta = eq._smoothSpectrum();
+            if (delta < 0.002) running = false;
+            eq.requestPaint();
+        }
     }
 
     onPaint: {
@@ -390,13 +427,9 @@ Canvas {
         }
 
         // ─── EQ response curve (smooth) ───
-        var curvePoints = [];
-        var numPoints = 256;
-        for (var i = 0; i < numPoints; i++) {
-            var t = i / (numPoints - 1);
-            var f = freqMin * Math.pow(freqMax / freqMin, t);
-            curvePoints.push({ x: freqToX(f), y: dbToY(eqResponse(f)) });
-        }
+        // Reuse the cached curve; only rebuild when bands/geometry changed.
+        if (_curveDirty || _curvePoints.length !== 256) _rebuildCurve();
+        var curvePoints = _curvePoints;
 
         ctx.fillStyle = curveFill;
         ctx.globalAlpha = 0.12;
