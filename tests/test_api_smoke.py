@@ -57,12 +57,13 @@ getR("/api/soundboard/slots");
 
 def make_repo(tmp_path: Path, *, main_py: str = MAIN_PY,
               web_server_py: str = WEB_SERVER_PY,
-              web_js: str = WEB_JS) -> Path:
+              web_js: str = WEB_JS,
+              soundboard_py: str = SOUNDBOARD_PY) -> Path:
     repo = tmp_path / "repo"
     (repo / "pulseforge" / "backend").mkdir(parents=True)
     (repo / "pulseforge" / "web" / "js").mkdir(parents=True)
     (repo / "pulseforge" / "main.py").write_text(main_py)
-    (repo / "pulseforge" / "backend" / "soundboard.py").write_text(SOUNDBOARD_PY)
+    (repo / "pulseforge" / "backend" / "soundboard.py").write_text(soundboard_py)
     (repo / "pulseforge" / "backend" / "web_server.py").write_text(web_server_py)
     (repo / "pulseforge" / "web" / "js" / "panel.js").write_text(web_js)
     return repo
@@ -116,6 +117,41 @@ def test_self_bridge_call_is_scanned(tmp_path):
     assert fails == ["bridge:ghost"]
 
 
+def test_bridge_check_not_masked_by_local_assignment(tmp_path):
+    """N1: a local variable / defaulted param of the same name must NOT make a
+    renamed bridge slot look defined (the oracle is defs + real class attrs)."""
+    main_py = MAIN_PY.replace("def getSoundboardSlots", "def getSoundboardSlotsRenamed")
+    main_py = main_py.replace(
+        "    def playSound(self, page, index):\n        pass",
+        "    def playSound(self, page, index):\n"
+        "        getSoundboardSlots = None  # unrelated local, same spelling\n"
+        "        pass")
+    repo = make_repo(tmp_path, main_py=main_py)
+    assert api_smoke.check_bridge_slots(repo) == ["bridge:getSoundboardSlots"]
+
+
+def test_bridge_defaulted_param_does_not_mask(tmp_path):
+    """N1: a defaulted parameter of the same spelling must not mask a rename."""
+    main_py = MAIN_PY.replace("def getSoundboardSlots", "def getSoundboardSlotsRenamed")
+    main_py = main_py.replace(
+        "    def playSound(self, page, index):",
+        "    def playSound(self, page, index, getSoundboardSlots=None):")
+    repo = make_repo(tmp_path, main_py=main_py)
+    assert api_smoke.check_bridge_slots(repo) == ["bridge:getSoundboardSlots"]
+
+
+def test_bridge_real_class_attribute_resolves(tmp_path):
+    """A real class-level attribute is a valid member (not a masking case)."""
+    main_py = MAIN_PY.replace(
+        "class PulseForgeBridge(QObject):",
+        "class PulseForgeBridge(QObject):\n    legacyAlias = None")
+    web = WEB_SERVER_PY.replace(
+        'bridge.playSound(0, 0)',
+        'bridge.playSound(0, 0)\n        bridge.legacyAlias()')
+    repo = make_repo(tmp_path, main_py=main_py, web_server_py=web)
+    assert api_smoke.check_bridge_slots(repo) == []
+
+
 # ─── check (a): main.py -> soundboard.py (existing check, regression-guarded) ─
 
 def test_soundboard_slot_rename_is_caught(tmp_path):
@@ -125,6 +161,20 @@ def test_soundboard_slot_rename_is_caught(tmp_path):
     repo = make_repo(tmp_path, main_py=main_py)
     fails = api_smoke.check_soundboard_slots(repo)
     assert fails == ["soundboard:vanished"]
+
+
+def test_soundboard_check_is_strict_defs_only(tmp_path):
+    """N5 restored: an assignment of the same name must NOT satisfy a
+    `self._soundboard.<name>()` call — the soundboard check is defs-only."""
+    main_py = ("class PulseForgeBridge(QObject):\n"
+               "    def use(self):\n"
+               "        self._soundboard.play_sound()\n")
+    soundboard_py = ("class SoundboardBackend:\n"
+                     "    play_sound = None  # class attr, NOT a def\n"
+                     "    def play_sound_renamed(self):\n"
+                     "        pass\n")
+    repo = make_repo(tmp_path, main_py=main_py, soundboard_py=soundboard_py)
+    assert api_smoke.check_soundboard_slots(repo) == ["soundboard:play_sound"]
 
 
 # ─── check (c): getattr feature-detect probes ────────────────────────────────
@@ -165,6 +215,46 @@ def test_sb_getattr_probe_is_checked(tmp_path):
     assert any("no_such_backend_method" in f for f in fails)
 
 
+def test_single_quoted_getattr_probe_is_caught(tmp_path):
+    """N2: `getattr(bridge, 'ghost')` with single quotes must be visible."""
+    repo = make_repo(tmp_path, web_server_py=WEB_SERVER_PY.replace(
+        'bridge.playSound(0, 0)',
+        "bridge.playSound(0, 0)\n        "
+        "p = getattr(bridge, 'ghostSingleQuoted', None)"))
+    fails = api_smoke.check_getattr_probes(repo)
+    assert any("ghostSingleQuoted" in f for f in fails)
+
+
+def test_dynamic_getattr_probe_is_reported_not_failed(tmp_path, capsys):
+    """A non-literal probe name cannot be resolved; it is reported, not failed."""
+    repo = make_repo(tmp_path, web_server_py=WEB_SERVER_PY.replace(
+        'bridge.playSound(0, 0)',
+        'bridge.playSound(0, 0)\n        '
+        'p = getattr(bridge, some_runtime_name, None)'))
+    assert api_smoke.check_getattr_probes(repo) == []
+    out = capsys.readouterr().out
+    assert "dynamic name" in out
+    assert "some_runtime_name" in out
+
+
+def test_getattr_probe_masked_by_wrong_class_is_caught(tmp_path):
+    """N1: a def in an UNRELATED class must not satisfy an sb probe (class-scoped)."""
+    soundboard_py = ("class ClipSessionStore:\n"
+                     "    def forget_session(self, sid):\n"
+                     "        return None\n"
+                     "\n"
+                     "class SoundboardBackend:\n"
+                     "    def play_sound(self):\n"
+                     "        pass\n")
+    web = WEB_SERVER_PY.replace(
+        'bridge.playSound(0, 0)',
+        'bridge.playSound(0, 0)\n        '
+        'fn = getattr(sb, "forget_session", None)')
+    repo = make_repo(tmp_path, soundboard_py=soundboard_py, web_server_py=web)
+    fails = api_smoke.check_getattr_probes(repo)
+    assert any("forget_session" in f for f in fails)
+
+
 # ─── check (d): route integrity + client cross-check ─────────────────────────
 
 def test_client_target_without_route_is_caught(tmp_path):
@@ -178,6 +268,35 @@ def test_client_method_mismatch_is_caught(tmp_path):
     repo = make_repo(tmp_path, web_js='getR("/api/soundboard/play");\n')
     fails = api_smoke.check_routes_and_client(repo)
     assert any("GET /api/soundboard/play" in f for f in fails)
+
+
+def test_quietget_method_mismatch_is_caught(tmp_path):
+    """N3: `quietGet(...)` (4 live sites) must be method-typed, not bypassed."""
+    repo = make_repo(tmp_path, web_js='quietGet("/api/soundboard/play");\n')
+    fails = api_smoke.check_routes_and_client(repo)
+    assert any("GET /api/soundboard/play" in f for f in fails)
+    assert any("quietGet" in f for f in fails)
+
+
+def test_single_quoted_client_literal_is_caught(tmp_path):
+    """N3: a single-quoted ghost target must be visible to the cross-check."""
+    repo = make_repo(tmp_path, web_js=WEB_JS + "postR('/api/ghost/singleQuoted');\n")
+    fails = api_smoke.check_routes_and_client(repo)
+    assert any("ghost/singleQuoted" in f for f in fails)
+
+
+def test_server_only_route_is_informational_not_fail(tmp_path, capsys):
+    """N4: the cross-check is one-directional — a server route no client calls
+    is reported as INFO and must NOT fail the gate."""
+    ws = WEB_SERVER_PY.replace(
+        "    return None\n",
+        '    if path == "/api/ghost/serverOnly" and method == "POST":\n'
+        '        return {"status": "ok"}\n    return None\n')
+    repo = make_repo(tmp_path, web_server_py=ws)
+    assert api_smoke.check_routes_and_client(repo) == []
+    out = capsys.readouterr().out
+    assert "server route(s) matched by no client literal" in out
+    assert "/api/ghost/serverOnly" in out
 
 
 def test_dynamic_prefix_literal_is_skipped(tmp_path):

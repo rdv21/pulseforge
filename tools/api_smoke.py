@@ -49,9 +49,14 @@ WHAT IT DOES
       `web_server.py` is well-formed and unique, its branch terminates, and
       every `/api/...` target used by the web panel (`pulseforge/web/js/**` and
       `index.html`) corresponds to a real server route — including the HTTP
-      method where the call site names one (`getR`/`postR`/`.get`/`.post`).
-      Dynamic `/api/.../` prefixes built by string concatenation are reported
-      and skipped.
+      method where the call site names one (`getR`/`postR`/`quietGet`/`.get`/
+      `.post`). Dynamic `/api/.../` prefixes built by string concatenation are
+      reported and skipped.
+
+      This cross-check is ONE-DIRECTIONAL by design: a *client* target with no
+      server route is a FAIL, but a *server* route that no client literal calls
+      is only reported as INFO (the PF-bug-12 "dead/duplicate route" class) and
+      never blocks the gate.
 
 SAFETY
 ------
@@ -107,6 +112,14 @@ EXPECTED_ABSENT_PROBES = {
         "mismatch the extended guard surfaced; kept explicit (not deleted) so the "
         "guard stays green without masking any other probe drift."
     ),
+    "sb.load_stems": (
+        "SoundboardBackend has no `load_stems`; that method lives on "
+        "ClipSessionStore (`sb.session_store.load_stems`). Surfaced once the "
+        "oracle was class-scoped (a whole-module def find previously masked it). "
+        "The /api/clip/load fallback probes it only when `open_session` is absent "
+        "(it is present), so the branch is dead legacy code, not a live bug. "
+        "Recorded as the real pre-existing mismatch the tightened guard surfaced."
+    ),
 }
 
 ROUTE_RE = re.compile(r'path\s*==\s*"(/api/[^"]+)"\s*and\s+method\s*==\s*"GET"')
@@ -116,29 +129,43 @@ ROUTE_ANY_RE = re.compile(
 )
 CALL_RE = re.compile(r"self\._soundboard\.([A-Za-z_]\w*)\s*\(")
 DEF_RE = re.compile(r"^\s*def\s+([A-Za-z_]\w*)\s*\(", re.MULTILINE)
-# A `self.<name>` assignment or a module/class-level `<name> =` binding — enough
-# to treat a public attribute as "exists" for the getattr feature probes.
-ATTR_RE = re.compile(r"^\s*(?:self\.)?([A-Za-z_]\w*)\s*(?::[^=\n]+)?=", re.MULTILINE)
+# A REAL instance attribute: `self.<name> =`. Set inside a method, so any
+# indentation. Deliberately NOT a bare `name =`: a local variable or a
+# defaulted parameter must never make a renamed slot look defined.
+SELF_ATTR_RE = re.compile(r"^\s*self\.([A-Za-z_]\w*)\s*(?::[^=\n]+)?=", re.MULTILINE)
+# A REAL class-level attribute: `NAME = ...` indented exactly one level (4
+# spaces) — a direct member of a top-level class body, never a function-local.
+CLASS_ATTR_RE = re.compile(r"^ {4}([A-Za-z_]\w*)\s*(?::[^=\n]+)?=", re.MULTILINE)
 # Calls into the QML bridge, whether via the local `bridge` name or `self._bridge`.
 BRIDGE_CALL_RE = re.compile(r"(?:self\._)?bridge\.([A-Za-z_]\w*)\s*\(")
-# `getattr(<target>, "<name>")` feature-detection probes.
+# `getattr(<target>, "<name>")` feature probes, single- OR double-quoted.
 GETATTR_RE = re.compile(
-    r'getattr\(\s*([A-Za-z_][\w.]*)\s*,\s*"([A-Za-z_]\w*)"'
+    r"""getattr\(\s*([A-Za-z_][\w.]*)\s*,\s*(?:"([A-Za-z_]\w*)"|'([A-Za-z_]\w*)')"""
 )
-# A literal `/api/...` string in the web panel.
-JS_LITERAL_RE = re.compile(r'"(/api/[^"]*)"')
+# `getattr(<target>, <bare-name>[,)]` — a non-literal (dynamic) probe. We cannot
+# resolve the name statically, so we report and skip it rather than ignore it.
+GETATTR_DYNAMIC_RE = re.compile(
+    r"""getattr\(\s*([A-Za-z_][\w.]*)\s*,\s*([A-Za-z_]\w*)\s*[,)]"""
+)
+# A literal `/api/...` string in the web panel, single- OR double-quoted.
+JS_LITERAL_RE = re.compile(r"""["'](/api/[^"']*)["']""")
 # A literal route immediately named with its HTTP method at the call site.
-JS_CALL_RE = re.compile(r'\b(getR|postR|putR|get|post|put)\s*\(\s*"(/api/[^"]*)"')
+JS_CALL_RE = re.compile(
+    r"""\b(getR|postR|putR|quietGet|get|post|put)\s*\(\s*["'](/api/[^"']*)["']"""
+)
 JS_METHODS = {
     "getR": "GET",
     "postR": "POST",
     "putR": "PUT",
+    "quietGet": "GET",  # mic-settings.js local wrapper (4 live call sites)
     "get": "GET",
     "post": "POST",
     "put": "PUT",
 }
 # The QML bridge class lives only in main.py; slots are its 4-space defs.
 BRIDGE_CLASS = "PulseForgeBridge"
+# The backend the bridge slots call into.
+SOUNDBOARD_CLASS = "SoundboardBackend"
 
 
 def _looks_like_repo(path: Path) -> bool:
@@ -200,14 +227,20 @@ def defined_methods(text: str) -> set[str]:
     return set(DEF_RE.findall(text))
 
 
-def bound_attributes(text: str) -> set[str]:
-    """Every name assigned as `self.<name>` or a module/class-level binding."""
-    return set(ATTR_RE.findall(text))
+def class_attribute_names(body: str) -> set[str]:
+    """Real attributes a static reader can see exist on a class body.
+
+    Only `self.<name> = ...` (instance attributes) and class-level
+    `<name> = ...` members (exactly one indent level). Deliberately NOT an
+    arbitrary `name =`: a local variable or a defaulted parameter must never
+    make a renamed slot look defined.
+    """
+    return set(SELF_ATTR_RE.findall(body)) | set(CLASS_ATTR_RE.findall(body))
 
 
-def resolvable_names(text: str) -> set[str]:
-    """Names that a static reader can see exist: methods + bound attributes."""
-    return defined_methods(text) | bound_attributes(text)
+def class_member_names(body: str) -> set[str]:
+    """Methods (`def`) plus real attributes of a class body."""
+    return defined_methods(body) | class_attribute_names(body)
 
 
 def derive_get_routes(web_server: Path) -> list[str]:
@@ -287,13 +320,15 @@ def check_soundboard_slots(repo: Path) -> list[str]:
         name = m.group(1)
         if name not in calls:
             calls.append(name)
-    # Bridge slots may also call soundboard *attributes*, so allow bound attrs.
+    # STRICT (restored): a `self._soundboard.<name>()` call must resolve to a real
+    # `def` in soundboard.py. Attributes/assignments are NOT accepted here — the
+    # original guard was defs-only and this check must not be weakened.
     sb_text = sb_py.read_text(encoding="utf-8")
-    defined = defined_methods(sb_text) | bound_attributes(sb_text)
+    defined = defined_methods(sb_text)
 
     missing = [c for c in calls if c not in defined]
     print(f"  scanned {len(calls)} distinct self._soundboard.<name>() call(s) "
-          f"against {len(defined)} method/attribute name(s)")
+          f"against {len(defined)} method def(s)")
     if missing:
         for name in missing:
             print(f"  FAIL {name}() called in main.py but not defined in soundboard.py")
@@ -320,7 +355,8 @@ def check_bridge_slots(repo: Path) -> list[str]:
             calls.append(name)
 
     body = class_body(main_py.read_text(encoding="utf-8"), BRIDGE_CLASS) or ""
-    defined = defined_methods(body) | bound_attributes(body)
+    # Real slots/attributes only: defs + `self.x =` + class-level `X =`.
+    defined = class_member_names(body)
 
     missing = [c for c in calls if c not in defined]
     print(f"  scanned {len(calls)} distinct bridge.<name>() call(s) in "
@@ -346,9 +382,10 @@ def check_getattr_probes(repo: Path) -> list[str]:
         return ["<source file missing>"]
 
     main_body = class_body(main_py.read_text(encoding="utf-8"), BRIDGE_CLASS) or ""
-    main_names = defined_methods(main_body) | bound_attributes(main_body)
+    main_names = class_member_names(main_body)
     sb_text = sb_py.read_text(encoding="utf-8")
-    sb_names = resolvable_names(sb_text)
+    sb_body = class_body(sb_text, SOUNDBOARD_CLASS) or ""
+    sb_names = class_member_names(sb_body)
 
     targets = {
         "bridge": ("main.py", main_names),
@@ -357,10 +394,12 @@ def check_getattr_probes(repo: Path) -> list[str]:
         "self._soundboard": ("soundboard.py", sb_names),
     }
 
+    web_text = web_py.read_text(encoding="utf-8")
     missing: list[str] = []
     skipped: list[str] = []
-    probes = GETATTR_RE.findall(web_py.read_text(encoding="utf-8"))
-    for target, name in probes:
+    probes = GETATTR_RE.findall(web_text)
+    for target, dq, sq in probes:
+        name = dq or sq
         if target not in targets:
             skipped.append(f"{target}.{name} (unknown target)")
             continue
@@ -378,7 +417,14 @@ def check_getattr_probes(repo: Path) -> list[str]:
         if name not in names:
             missing.append(f"{target}.{name} not found in {label}")
 
-    print(f"  scanned {len(probes)} getattr feature probe(s): "
+    # Non-literal probes: the name is not statically resolvable. Report them so a
+    # `getattr(bridge, var)` never disappears into the blind spot.
+    dynamic = GETATTR_DYNAMIC_RE.findall(web_text)
+    for target, expr in dynamic:
+        skipped.append(f"{target}.<{expr}> (dynamic name — not statically resolvable)")
+
+    print(f"  scanned {len(probes)} literal getattr probe(s) + "
+          f"{len(dynamic)} dynamic probe(s): "
           f"{len(probes) - len(skipped) - len(missing)} resolved, "
           f"{len(skipped)} skipped (non-static), {len(missing)} missing")
     for s in skipped:
@@ -465,6 +511,17 @@ def check_routes_and_client(repo: Path) -> list[str]:
           f"{method_sites} method-typed call site(s) checked")
     for p in dynamic:
         print(f"  SKIP dynamic prefix {p!r} (built by concatenation)")
+    # (d4) INFORMATIONAL ONLY. This cross-check is one-directional: a client
+    # target with no server route FAILs, but a server route no client calls is
+    # reported here and never fails the gate (the PF-bug-12 "dead/duplicate
+    # route" class). Prefer flagging for review, not blocking.
+    referenced = {l for l in literals if l in path_set}
+    for prefix in dynamic:
+        referenced |= {p for p in path_set if p.startswith(prefix)}
+    server_only = sorted(path_set - referenced)
+    print(f"  INFO {len(server_only)} server route(s) matched by no client "
+          f"literal (one-directional cross-check; not a FAIL)"
+          + (": " + ", ".join(server_only) if server_only else ""))
     for msg in failures:
         print(f"  FAIL {msg}")
     if not failures:
