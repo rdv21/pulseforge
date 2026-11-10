@@ -32,9 +32,20 @@
     return null;
   }
 
+  var wasDown = false;   /* PF-ux-5: remember a real drop so we toast ONE recovery */
+
+  /* PF-ux-5: a toast is text; the dot alone conveys status by colour only. */
+  function notify(kind, msg){
+    var t = window.PF && window.PF.toasts;
+    if (t && typeof t[kind] === "function"){ try { t[kind](msg); } catch (e) {} }
+  }
+
   function setDown(down){
     var e = dotEl();
     if (!e) return;
+    /* PF-ux-5: the dot is role=status; keep its accessible name + tooltip in
+       step with its colour so the state is not conveyed by colour alone. */
+    var label = down ? "Disconnected \u2014 reconnecting" : "Connected";
     if (down){
       e.classList.add("down", "off");
       e.style.background = "var(--red)";
@@ -44,6 +55,7 @@
       e.style.background = "";
       e.style.boxShadow = "";
     }
+    try { e.setAttribute("title", label); e.setAttribute("aria-label", label); } catch (x) {}
   }
 
   function schedule(){
@@ -60,7 +72,13 @@
     try { sock = new WebSocket(url); }
     catch (e) { sock = null; schedule(); return; }
 
-    sock.onopen = function(){ backoff = MIN_MS; setDown(false); };
+    sock.onopen = function(){
+      backoff = MIN_MS;
+      var recovered = wasDown;   /* PF-ux-5: only announce recovery after a real drop */
+      wasDown = false;
+      setDown(false);
+      if (recovered) notify("ok", "Reconnected");
+    };
     sock.onmessage = function(ev){
       var msg;
       try { msg = JSON.parse(ev.data); } catch (e) { return; }
@@ -71,7 +89,15 @@
         try { subs[i](msg); } catch (e) { /* one bad subscriber must not kill the stream */ }
       }
     };
-    sock.onclose = function(){ sock = null; setDown(true); schedule(); };
+    sock.onclose = function(){
+      sock = null;
+      setDown(true);
+      /* PF-ux-5: one text signal per drop (not per reconnect attempt); a
+         deliberate stop() sets running=false and must stay silent. */
+      if (running && !wasDown) notify("err", "Connection lost \u2014 reconnecting\u2026");
+      wasDown = true;
+      schedule();
+    };
     sock.onerror = function(){ try { sock && sock.close(); } catch (e){} };
   }
 
@@ -80,6 +106,7 @@
       onVuCb = (typeof cb === "function") ? cb : onVuCb;
       if (running) return;
       running = true;
+      wasDown = false;
       backoff = MIN_MS;
       connect();
     },
