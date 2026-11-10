@@ -402,12 +402,43 @@
     return h;
   }
 
+  /* PF-ux-2: a descriptive accessible name for a pad, refreshed whenever the
+     slot changes (padEl builds it; paintPlace must not clobber it — see below). */
+  function padAriaLabel(el) {
+    var idx = intOf(el && el.getAttribute && el.getAttribute("data-index"), -1);
+    var n = (idx >= 0) ? (idx + 1) : "?";
+    if (isSet(el)) {
+      var nm = (el && el.getAttribute && el.getAttribute("data-name")) || "";
+      return nm ? ("Play " + nm + " on pad " + n) : ("Play pad " + n);
+    }
+    return "Empty pad " + n + " \u2014 press Enter to browse sounds";
+  }
+  /* PF-ux-2/4: the ✎/✕ affordances on a FILLED pad are focusable buttons on
+     THIS surface. They are decorated here (not in the SHARED padHTML) so the
+     pop-out surface, which owns its own binding, is left untouched. */
+  function decoratePh(padEl2, index) {
+    var ph = padEl2 && padEl2.querySelector ? padEl2.querySelector(".ph") : null;
+    if (!ph || !ph.children) return;
+    for (var c = 0; c < ph.children.length; c++) {
+      var sp = ph.children[c];
+      if (!sp || !sp.setAttribute) continue;
+      sp.setAttribute("role", "button");
+      sp.setAttribute("tabindex", "0");
+      sp.setAttribute("aria-label", isClearSpan(sp)
+        ? ("Clear pad " + (index + 1))
+        : ("Edit clip on pad " + (index + 1)));
+    }
+  }
+
   function padEl(page, index, slot) {
     var playing = !!state.playing[key(page, index)];
     var d = document.createElement("div");
     d.className = padClass(slot, playing);      /* SHARED class (SPEC §4.1) */
     d.setAttribute("data-page", String(page));
     d.setAttribute("data-index", String(index));
+    /* PF-ux-2: a pad is a keyboard-operable button (Enter/Space, arrows). */
+    d.setAttribute("role", "button");
+    d.setAttribute("tabindex", "0");
     /* the slot atom: lets the pop-out's ✎ resolve the clip WITHOUT depending on
        this page instance's slot cache (see atomOf / openClipAt). Set pads only
        — an empty pad carries no clip identity. */
@@ -418,6 +449,8 @@
     }
     try { d.style.setProperty("--sd", seed(page, index)); } catch (e) {}
     d.innerHTML = padHTML(page, index, slot, playing);   /* SHARED markup */
+    d.setAttribute("aria-label", padAriaLabel(d));       /* PF-ux-2 */
+    decoratePh(d, index);                                /* PF-ux-2/4 */
     return d;
   }
 
@@ -442,10 +475,42 @@
     return host;
   }
 
+  /* PF-ux-2: renderSlots() rebuilds every grid with innerHTML="", which drops
+     any focused pad/affordance. Remember where focus was and put it back on the
+     equivalent node so a keyboard user is not dumped onto <body> after an async
+     slot read (play/clear/place round-trips all land here). */
+  function focusDescriptor() {
+    var a = null;
+    try { a = document.activeElement; } catch (e) {}
+    if (!a || !a.closest) return null;
+    var pad = a.closest("#sbSlides .pad");
+    if (!pad) return null;
+    var sub = null;
+    var sp = a.closest(".ph span");
+    if (sp) sub = isClearSpan(sp) ? "clear" : "edit";
+    return {
+      page: intOf(pad.getAttribute("data-page"), -1),
+      index: intOf(pad.getAttribute("data-index"), -1),
+      sub: sub
+    };
+  }
+  function restoreFocus(d) {
+    if (!d || d.page < 0 || d.index < 0) return;
+    var np = padAt(d.page, d.index);
+    if (!np) return;
+    var target = np;
+    if (d.sub) {
+      var spans = np.querySelectorAll(".ph span");
+      target = (d.sub === "clear") ? (spans[1] || spans[0] || np) : (spans[0] || np);
+    }
+    if (target && target.focus) { try { target.focus(); } catch (e) {} }
+  }
+
   function renderSlots() {
     var n = pageCount();
     var host = ensureTrack(n);
     if (!host) return;
+    var keep = focusDescriptor();
     for (var p = 0; p < n; p++) {
       var slide = host.children[p];
       var grid = slide && slide.firstChild;
@@ -456,6 +521,7 @@
     }
     if (state.place) paintPlace();   /* a repaint while armed re-lights the targets */
     syncBar();
+    restoreFocus(keep);              /* PF-ux-2: keep the keyboard's place */
   }
 
   /* ══ EXPORT AFFORDANCES (CLIP-EDITOR-SPEC §2.20–2.23, §4.4) ═══════════════
@@ -574,8 +640,10 @@
       var want = on && !isSet(pad);          /* only EMPTY pads are drop targets */
       pad.classList.toggle("place", want);
       if (!pad.setAttribute) continue;
+      /* PF-ux-2: restore the descriptive label rather than deleting it —
+         disarmPlacement() must not leave a focusable pad unnamed. */
       if (want) pad.setAttribute("aria-label", "Place the clip on pad " + (intOf(pad.getAttribute("data-index"), 0) + 1));
-      else pad.removeAttribute("aria-label");
+      else pad.setAttribute("aria-label", padAriaLabel(pad));
     }
     /* the BANNER (round 8) lives for exactly as long as placement is armed:
        showing is idempotent, and OFF (disarm / a completed place) removes it. */
@@ -694,7 +762,10 @@
       var save = el("button", "btn", "Save to folder");
       save.addEventListener("click", function (e) {
         if (e && e.preventDefault) e.preventDefault();
-        if (ov && ov.parentNode) ov.parentNode.removeChild(ov);
+        /* PF-ux-3: dismiss through close() (not a raw removeChild) so the
+           wireModal focus trap + listeners are torn down, not leaked. */
+        if (ov && typeof ov.__pfClose === "function") ov.__pfClose();
+        else if (ov && ov.parentNode) ov.parentNode.removeChild(ov);
         saveToFolder(clip);
       });
       cancel.parentNode.insertBefore(save, cancel);
@@ -921,6 +992,28 @@
       delete state.slots[p];                       /* re-read: proof, not a guess */
       loadSlots(p);
     }, null, "Soundboard clear");
+  }
+
+  /* PF-ux-11: clearing a pad is destructive and (unlike delete-page) used to
+     POST straight away. The UI now routes through this confirm; `clear` stays
+     the raw writer for the frozen API. */
+  function confirmClear(page, index) {
+    var p = (typeof page === "number") ? page : state.page;
+    var i = intOf(index, -1);
+    if (i < 0 || i >= PAGE_SIZE) return null;
+    var pad = padAt(p, i);
+    var nm = (pad && pad.getAttribute) ? (pad.getAttribute("data-name") || "") : "";
+    showDialog({
+      title: "Clear this slot?",
+      message: nm ? ("\u201c" + nm + "\u201d will be removed from pad " + (i + 1) + ".")
+                  : ("The sound on pad " + (i + 1) + " will be removed."),
+      detail: "The sound file on disk is kept.",
+      confirmText: "Clear",
+      cancelText: "Cancel",
+      danger: true,
+      onAccept: function () { clear(p, i); }
+    });
+    return null;
   }
 
   function stopAll() {
@@ -1210,8 +1303,73 @@
     return b;
   }
 
+  /* PF-ux-3: dialog semantics + focus management for the in-UI confirms
+     (sound-browser's modal is the reference pattern). Sets role=dialog /
+     aria-modal, moves focus to the first control, traps Tab inside the card,
+     closes on Escape (the cancel path), and restores focus on close.
+     The keydown handler SELF-DETACHES the moment its overlay leaves the
+     document, so any caller that removes the node without calling teardown()
+     cannot leak a global Tab trap. */
+  var modalSeq = 0;
+  function wireModal(ov, card, onCancel) {
+    modalSeq++;
+    card.setAttribute("role", "dialog");
+    card.setAttribute("aria-modal", "true");
+    var t2 = card.querySelector(".t2");
+    if (t2) {
+      if (!t2.id) t2.id = "pf-modal-title-" + modalSeq;
+      card.setAttribute("aria-labelledby", t2.id);
+    }
+    var prevFocus = null;
+    try { prevFocus = document.activeElement; } catch (e) {}
+
+    function attached() {
+      try {
+        if (ov && typeof ov.isConnected === "boolean") return ov.isConnected;
+        return !!(document.documentElement && document.documentElement.contains(ov));
+      } catch (e) { return false; }
+    }
+    function focusables() {
+      var list = card.querySelectorAll('button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])');
+      var out = [];
+      for (var i = 0; i < list.length; i++) if (!list[i].disabled) out.push(list[i]);
+      return out;
+    }
+    function teardown() {
+      try { document.removeEventListener("keydown", onKey, true); } catch (e) {}
+      if (prevFocus && prevFocus.focus) { try { prevFocus.focus(); } catch (e) {} }
+    }
+    function onKey(e) {
+      /* the overlay was torn out by a caller that bypassed close(): stop
+         trapping Tab (and drop the listener) immediately. */
+      if (!attached()) { teardown(); return; }
+      var k = e && e.key;
+      if (k === "Escape" || k === "Esc") {
+        if (e.preventDefault) e.preventDefault();
+        if (e.stopPropagation) e.stopPropagation();
+        if (onCancel) { try { onCancel(); } catch (x) {} }
+        return;
+      }
+      if (k !== "Tab") return;
+      var f = focusables();
+      if (!f.length) { if (e.preventDefault) e.preventDefault(); return; }
+      var first = f[0], last = f[f.length - 1];
+      var active = document.activeElement;
+      var inside = !!(card.contains && active && card.contains(active));
+      if (e.shiftKey) {
+        if (!inside || active === first) { if (e.preventDefault) e.preventDefault(); last.focus(); }
+      } else if (!inside || active === last) {
+        if (e.preventDefault) e.preventDefault(); first.focus();
+      }
+    }
+    document.addEventListener("keydown", onKey, true);
+    try { var f0 = focusables(); if (f0.length) f0[0].focus(); } catch (e) {}
+    return { teardown: teardown };
+  }
+
   function showDialog(opts) {
     opts = opts || {};
+    var modal = null;
     var ov = el("div", "pf-confirm");
     ov.style.cssText = "position:fixed;inset:0;z-index:60;display:flex;align-items:center;"
       + "justify-content:center;background:rgba(0,0,0,.5)";
@@ -1269,9 +1427,19 @@
       }
     });
 
-    function close() { if (ov.parentNode) ov.parentNode.removeChild(ov); }
+    function close() {
+      if (modal) { modal.teardown(); modal = null; }
+      if (ov.parentNode) ov.parentNode.removeChild(ov);
+    }
 
     if (document.body) document.body.appendChild(ov);
+    modal = wireModal(ov, card, function () {
+      close();
+      if (opts.onCancel) { try { opts.onCancel(); } catch (x) {} }
+    });
+    /* PF-ux-3: a caller may add its own controls and dismiss the overlay itself
+       (see offerExportChoice) — exposing close() lets it tear the trap down. */
+    ov.__pfClose = close;
     return ov;
   }
 
@@ -1484,7 +1652,7 @@
       var p0 = intOf(pad0 && pad0.getAttribute("data-page"), state.page);
       var i0 = intOf(pad0 && pad0.getAttribute("data-index"), -1);
       if (isClearSpan(ask)) {
-        clear(p0, i0);
+        confirmClear(p0, i0);                   /* PF-ux-11: destructive ⇒ confirm */
       } else {
         openClipAt(p0, i0);                     /* ✎ = "Edit clip" (§4.4) */
       }
@@ -1514,6 +1682,57 @@
     var sibs = span.parentNode ? span.parentNode.querySelectorAll("span") : [];
     if (sibs && sibs[1] === span) return true;
     return false;
+  }
+
+  /* PF-ux-2/4: keyboard parity for the board. Enter/Space on a pad plays it
+     (or opens the browser on an empty pad, or places while armed); Enter/Space
+     on ✎/✕ edits/clears; Left/Right step pages (the keyboard equivalent of the
+     wheel/pan). Bound on #sbSet so it runs before the generic shell handler. */
+  function onSetKeyDown(e) {
+    var t = e.target;
+    if (!t || !t.closest) return;
+    var k = e.key;
+    var activate = (k === "Enter" || k === " " || k === "Spacebar");
+
+    var ask = t.closest(".ph span");
+    if (ask) {
+      if (!activate) return;
+      if (e.preventDefault) e.preventDefault();
+      if (e.stopPropagation) e.stopPropagation();
+      var padA = ask.closest(".pad");
+      var pA = intOf(padA && padA.getAttribute("data-page"), state.page);
+      var iA = intOf(padA && padA.getAttribute("data-index"), -1);
+      if (isClearSpan(ask)) confirmClear(pA, iA);
+      else openClipAt(pA, iA);
+      return;
+    }
+
+    var pad = t.closest(".pad");
+    if (!pad) return;
+    var p = intOf(pad.getAttribute("data-page"), state.page);
+    var i = intOf(pad.getAttribute("data-index"), -1);
+
+    if (activate) {
+      if (e.preventDefault) e.preventDefault();
+      if (e.stopPropagation) e.stopPropagation();
+      if (!isSet(pad)) {
+        if (state.place && i >= 0) placeAt(p, i, { overwrite: false });
+        else openBrowser(p, i);                 /* empty pad ⇒ browse (PF-ux-2) */
+      } else if (i >= 0) {
+        play(p, i);                             /* filled pad ⇒ play */
+      }
+      return;
+    }
+    if (k === "ArrowLeft" || k === "ArrowRight") {
+      if (e.preventDefault) e.preventDefault();
+      if (e.stopPropagation) e.stopPropagation();
+      var before = state.page;
+      stepPage(k === "ArrowRight" ? 1 : -1);
+      if (state.page !== before && i >= 0) {    /* keep focus on the same slot */
+        var np = padAt(state.page, i);
+        if (np && np.focus) { try { np.focus(); } catch (x) {} }
+      }
+    }
   }
 
   /* page nav: ‹ › step (wrapping a page-step naturally), ＋ adds, ✕ deletes the
@@ -1660,6 +1879,7 @@
       var set = byId("sbSet");
       if (set && set.addEventListener) {
         set.addEventListener("pointerdown", onSetPointerDown);
+        set.addEventListener("keydown", onSetKeyDown);   /* PF-ux-2/4 */
         set.addEventListener("wheel", onWheel, { passive: false });
       }
 

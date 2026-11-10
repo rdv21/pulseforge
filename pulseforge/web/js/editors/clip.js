@@ -391,8 +391,69 @@
      Native system popups are forbidden. Built with createElement, styled with
      the template's own classes — no markup is added to index.html, and no node
      exists at rest. */
+  /* PF-ux-3: shared modal behaviour (the sound-browser modal is the reference
+     pattern) — role=dialog/aria-modal, focus the first control, trap Tab,
+     close on Escape via the cancel path, restore focus on close. The keydown
+     handler SELF-DETACHES once its overlay leaves the document so a caller
+     that removes the node early cannot leak a global Tab trap. */
+  var modalSeq = 0;
+  function wireModal(ov, card, onCancel) {
+    modalSeq++;
+    card.setAttribute("role", "dialog");
+    card.setAttribute("aria-modal", "true");
+    var t2 = card.querySelector(".t2");
+    if (t2) {
+      if (!t2.id) t2.id = "pf-modal-title-" + modalSeq;
+      card.setAttribute("aria-labelledby", t2.id);
+    }
+    var prevFocus = null;
+    try { prevFocus = document.activeElement; } catch (e) {}
+
+    function attached() {
+      try {
+        if (ov && typeof ov.isConnected === "boolean") return ov.isConnected;
+        return !!(document.documentElement && document.documentElement.contains(ov));
+      } catch (e) { return false; }
+    }
+    function focusables() {
+      var list = card.querySelectorAll('button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])');
+      var out = [];
+      for (var i = 0; i < list.length; i++) if (!list[i].disabled) out.push(list[i]);
+      return out;
+    }
+    function teardown() {
+      try { document.removeEventListener("keydown", onKey, true); } catch (e) {}
+      if (prevFocus && prevFocus.focus) { try { prevFocus.focus(); } catch (e) {} }
+    }
+    function onKey(e) {
+      if (!attached()) { teardown(); return; }   /* overlay gone: stop trapping */
+      var k = e && e.key;
+      if (k === "Escape" || k === "Esc") {
+        if (e.preventDefault) e.preventDefault();
+        if (e.stopPropagation) e.stopPropagation();
+        if (onCancel) { try { onCancel(); } catch (x) {} }
+        return;
+      }
+      if (k !== "Tab") return;
+      var f = focusables();
+      if (!f.length) { if (e.preventDefault) e.preventDefault(); return; }
+      var first = f[0], last = f[f.length - 1];
+      var active = document.activeElement;
+      var inside = !!(card.contains && active && card.contains(active));
+      if (e.shiftKey) {
+        if (!inside || active === first) { if (e.preventDefault) e.preventDefault(); last.focus(); }
+      } else if (!inside || active === last) {
+        if (e.preventDefault) e.preventDefault(); first.focus();
+      }
+    }
+    document.addEventListener("keydown", onKey, true);
+    try { var f0 = focusables(); if (f0.length) f0[0].focus(); } catch (e) {}
+    return { teardown: teardown };
+  }
+
   function confirmDialog(opts) {
     opts = opts || {};
+    var modal = null;
     var ov = mk("div");
     ov.className = "pf-confirm";
     ov.style.cssText = "position:fixed;inset:0;z-index:60;display:flex;align-items:center;"
@@ -420,7 +481,10 @@
     var accept = mk("button"); accept.className = "btn pfc-accept" + (opts.danger ? " dng" : "");
     accept.textContent = opts.confirmText || "OK";
 
-    function close() { if (ov.parentNode) ov.parentNode.removeChild(ov); }
+    function close() {
+      if (modal) { modal.teardown(); modal = null; }
+      if (ov.parentNode) ov.parentNode.removeChild(ov);
+    }
     cancel.addEventListener("click", function (e) {
       if (e && e.preventDefault) e.preventDefault();
       close();
@@ -437,6 +501,10 @@
       if (e && e.target === ov) { close(); if (opts.onCancel) { try { opts.onCancel(); } catch (x) {} } }
     });
     document.body.appendChild(ov);
+    modal = wireModal(ov, card, function () {
+      close();
+      if (opts.onCancel) { try { opts.onCancel(); } catch (x) {} }
+    });
     return ov;
   }
 
@@ -450,6 +518,23 @@
       cancelText: "Cancel",
       danger: true,
       onAccept: function () { publishClip(null, true); }
+    });
+  }
+
+  /* PF-ux-1: the footer "Discard…" has an ellipsis (promising a follow-up) but
+     used to clear the shown subject immediately. Route it through a confirm —
+     matching confirmOverwrite and the tab-delete dialog. */
+  function confirmDiscard() {
+    var wasMix = showingMix();
+    return confirmDialog({
+      title: "Discard?",
+      message: wasMix ? "This clears the current mix from the editor."
+                      : "This clears the loaded clip from the editor.",
+      detail: "Anything not exported is lost. This cannot be undone.",
+      confirmText: "Discard",
+      cancelText: "Cancel",
+      danger: true,
+      onAccept: function () { clearClip(); }
     });
   }
 
@@ -493,7 +578,11 @@
 
     var btns = mk("div"); btns.className = "btnrow";
     btns.style.cssText = "display:flex;gap:8px;flex-wrap:wrap;margin-top:4px";
-    function close() { if (ov.parentNode) ov.parentNode.removeChild(ov); }
+    var modal = null;
+    function close() {
+      if (modal) { modal.teardown(); modal = null; }
+      if (ov.parentNode) ov.parentNode.removeChild(ov);
+    }
     function act(fn) { return function (e) { if (e && e.preventDefault) e.preventDefault(); close(); if (fn) { try { fn(); } catch (x) {} } }; }
     var renameBtn = mk("button"); renameBtn.className = "btn pri"; renameBtn.textContent = "Save as new name";
     renameBtn.addEventListener("click", act(function () {
@@ -512,6 +601,7 @@
     body.appendChild(btns);
     ov.addEventListener("click", function (e) { if (e && e.target === ov) close(); });
     document.body.appendChild(ov);
+    modal = wireModal(ov, card, close);   /* PF-ux-3: Escape closes */
     try { field.focus(); field.select(); } catch (x) {}
     return ov;
   }
@@ -2162,7 +2252,7 @@
     if (up) {
       var txt = (up.getAttribute ? (up.getAttribute("data-up") || "") : "") + " " + (up.textContent || "");
       if (txt.indexOf("Reset trim") >= 0) { swallow(e); resetTrim(); return; }
-      if (txt.indexOf("Discard") >= 0) { swallow(e); clearClip(); return; }
+      if (txt.indexOf("Discard") >= 0) { swallow(e); confirmDiscard(); return; }
       if (txt.indexOf("Overwrite") >= 0) { swallow(e); confirmOverwrite(); return; }
       if (txt.indexOf("Preview") >= 0) { swallow(e); previewStart(); return; }
       if (txt.indexOf("Stop") >= 0) { swallow(e); previewStop(); return; }
@@ -2214,6 +2304,8 @@
   function onKeyDown(e) {
     if (!e || !e.key) return;
     var k = String(e.key).toLowerCase();
+    /* PF-ux-4: role=button spans (the ✕ close, etc.) are activated centrally by
+       shell/a11y.js `onButtonActivate`, so this handler only owns Ctrl+Z. */
     if (k !== "z") return;
     if (!(e.ctrlKey || e.metaKey)) return;
     var p = pop();
