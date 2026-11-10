@@ -216,15 +216,9 @@
       specPath.setAttribute("points", pts.join(" "));
       var want = "eqspec" + (voice ? " voice" : "");
       if (specPath.getAttribute("class") !== want) {
+        /* PF-visual-5: colour lives only in the .eqspec / .eqspec.voice rules
+           (app.css), which derive from var(--green). No inline style bridge. */
         specPath.setAttribute("class", want);
-        /* Inline bridge for the QML's brighter "voice" green until the
-           foundation ships `.eqspec.voice` in css/app.css (requested in the
-           report). Only written on a voice TRANSITION — never at rest. */
-        if (voice) {
-          specPath.setAttribute("style", "fill:rgba(90,204,106,.30);stroke:rgba(90,204,106,.85)");
-        } else {
-          specPath.setAttribute("style", "");
-        }
       }
       return true;
     }

@@ -64,7 +64,9 @@ html[data-finish="blur"] #frame{
   border-radius:999px;background:rgba(0,0,0,.5);position:relative;overflow:hidden;border:1px solid var(--line)}
 .vf{position:absolute;left:0;right:0;bottom:0;height:0%;border-radius:999px;
   background:linear-gradient(0deg,var(--green) 0%,var(--green) 55%,var(--amber) 78%,var(--red) 100%)}
-.vf.st{background:linear-gradient(0deg,var(--acd),var(--ac))}
+/* PF-visual-15: stream meter keeps the accent ramp but adds the same amber/red
+   top band as the main meter, so both columns share one green→amber→red read. */
+.vf.st{background:linear-gradient(0deg,var(--acd) 0%,var(--ac) 55%,var(--amber) 78%,var(--red) 100%)}
 .peak{position:absolute;left:0;right:0;height:2px;background:#fff;opacity:.85;border-radius:2px;transition:bottom .12s}
 .clipLed{position:absolute;left:0;right:0;top:0;height:5px;background:var(--red);opacity:0;transition:opacity .2s}
 .clipLed.on{opacity:1}
@@ -103,6 +105,12 @@ html[data-finish="blur"] #frame{
 .sec{font-size:10px;letter-spacing:1.1px;color:var(--txf);font-weight:800;margin-top:2px}
 .row{display:flex;align-items:center;gap:10px;background:rgba(0,0,0,.24);border:1px solid var(--line);border-radius:11px;padding:8px 11px}
 html[data-theme="light"] .row{background:rgba(0,0,0,.035)}
+/* PF-visual-10: filled controls need an ink fill on light surfaces, otherwise a
+   4-5% white wash on --win is imperceptible (they read as unbounded text). */
+html[data-theme="light"] .dev,html[data-theme="light"] .tbtn2,
+html[data-theme="light"] .tbtn,html[data-theme="light"] .pill{background:rgba(0,0,0,.05)}
+html[data-theme="light"] .dev:hover,html[data-theme="light"] .tbtn2:hover,
+html[data-theme="light"] .tbtn:hover,html[data-theme="light"] .pill:hover{background:rgba(0,0,0,.1)}
 .rn{font-size:11px;color:var(--txd);flex:1 1 auto}
 .rv{font-size:10px;color:var(--ac);text-align:right;min-width:46px}
 .pills{display:flex;gap:5px;flex-wrap:wrap}
@@ -284,12 +292,14 @@ html[data-theme="light"] .eq{background:rgba(0,0,0,.05)}
 .micEq{width:100%}
 .micEq .eq{height:auto;aspect-ratio:400 / 150}
 .eqzone{fill:rgba(140,150,170,.05)}
-.eqzone.hot{fill:rgba(156,212,247,.09)}
+.eqzone.hot{fill:color-mix(in srgb,var(--ac) 9%,transparent)}
 .eqzlab{font-size:7px;font-weight:800;letter-spacing:.6px;fill:var(--txf)}
 .eqg{stroke:rgba(140,150,170,.14);stroke-width:.7}
 .eqg.zero{stroke:rgba(140,150,170,.3);stroke-width:1}
-.eqspec{fill:rgba(90,204,106,.18);stroke:rgba(90,204,106,.5);stroke-width:.8}
-.eqspec.voice{fill:rgba(90,204,106,.30);stroke:rgba(90,204,106,.85);stroke-width:.9}
+/* PF-visual-4: spectrum tint derives from --green (was a hardcoded rgb(90,204,106)
+   matching no token) so it tracks the palette. */
+.eqspec{fill:color-mix(in srgb,var(--green) 18%,transparent);stroke:color-mix(in srgb,var(--green) 50%,transparent);stroke-width:.8}
+.eqspec.voice{fill:color-mix(in srgb,var(--green) 30%,transparent);stroke:color-mix(in srgb,var(--green) 85%,transparent);stroke-width:.9}
 .eqax{font-size:6.5px;fill:var(--txf);opacity:.75}
 .eqline{fill:none;stroke:var(--ac);stroke-width:2}
 .eqpt{fill:var(--win);stroke:var(--ac);stroke-width:2;cursor:ns-resize;touch-action:none}
@@ -871,8 +881,8 @@ html[data-popout][data-pfview] .pop.show{top:calc(var(--gutter) + 44px) !importa
 .pfx:focus-visible{outline:2px solid var(--ac);outline-offset:1px}
 
 /* ── 2. EDITOR META / MODE ──────────────────────────────────────────────── */
-.kind{color:var(--ac);border-color:rgba(156,212,247,.35)}
-.kind.user{color:var(--violet);border-color:rgba(177,140,247,.35)}
+.kind{color:var(--ac);border-color:color-mix(in srgb,var(--ac) 35%,transparent)}
+.kind.user{color:var(--violet);border-color:color-mix(in srgb,var(--violet) 35%,transparent)}
 .modebar{display:flex;gap:6px;align-items:center}
 .mbtn{font-size:11px;padding:5px 11px;border-radius:9px;background:var(--s1);border:1px solid var(--line);
   color:var(--txd);cursor:pointer}
@@ -1007,9 +1017,9 @@ html[data-popout][data-pfview] .pop.show{top:calc(var(--gutter) + 44px) !importa
 #popClip .row{display:flex;align-items:center;gap:9px}
 #popClip .sp{flex:1 1 auto}
 #popClip .chip{font-size:10.5px;padding:3px 9px;border-radius:8px;background:var(--s2);border:1px solid var(--line);color:var(--txd);white-space:nowrap}
-#popClip .chip.kind{color:var(--ac);border-color:rgba(156,212,247,.35);cursor:pointer}
-#popClip .chip.kind.user{color:var(--violet);border-color:rgba(177,140,247,.35)}
-#popClip .chip.src{color:var(--amber);border-color:rgba(227,178,97,.35)}
+#popClip .chip.kind{color:var(--ac);border-color:color-mix(in srgb,var(--ac) 35%,transparent);cursor:pointer}
+#popClip .chip.kind.user{color:var(--violet);border-color:color-mix(in srgb,var(--violet) 35%,transparent)}
+#popClip .chip.src{color:var(--amber);border-color:color-mix(in srgb,var(--amber) 35%,transparent)}
 #popClip .btn{font-size:11px;padding:6px 12px;border-radius:9px;background:var(--s2);border:1px solid var(--line);color:var(--txd);cursor:pointer;transition:.12s}
 #popClip .btn:hover{border-color:var(--line2);color:var(--tx)}
 #popClip .btn.pri{background:linear-gradient(145deg,var(--ac),var(--acd));color:#06121c;border:0;font-weight:700}
@@ -1120,9 +1130,9 @@ html[data-popout][data-pfview] .pop.show{top:calc(var(--gutter) + 44px) !importa
 /* the identity row IS the plain flex row (not the base .row card) */
 #popClip .ed-ident{display:flex;align-items:center;gap:6px;flex:0 0 auto;flex-wrap:wrap;background:none;border:0;border-radius:0;padding:0}
 .btn.sm{font-size:10.5px;font-weight:650;padding:5px 10px;border-radius:8px}
-.chip.src{color:var(--amber);border-color:rgba(227,178,97,.35)}
-.chip.kind{color:var(--ac);border-color:rgba(156,212,247,.35);cursor:pointer}
-.chip.kind.user{color:var(--violet);border-color:rgba(177,140,247,.35)}
+.chip.src{color:var(--amber);border-color:color-mix(in srgb,var(--amber) 35%,transparent)}
+.chip.kind{color:var(--ac);border-color:color-mix(in srgb,var(--ac) 35%,transparent);cursor:pointer}
+.chip.kind.user{color:var(--violet);border-color:color-mix(in srgb,var(--violet) 35%,transparent)}
 /* single-clip card: the card itself is the flex column; scrow is the row */
 #popClip .usernote{flex:1 1 auto;min-height:0;display:flex;flex-direction:column;gap:8px;justify-content:center}
 #popClip .usernote .scrow{flex:0 0 auto;height:56px;background:var(--s2);border:1px solid var(--line);border-radius:10px;
