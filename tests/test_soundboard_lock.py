@@ -18,9 +18,14 @@ from __future__ import annotations
 import json
 import threading
 
+import numpy as np
 import pytest
 
-from pulseforge.backend.soundboard import SoundboardBackend
+from pulseforge.backend.soundboard import (
+    SAMPLE_RATE,
+    MultiChannelClip,
+    SoundboardBackend,
+)
 from pulseforge.backend.web_server import WebServer
 
 
@@ -29,14 +34,23 @@ def _backend(tmp_path) -> SoundboardBackend:
 
 
 class _Bridge:
-    """Bridge stub: exposes ``_soundboard`` and the master-volume slots."""
+    """Bridge stub: exposes ``_soundboard`` and the master-volume slots.
+
+    ``setClipTrim`` is a HARMLESS NO-OP recorder (it does not dereference
+    ``_soundboard``), so the PF-bug-3 tests discriminate: on the unfixed base
+    the route reaches it and returns a faked ``{"status":"ok"}``, while the fix
+    raises before any call.
+    """
 
     def __init__(self, sb):
         self._soundboard = sb
         self.master_volume = None
+        self.trim_calls: list = []
 
-    def setClipTrim(self, start, end):  # QML-slot parity path
-        self._soundboard.set_clip_trim(start, end)
+    def setClipTrim(self, start, end):  # QML-slot parity path (record only)
+        self.trim_calls.append((start, end))
+        if self._soundboard is not None:
+            self._soundboard.set_clip_trim(start, end)
 
     def setSoundboardMasterVolume(self, v):
         self.master_volume = v
@@ -114,7 +128,55 @@ def test_concurrent_tab_mutation_stays_consistent(tmp_path):
     assert reloaded.get_tab_names() == sb.get_tab_names()
 
 
+# ── PF-hardening-4 sweep: normalize_mix must take the lock ──────────────────
+
+class _CountingLock:
+    """RLock proxy that counts context-manager entries."""
+
+    def __init__(self):
+        self._lock = threading.RLock()
+        self.enters = 0
+
+    def __enter__(self):
+        self.enters += 1
+        self._lock.acquire()
+        return self
+
+    def __exit__(self, *exc):
+        self._lock.release()
+        return False
+
+
+def test_normalize_mix_takes_the_lock_no_clip(tmp_path):
+    sb = _backend(tmp_path)
+    lock = _CountingLock()
+    sb._lock = lock
+    sb._multi_clip = None
+    assert sb.normalize_mix() == 1.0
+    assert lock.enters >= 1  # was 0 on the unfixed base
+
+
+def test_normalize_mix_takes_the_lock_with_clip(tmp_path):
+    sb = _backend(tmp_path)
+    samples = np.zeros((100, 2), dtype=np.float32)
+    clip = MultiChannelClip(
+        buffers={"game": samples}, start_time=0.0,
+        duration=len(samples) / SAMPLE_RATE, sample_rate=SAMPLE_RATE)
+    clip.trim_start = 0.0
+    clip.trim_end = clip.duration
+    sb._multi_clip = clip
+    lock = _CountingLock()
+    sb._lock = lock
+    sb.normalize_mix()
+    assert lock.enters >= 1  # was 0 on the unfixed base
+
+
 # ── PF-bug-3: absent backend is a truthful failure ──────────────────────────
+#
+# Discriminating pair: the bridge's setClipTrim is a harmless no-op, so on the
+# UNFIXED base the route falls through to `{"status":"ok"}` with the no-op write
+# (no exception → these tests fail); on the fix the route raises before any
+# write (→ pass, and the recorded no-op call list stays empty).
 
 def test_clip_trim_absent_backend_raises(tmp_path):
     bridge = _Bridge(None)
@@ -123,6 +185,8 @@ def test_clip_trim_absent_backend_raises(tmp_path):
         server._route_api(
             "POST", "/api/soundboard/clip/trim",
             {"kind": "clip", "start": "0", "end": "1"}, None, bridge)
+    # The fix refuses BEFORE dispatching to the bridge (base reached it).
+    assert bridge.trim_calls == []
 
 
 def test_clip_trim_absent_backend_raises_without_kind(tmp_path):
@@ -132,6 +196,26 @@ def test_clip_trim_absent_backend_raises_without_kind(tmp_path):
         server._route_api(
             "POST", "/api/soundboard/clip/trim",
             {"start": "0", "end": "1"}, None, bridge)
+    assert bridge.trim_calls == []
+
+
+def test_clip_trim_absent_backend_guard_precedes_branch(tmp_path):
+    """Directly pin the route guard rather than an incidental AttributeError.
+
+    With a no-op bridge and a backend-less bridge, the ONLY thing that can make
+    this route raise is the PF-bug-3 `if sb is None: raise` guard.
+    """
+    bridge = _Bridge(None)
+    server = WebServer(bridge)
+    try:
+        result = server._route_api(
+            "POST", "/api/soundboard/clip/trim",
+            {"kind": "mix", "start": "0", "end": "1"}, None, bridge)
+    except Exception as exc:
+        assert "backend unavailable" in str(exc).lower()
+    else:  # pragma: no cover - this is the base (unfixed) behaviour
+        pytest.fail("route returned %r instead of raising" % (result,))
+    assert bridge.trim_calls == []
 
 
 # ── PF-bug-4: no cross-subject write ────────────────────────────────────────

@@ -1426,7 +1426,8 @@ class SoundboardBackend:
             return any(slot.file_path for slot in self.pages[index])
 
     def get_delete_confirm_disabled(self) -> bool:
-        return self.delete_confirm_disabled
+        with self._lock:
+            return self.delete_confirm_disabled
 
     def set_delete_confirm_disabled(self, disabled: bool):
         with self._lock:
@@ -1606,15 +1607,18 @@ class SoundboardBackend:
             self._recorder_sources = dict(channel_monitor_map)
         import threading
         def _start_channel(ch, source_name, channels, delay):
-            time.sleep(delay)
+            time.sleep(delay)  # stagger outside the lock
+            # PF-hardening-4: the check-then-start window is closed by holding
+            # the lock across the create + start + register sequence.
+            # ChannelRecorder.start() only flips _running and spawns its capture
+            # THREAD (the pw-cat Popen happens inside that thread), so it is
+            # non-blocking and safe to run under the lock.
             with self._lock:
                 existing = self._recorders.get(ch)
                 if existing is not None and existing.is_running:
                     return
-            # recorder.start() spawns pw-cat; do it outside the shared lock.
-            recorder = ChannelRecorder(ch, source_name, channels)
-            recorder.start()
-            with self._lock:
+                recorder = ChannelRecorder(ch, source_name, channels)
+                recorder.start()
                 self._recorders[ch] = recorder
             print(f"  Soundboard: always-on recording started for '{ch}' ({channels}ch)")
 
@@ -1647,6 +1651,10 @@ class SoundboardBackend:
         path and the startup path build identical recorders. Returns True when
         the channel is recording afterwards (already-recording counts as True).
         """
+        # PF-hardening-4: hold the lock across the whole check-create-start-
+        # register sequence so two concurrent starts cannot both pass the
+        # emptiness check and orphan one recorder. start() is non-blocking (it
+        # only flips _running and spawns the capture thread).
         with self._lock:
             existing = self._recorders.get(channel)
             if existing is not None and existing.is_running:
@@ -1656,10 +1664,8 @@ class SoundboardBackend:
                 print(f"  Soundboard: no source known for channel '{channel}'")
                 return False
             source_name, channels = mapping[channel]
-        # recorder.start() spawns pw-cat; do it outside the shared lock.
-        recorder = ChannelRecorder(channel, source_name, channels)
-        recorder.start()
-        with self._lock:
+            recorder = ChannelRecorder(channel, source_name, channels)
+            recorder.start()
             self._recorders[channel] = recorder
         print(f"  Soundboard: recording started for '{channel}' ({channels}ch)")
         return recorder.is_running
@@ -1864,19 +1870,25 @@ class SoundboardBackend:
         gain. Works in both directions (boosts quiet mixes, quietens hot ones).
         No-op returning the current gain when there is no snapshot or the
         trimmed peak is 0.
+
+        PF-hardening-4: guarded by self._lock like its single-clip sibling
+        normalize_clip() — it reads `_multi_clip` and writes `clip.gain`, so a
+        concurrent capture_all()/recall/clear_multi_clip() could otherwise swap
+        the snapshot and the gain would land on an orphaned clip (lost update).
         """
-        clip = self._multi_clip
-        if not clip:
-            return 1.0
-        # Peak measured at unity gain and BEFORE the ceiling safety margin,
-        # exactly like normalize_clip() measures its trimmed samples raw.
-        base_peak = self._mix_peak(clip, 1.0, with_ceiling=False)
-        if base_peak <= 0.0:
-            return float(clip.gain)
-        target = 10.0 ** (-1.0 / 20.0)  # −1 dBFS ≈ 0.8913
-        gain = target / base_peak
-        clip.gain = max(0.0, min(2.0, gain))
-        return clip.gain
+        with self._lock:
+            clip = self._multi_clip
+            if not clip:
+                return 1.0
+            # Peak measured at unity gain and BEFORE the ceiling safety margin,
+            # exactly like normalize_clip() measures its trimmed samples raw.
+            base_peak = self._mix_peak(clip, 1.0, with_ceiling=False)
+            if base_peak <= 0.0:
+                return float(clip.gain)
+            target = 10.0 ** (-1.0 / 20.0)  # −1 dBFS ≈ 0.8913
+            gain = target / base_peak
+            clip.gain = max(0.0, min(2.0, gain))
+            return clip.gain
 
     def _cdbfs_factor(self) -> float:
         """Amplitude factor of the optional mix ceiling (−3 dB default, §2.26).
@@ -1969,113 +1981,125 @@ class SoundboardBackend:
         mix with the ceiling applied, i.e. what the exported file carries. The
         clipping lamp follows the output, so it lights only when the file really
         would clip (SPEC §9).
+
+        PF-hardening-4: the whole snapshot (clip reference AND its gain/trim/
+        channel fields) is read under self._lock so a concurrent set_* cannot
+        produce a torn meter reading.
         """
         with self._lock:
             clip = self._multi_clip
-        if not clip:
-            return {"gain": 1.0, "peak": 0.0, "peak_db": -999.0,
-                    "output_peak": 0.0, "output_peak_db": -999.0,
-                    "clipping": False}
-        peak = self._mix_peak(clip, with_ceiling=False)
-        output_peak = self._mix_peak(clip, with_ceiling=True)
-        return {
-            "gain": float(clip.gain),
-            "peak": peak,
-            "peak_db": self._db(peak),
-            "output_peak": output_peak,
-            "output_peak_db": self._db(output_peak),
-            "clipping": output_peak > 1.0,
-        }
+            if not clip:
+                return {"gain": 1.0, "peak": 0.0, "peak_db": -999.0,
+                        "output_peak": 0.0, "output_peak_db": -999.0,
+                        "clipping": False}
+            peak = self._mix_peak(clip, with_ceiling=False)
+            output_peak = self._mix_peak(clip, with_ceiling=True)
+            return {
+                "gain": float(clip.gain),
+                "peak": peak,
+                "peak_db": self._db(peak),
+                "output_peak": output_peak,
+                "output_peak_db": self._db(output_peak),
+                "clipping": output_peak > 1.0,
+            }
 
     def get_multi_clip_channel_state(self) -> list:
         """Per-channel mix state for the rack: level/exclude/solo/trim/peak.
 
         The rack reads one list instead of one call per channel.
+
+        PF-hardening-4: built entirely under self._lock so the clip reference,
+        gain, trim and per-channel state are one consistent snapshot.
         """
         with self._lock:
             clip = self._multi_clip
-        if not clip:
-            return []
-        # Per-channel peaks are reported pre-ceiling, like the mix meter.
-        g = float(clip.gain)
-        solos = [c for c in clip.channel_list() if clip.is_soloed(c)]
-        rows: list = []
-        for name in clip.channel_list():
-            start_s, end_s = clip.channel_trim(name)
-            start = max(0, min(int(start_s * clip.sample_rate), clip.frame_count))
-            end = max(start, min(int(end_s * clip.sample_rate), clip.frame_count))
-            peak = 0.0
-            if end > start:
-                segment = np.asarray(clip.buffers[name][start:end], dtype=np.float32)
-                if segment.size:
-                    peak = float(np.max(np.abs(segment))) * clip.level_of(name) * g
-            rows.append({
-                "channel": name,
-                "level": clip.level_of(name),
-                "excluded": clip.is_excluded(name),
-                "soloed": clip.is_soloed(name),
-                "in_mix": name in clip.active_channels(),
-                "muted_by_solo": bool(solos) and name not in solos,
-                "trim_start": start_s,
-                "trim_end": end_s,
-                "peak": peak,
-                "peak_db": self._db(peak),
-                "clipping": peak > 1.0,
-            })
-        return rows
+            if not clip:
+                return []
+            # Per-channel peaks are reported pre-ceiling, like the mix meter.
+            g = float(clip.gain)
+            solos = [c for c in clip.channel_list() if clip.is_soloed(c)]
+            rows: list = []
+            for name in clip.channel_list():
+                start_s, end_s = clip.channel_trim(name)
+                start = max(0, min(int(start_s * clip.sample_rate), clip.frame_count))
+                end = max(start, min(int(end_s * clip.sample_rate), clip.frame_count))
+                peak = 0.0
+                if end > start:
+                    segment = np.asarray(clip.buffers[name][start:end], dtype=np.float32)
+                    if segment.size:
+                        peak = float(np.max(np.abs(segment))) * clip.level_of(name) * g
+                rows.append({
+                    "channel": name,
+                    "level": clip.level_of(name),
+                    "excluded": clip.is_excluded(name),
+                    "soloed": clip.is_soloed(name),
+                    "in_mix": name in clip.active_channels(),
+                    "muted_by_solo": bool(solos) and name not in solos,
+                    "trim_start": start_s,
+                    "trim_end": end_s,
+                    "peak": peak,
+                    "peak_db": self._db(peak),
+                    "clipping": peak > 1.0,
+                })
+            return rows
 
     def get_multi_clip_info(self) -> dict:
-        """Return info about the multi-channel snapshot for the UI."""
+        """Return info about the multi-channel snapshot for the UI.
+
+        PF-hardening-4: built entirely under self._lock so `_loaded_session_id`,
+        the clip's trim/gain and the per-channel state are read as one
+        consistent snapshot (not torn against a concurrent set_*/clear).
+        """
         with self._lock:
             clip = self._multi_clip
-        if not clip:
+            if not clip:
+                return {
+                    "available": False, "channels": [], "channel_count": 0,
+                    "duration": 0.0, "sample_rate": SAMPLE_RATE,
+                    "trim_start": 0.0, "trim_end": 0.0,
+                    "trimmed_duration": 0.0, "gain": 1.0,
+                    # Same additive keys as the loaded branch so a route can read
+                    # any of them without a KeyError on the empty state.
+                    "peak": 0.0, "peak_db": -999.0,
+                    "output_peak": 0.0, "output_peak_db": -999.0,
+                    "clipping": False,
+                    "ceiling_db": float(getattr(self, "mix_ceiling_db", -3.0)),
+                    "session_id": self._loaded_session_id,
+                    "name": self._loaded_session_name(),
+                    "edited": False,
+                    # Per-channel mix state (§2.6): so the editor's rack shows the
+                    # REAL levels/exclude/solo of the loaded clip, not the resting
+                    # markup. Empty dicts on the empty state.
+                    "levels": {}, "excluded": {}, "soloed": {},
+                }
+            state = self.get_multi_clip_state()
             return {
-                "available": False, "channels": [], "channel_count": 0,
-                "duration": 0.0, "sample_rate": SAMPLE_RATE,
-                "trim_start": 0.0, "trim_end": 0.0,
-                "trimmed_duration": 0.0, "gain": 1.0,
-                # Same additive keys as the loaded branch so a route can read
-                # any of them without a KeyError on the empty state.
-                "peak": 0.0, "peak_db": -999.0,
-                "output_peak": 0.0, "output_peak_db": -999.0,
-                "clipping": False,
+                "available": True,
+                "channels": clip.channel_list(),
+                "channel_count": len(clip.buffers),
+                "duration": clip.duration,
+                "sample_rate": clip.sample_rate,
+                "trim_start": clip.trim_start,
+                "trim_end": clip.trim_end,
+                "trimmed_duration": clip.trimmed_duration,
+                "gain": float(clip.gain),
+                # Additive (SPEC §6.5 / §9): the clipping lamp + the applied ceiling
+                # and the memory id this mix was loaded from (or captured as).
+                "peak": state["peak"],
+                "peak_db": state["peak_db"],
+                "output_peak": state["output_peak"],
+                "output_peak_db": state["output_peak_db"],
+                "clipping": state["clipping"],
                 "ceiling_db": float(getattr(self, "mix_ceiling_db", -3.0)),
                 "session_id": self._loaded_session_id,
                 "name": self._loaded_session_name(),
-                "edited": False,
-                # Per-channel mix state (§2.6): so the editor's rack shows the
-                # REAL levels/exclude/solo of the loaded clip, not the resting
-                # markup. Empty dicts on the empty state.
-                "levels": {}, "excluded": {}, "soloed": {},
+                "edited": clip.is_edited(),
+                # Per-channel mix state (§2.6) — the rack hydrates from these so the
+                # sliders/IN/S reflect the loaded clip instead of the resting markup.
+                "levels": {c: clip.level_of(c) for c in clip.channel_list()},
+                "excluded": {c: clip.is_excluded(c) for c in clip.channel_list()},
+                "soloed": {c: clip.is_soloed(c) for c in clip.channel_list()},
             }
-        state = self.get_multi_clip_state()
-        return {
-            "available": True,
-            "channels": clip.channel_list(),
-            "channel_count": len(clip.buffers),
-            "duration": clip.duration,
-            "sample_rate": clip.sample_rate,
-            "trim_start": clip.trim_start,
-            "trim_end": clip.trim_end,
-            "trimmed_duration": clip.trimmed_duration,
-            "gain": float(clip.gain),
-            # Additive (SPEC §6.5 / §9): the clipping lamp + the applied ceiling
-            # and the memory id this mix was loaded from (or captured as).
-            "peak": state["peak"],
-            "peak_db": state["peak_db"],
-            "output_peak": state["output_peak"],
-            "output_peak_db": state["output_peak_db"],
-            "clipping": state["clipping"],
-            "ceiling_db": float(getattr(self, "mix_ceiling_db", -3.0)),
-            "session_id": self._loaded_session_id,
-            "name": self._loaded_session_name(),
-            "edited": clip.is_edited(),
-            # Per-channel mix state (§2.6) — the rack hydrates from these so the
-            # sliders/IN/S reflect the loaded clip instead of the resting markup.
-            "levels": {c: clip.level_of(c) for c in clip.channel_list()},
-            "excluded": {c: clip.is_excluded(c) for c in clip.channel_list()},
-            "soloed": {c: clip.is_soloed(c) for c in clip.channel_list()},
-        }
 
     # ─── Session store (SPEC §2.13–2.15 / §3.3) ───
 
@@ -2460,27 +2484,29 @@ class SoundboardBackend:
         or a Memory entry) this returned `[]` and the editor fell back to the
         static markup bars — the reported "placeholder waveforms". Prefer the mix
         when one is available; fall back to the single clip.
+
+        PF-hardening-4: the clip reference and its samples are read under
+        self._lock so a concurrent swap/set cannot yield a torn frame.
         """
         with self._lock:
             multi = self._multi_clip
-        if multi is not None and multi.frame_count > 0:
-            peaks = self._mix_waveform(multi, num_peaks)
-            if peaks:
-                return peaks
-        with self._lock:
+            if multi is not None and multi.frame_count > 0:
+                peaks = self._mix_waveform(multi, num_peaks)
+                if peaks:
+                    return peaks
             clip = self.get_current_clip()
-        if not clip:
-            return []
-        mono = clip.samples.mean(axis=1) if clip.samples.ndim == 2 else clip.samples
-        chunk = max(1, len(mono) // num_peaks)
-        peaks = []
-        for i in range(0, len(mono), chunk):
-            block = mono[i:i+chunk]
-            if len(block) > 0:
-                peak = float(np.max(np.abs(block)))
-                rms = float(np.sqrt(np.mean(block**2)))
-                peaks.append({"peak": peak, "rms": rms})
-        return peaks
+            if not clip:
+                return []
+            mono = clip.samples.mean(axis=1) if clip.samples.ndim == 2 else clip.samples
+            chunk = max(1, len(mono) // num_peaks)
+            peaks = []
+            for i in range(0, len(mono), chunk):
+                block = mono[i:i+chunk]
+                if len(block) > 0:
+                    peak = float(np.max(np.abs(block)))
+                    rms = float(np.sqrt(np.mean(block**2)))
+                    peaks.append({"peak": peak, "rms": rms})
+            return peaks
 
     def get_clip_waveform_scoped(self, num_peaks: int = 200) -> list:
         """Waveform peaks for the SINGLE current clip, over its TRIM window.
@@ -2492,29 +2518,31 @@ class SoundboardBackend:
         single clip, measures only the trimmed region, and normalises to the
         window's own max (Q6: window-max basis) so the shape is visible at any
         level. The UI carries the gain separately, exactly like _mix_waveform().
+
+        PF-hardening-4: read under self._lock (clip reference + its trim window).
         """
         with self._lock:
             clip = self.get_current_clip()
-        if not clip:
-            return []
-        trimmed = clip.trimmed_samples
-        if trimmed.size == 0:
-            return []
-        mono = trimmed.mean(axis=1) if trimmed.ndim == 2 else trimmed
-        n = len(mono)
-        if n == 0:
-            return []
-        chunk = max(1, n // num_peaks)
-        nblocks = n // chunk
-        if nblocks < 1:
-            return []
-        blocks = mono[:nblocks * chunk].reshape(nblocks, chunk)
-        peaks_abs = np.abs(blocks).max(axis=1)
-        rms = np.sqrt(np.mean(blocks.astype(np.float64) ** 2, axis=1))
-        top = float(peaks_abs.max()) if peaks_abs.size else 0.0
-        scale = (1.0 / top) if top > 0.0 else 1.0
-        return [{"peak": float(peaks_abs[i]) * scale, "rms": float(rms[i]) * scale}
-                for i in range(nblocks)]
+            if not clip:
+                return []
+            trimmed = clip.trimmed_samples
+            if trimmed.size == 0:
+                return []
+            mono = trimmed.mean(axis=1) if trimmed.ndim == 2 else trimmed
+            n = len(mono)
+            if n == 0:
+                return []
+            chunk = max(1, n // num_peaks)
+            nblocks = n // chunk
+            if nblocks < 1:
+                return []
+            blocks = mono[:nblocks * chunk].reshape(nblocks, chunk)
+            peaks_abs = np.abs(blocks).max(axis=1)
+            rms = np.sqrt(np.mean(blocks.astype(np.float64) ** 2, axis=1))
+            top = float(peaks_abs.max()) if peaks_abs.size else 0.0
+            scale = (1.0 / top) if top > 0.0 else 1.0
+            return [{"peak": float(peaks_abs[i]) * scale, "rms": float(rms[i]) * scale}
+                    for i in range(nblocks)]
 
     def _mix_waveform(self, clip: "MultiChannelClip", num_peaks: int = 200) -> list:
         """Peaks for the SUMMED mix over the shared trim window.
@@ -2523,6 +2551,9 @@ class SoundboardBackend:
         drawn shape matches the exported file. Normalised to the window's own
         max so a quiet capture still shows its shape (the UI labels the gain
         separately; a raw 0.15 peak would otherwise read as a flat line).
+
+        Callers hold self._lock (or call it from a locked method); the clip
+        fields read here must be one consistent snapshot.
         """
         names = [c for c in clip.active_channels() if c in clip.buffers]
         mix = self._mix_sum(clip, names, clip.gain, with_ceiling=True)
@@ -2554,50 +2585,53 @@ class SoundboardBackend:
         normalised to a SHARED maximum so a quiet channel reads visibly QUIETER
         than a loud one (per-channel normalisation would hide the difference).
         Returns {channel: [{peak,rms}, ...]}; empty when no mix is loaded.
+
+        PF-hardening-4: built under self._lock so the clip reference, its
+        per-channel trim and level are one consistent snapshot.
         """
         with self._lock:
             clip = self._multi_clip
-        if clip is None or clip.frame_count == 0:
-            return {}
-        out: dict = {}
-        shared_top = 0.0
-        for name in clip.channel_list():
-            start_s, end_s = clip.channel_trim(name)
-            start = max(0, min(int(start_s * clip.sample_rate), clip.frame_count))
-            end = max(start, min(int(end_s * clip.sample_rate), clip.frame_count))
-            if end <= start:
-                out[name] = []
-                continue
-            seg = clip.buffers[name][start:end]
-            seg = self._as_stereo(seg, CHANNELS) if seg.ndim == 1 else seg
-            mono = seg.mean(axis=1) if seg.ndim == 2 else seg
-            n = len(mono)
-            chunk = max(1, n // num_peaks)
-            nblocks = n // chunk
-            if nblocks < 1:
-                out[name] = []
-                continue
-            trimmed = mono[:nblocks * chunk].reshape(nblocks, chunk)
-            peaks_abs = np.abs(trimmed).max(axis=1)
-            rms = np.sqrt(np.mean(trimmed.astype(np.float64) ** 2, axis=1))
-            try:
-                level = float(clip.level_of(name))
-            except Exception:
-                level = 1.0
-            peaks_abs = peaks_abs * level
-            rms = rms * level
-            top = float(peaks_abs.max()) if peaks_abs.size else 0.0
-            if top > shared_top:
-                shared_top = top
-            out[name] = [{"peak": float(peaks_abs[i]), "rms": float(rms[i])}
-                         for i in range(nblocks)]
-        if shared_top > 0.0:
-            scale = 1.0 / shared_top
-            for name, peaks in out.items():
-                for p in peaks:
-                    p["peak"] *= scale
-                    p["rms"] *= scale
-        return out
+            if clip is None or clip.frame_count == 0:
+                return {}
+            out: dict = {}
+            shared_top = 0.0
+            for name in clip.channel_list():
+                start_s, end_s = clip.channel_trim(name)
+                start = max(0, min(int(start_s * clip.sample_rate), clip.frame_count))
+                end = max(start, min(int(end_s * clip.sample_rate), clip.frame_count))
+                if end <= start:
+                    out[name] = []
+                    continue
+                seg = clip.buffers[name][start:end]
+                seg = self._as_stereo(seg, CHANNELS) if seg.ndim == 1 else seg
+                mono = seg.mean(axis=1) if seg.ndim == 2 else seg
+                n = len(mono)
+                chunk = max(1, n // num_peaks)
+                nblocks = n // chunk
+                if nblocks < 1:
+                    out[name] = []
+                    continue
+                trimmed = mono[:nblocks * chunk].reshape(nblocks, chunk)
+                peaks_abs = np.abs(trimmed).max(axis=1)
+                rms = np.sqrt(np.mean(trimmed.astype(np.float64) ** 2, axis=1))
+                try:
+                    level = float(clip.level_of(name))
+                except Exception:
+                    level = 1.0
+                peaks_abs = peaks_abs * level
+                rms = rms * level
+                top = float(peaks_abs.max()) if peaks_abs.size else 0.0
+                if top > shared_top:
+                    shared_top = top
+                out[name] = [{"peak": float(peaks_abs[i]), "rms": float(rms[i])}
+                             for i in range(nblocks)]
+            if shared_top > 0.0:
+                scale = 1.0 / shared_top
+                for name, peaks in out.items():
+                    for p in peaks:
+                        p["peak"] *= scale
+                        p["rms"] *= scale
+            return out
 
     def set_clip_trim(self, trim_start: float, trim_end: float):
         """Set the trim region on the current clip (seconds)."""
