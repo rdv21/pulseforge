@@ -36,8 +36,11 @@ install:
 	install -d $(DESTDIR)$(PYTHON_SITE)/pulseforge/qml
 	install -d $(DESTDIR)$(PYTHON_SITE)/pulseforge/qml/components
 	install -d $(DESTDIR)$(PYTHON_SITE)/pulseforge/web
+	install -d $(DESTDIR)$(PYTHON_SITE)/pulseforge/models
 	install -m644 $(PKG_DIR)/__init__.py $(DESTDIR)$(PYTHON_SITE)/pulseforge/
 	install -m644 $(PKG_DIR)/main.py $(DESTDIR)$(PYTHON_SITE)/pulseforge/
+	install -m644 $(PKG_DIR)/launch.py $(DESTDIR)$(PYTHON_SITE)/pulseforge/
+	install -m644 $(PKG_DIR)/ui_host.py $(DESTDIR)$(PYTHON_SITE)/pulseforge/
 	install -m644 $(PKG_DIR)/Icon.png $(DESTDIR)$(PYTHON_SITE)/pulseforge/
 	install -m644 $(BACKEND_DIR)/*.py $(DESTDIR)$(PYTHON_SITE)/pulseforge/backend/
 	install -m644 $(QML_DIR)/*.qml $(DESTDIR)$(PYTHON_SITE)/pulseforge/qml/
@@ -45,13 +48,15 @@ install:
 	install -m644 $(QML_CMP)/*.qml $(DESTDIR)$(PYTHON_SITE)/pulseforge/qml/components/
 	install -m644 $(QML_DIR)/__init__.py $(DESTDIR)$(PYTHON_SITE)/pulseforge/qml/
 	install -m644 $(QML_CMP)/__init__.py $(DESTDIR)$(PYTHON_SITE)/pulseforge/qml/components/
-	install -m644 $(PKG_DIR)/web/* $(DESTDIR)$(PYTHON_SITE)/pulseforge/web/
-	install -m644 $(PKG_DIR)/launch.py $(DESTDIR)$(PYTHON_SITE)/pulseforge/
+	# Web panel: css/js/img live in subdirectories, so copy the tree recursively
+	# (`install $(PKG_DIR)/web/*` aborts on the directory arguments).
+	cp -r $(PKG_DIR)/web/. $(DESTDIR)$(PYTHON_SITE)/pulseforge/web/
+	install -m644 $(PKG_DIR)/models/*.onnx $(DESTDIR)$(PYTHON_SITE)/pulseforge/models/
 
-	# Install executable wrapper
+	# Install executable wrapper (launches the default host UI, not retired QML)
 	install -d $(DESTDIR)$(PREFIX)/bin
 	@echo '#!/bin/bash' > $(DESTDIR)$(PREFIX)/bin/pulseforge
-	@echo 'exec python3 -u -m pulseforge.main "$$@"' >> $(DESTDIR)$(PREFIX)/bin/pulseforge
+	@echo 'exec python3 -u -m pulseforge.launch "$$@"' >> $(DESTDIR)$(PREFIX)/bin/pulseforge
 	@chmod +x $(DESTDIR)$(PREFIX)/bin/pulseforge
 
 	# Install icon

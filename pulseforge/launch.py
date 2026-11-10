@@ -37,6 +37,7 @@ Resolution order (first match wins):
 4. default: **host**.
 """
 import os
+import shutil
 import signal
 import sys
 
@@ -177,6 +178,17 @@ def _run_host(argv):
         _http_get_json("127.0.0.1", control_port, "/show")
         print("[pulseforge] already running; raised existing window.", flush=True)
         return 0
+
+    # ffmpeg is a system package (shelled out by name for soundboard MP3
+    # publish/trim; see backend/soundboard.py). Missing it would otherwise fail
+    # silently until the first publish, so surface it now, once, at startup.
+    if shutil.which("ffmpeg") is None:
+        print(
+            "[pulseforge] WARNING: ffmpeg not found — soundboard MP3 publish/trim "
+            "will be unavailable. Install it (apt: sudo apt install ffmpeg, "
+            "dnf: sudo dnf install ffmpeg, pacman: sudo pacman -S ffmpeg).",
+            flush=True,
+        )
 
     bridge = PulseForgeBridge()
     bridge.start()

@@ -97,8 +97,8 @@ Capture from any channel, trim with draggable handles, preview, and publish to M
 | **Python 3.11+** | Runtime | `python3 --version` to check |
 | **PySide6 (Qt 6)** | UI framework | `pip install PySide6` |
 | **numpy** | DSP math | `pip install numpy` |
-| **onnxruntime** | AI denoise (DeepVQE model) | `pip install onnxruntime` |
-| **ffmpeg** | Soundboard MP3 publish | `sudo pacman -S ffmpeg` / `sudo apt install ffmpeg` |
+| **onnxruntime** | AI denoise (DeepVQE model) | `pip install '.[ai]'` (or `pip install onnxruntime`) |
+| **ffmpeg** | Soundboard MP3 publish (required system package) | `sudo pacman -S ffmpeg` / `sudo apt install ffmpeg` / `sudo dnf install ffmpeg` |
 
 ### Install system libraries
 
@@ -126,6 +126,11 @@ git clone https://github.com/rdv21/pulseforge.git
 cd pulseforge
 pip install .
 ```
+
+AI denoise (DeepVQE) is an optional extra — install it with
+`pip install '.[ai]'` (pulls in `onnxruntime`). `ffmpeg` is a required system
+package for soundboard MP3 publish/trim; install it via your package manager
+(see [Prerequisites](#prerequisites)).
 
 Then launch with:
 ```bash
@@ -202,8 +207,8 @@ Settings are stored in `~/.config/pulseforge/`:
 - **Qt 6 with QML** (PySide6 ≥ 6.6)
 - **Python 3.11+**
 - **numpy ≥ 2.0**
-- **onnxruntime** (AI denoise)
-- **ffmpeg** (soundboard MP3 publishing)
+- **onnxruntime** (AI denoise — install with `pip install '.[ai]'`)
+- **ffmpeg** (soundboard MP3 publishing — required system package)
 - KDE Plasma recommended (for system theme integration), but any Qt-compatible desktop works
 
 ---

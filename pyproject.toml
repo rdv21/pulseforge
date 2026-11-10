@@ -27,21 +27,31 @@ dependencies = [
     "Pillow>=10.0",
 ]
 
+# AI denoise (DeepVQE) needs onnxruntime at runtime; it is a local optional
+# import (pulseforge/backend/deepvqe.py) so it is an opt-in extra rather than a
+# hard dependency. ffmpeg is shelled out by name for soundboard publishing
+# (pulseforge/backend/soundboard.py) and must be installed as a system package.
+
 [project.scripts]
-pulseforge = "pulseforge.main:main"
+pulseforge = "pulseforge.launch:main"
 
 [project.gui-scripts]
-pulseforge-gui = "pulseforge.main:main"
+pulseforge-gui = "pulseforge.launch:main"
+
+[tool.setuptools]
+include-package-data = true
 
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["pulseforge*"]
 
 [tool.setuptools.package-data]
+"pulseforge" = ["Icon.png"]
 "pulseforge.qml" = ["*.qml", "*.png"]
 "pulseforge.qml.components" = ["*.qml"]
-"pulseforge.web" = ["*.html", "*.js", "*.css", "*.vrmanifest"]
-"pulseforge" = ["Icon.png"]
+"pulseforge.models" = ["*.onnx"]
+# The panel lives in subdirectories (css/, js/**/, img/); globs must reach them.
+"pulseforge.web" = ["index.html", "css/*.css", "js/**/*.js", "img/*"]
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Quality gate (Wave 0 safety net) — see docs/QUALITY-GATE.md
@@ -51,6 +61,7 @@ include = ["pulseforge*"]
 
 [project.optional-dependencies]
 dev = ["ruff>=0.17", "pytest>=8.0", "mypy>=1.13"]
+ai = ["onnxruntime>=1.17"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
