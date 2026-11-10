@@ -1,7 +1,22 @@
 """Config management for PulseForge."""
+import copy
 import json
+import logging
 import os
+import shutil
+import tempfile
+import threading
 from pathlib import Path
+
+logger = logging.getLogger(__name__)
+
+# Serialises every config-file reader/writer in this process. save_config is
+# called from ThreadingHTTPServer worker threads (web_server), the Qt bridge
+# timers/slots (main) and the host Qt thread (ui_host); without it, concurrent
+# read-modify-write cycles (and the atomic replace below) can interleave and
+# lose updates or leave a torn file. Reentrant so load_config can regenerate
+# defaults via save_config while holding it.
+_CONFIG_LOCK = threading.RLock()
 
 CONFIG_DIR = Path.home() / ".config" / "pulseforge"
 CONFIG_FILE = CONFIG_DIR / "config.json"
@@ -83,27 +98,80 @@ def ensure_dirs():
     EQ_PRESETS_DIR.mkdir(parents=True, exist_ok=True)
 
 
+def _atomic_write_json(path, data):
+    """Serialise *data* to *path* atomically.
+
+    Writes to a temp file in the same directory and ``os.replace``s it over the
+    destination, so a reader (or a crash / concurrent writer) can never observe
+    a truncated or half-written file: it sees either the old file or the new
+    one, never a mix. See PF-hardening-3 / PF-architecture-7.
+    """
+    tmp_fd, tmp_name = tempfile.mkstemp(
+        dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp"
+    )
+    try:
+        with os.fdopen(tmp_fd, "w") as f:
+            json.dump(data, f, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_name, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def _preserve_corrupt_config(exc):
+    """Keep a copy of an unreadable config.json and say so loudly.
+
+    The old load path silently swallowed parse failures and rewrote the file
+    with defaults, discarding every user setting with no trace. Now the
+    unreadable file is preserved as ``config.json.corrupt`` and logged, and the
+    caller returns in-memory defaults *without* clobbering config.json.
+    """
+    backup = CONFIG_FILE.with_name(CONFIG_FILE.name + ".corrupt")
+    try:
+        shutil.copyfile(CONFIG_FILE, backup)
+        logger.warning(
+            "config.json could not be parsed (%s); preserved a copy at %s "
+            "and continuing with in-memory defaults", exc, backup,
+        )
+    except OSError as backup_exc:
+        logger.warning(
+            "config.json could not be parsed (%s) and could not be backed up "
+            "(%s); continuing with in-memory defaults", exc, backup_exc,
+        )
+
+
 def load_config():
     ensure_dirs()
-    if CONFIG_FILE.exists():
-        try:
-            with open(CONFIG_FILE) as f:
-                cfg = json.load(f)
-            # merge with defaults for any missing keys
-            return _deep_merge(DEFAULT_CONFIG.copy(), cfg)
-        except (json.JSONDecodeError, IOError):
-            pass
-    # First run — auto-detect hardware
-    cfg = DEFAULT_CONFIG.copy()
-    _auto_detect_devices(cfg)
-    save_config(cfg)
-    return cfg
+    with _CONFIG_LOCK:
+        if CONFIG_FILE.exists():
+            try:
+                with open(CONFIG_FILE) as f:
+                    cfg = json.load(f)
+                # merge with defaults for any missing keys
+                return _deep_merge(DEFAULT_CONFIG, cfg)
+            except (json.JSONDecodeError, IOError) as exc:
+                _preserve_corrupt_config(exc)
+                # Do NOT overwrite the unreadable file with defaults here — an
+                # explicit save (e.g. a user settings change) will repair it.
+                cfg = _deep_merge(DEFAULT_CONFIG, {})
+                _auto_detect_devices(cfg)
+                return cfg
+        # First run — auto-detect hardware
+        cfg = _deep_merge(DEFAULT_CONFIG, {})
+        _auto_detect_devices(cfg)
+        save_config(cfg)
+        return cfg
 
 
 def save_config(config):
     ensure_dirs()
-    with open(CONFIG_FILE, "w") as f:
-        json.dump(config, f, indent=2)
+    with _CONFIG_LOCK:
+        _atomic_write_json(CONFIG_FILE, config)
 
 
 def load_routing():
@@ -119,8 +187,8 @@ def load_routing():
 
 def save_routing(routing):
     ensure_dirs()
-    with open(ROUTING_FILE, "w") as f:
-        json.dump(routing, f, indent=2)
+    with _CONFIG_LOCK:
+        _atomic_write_json(ROUTING_FILE, routing)
 
 
 def list_eq_presets():
@@ -147,7 +215,11 @@ def save_eq_preset(name, bands):
 
 
 def _deep_merge(base, override):
-    result = base.copy()
+    # Deep-copy the base so nested dicts from DEFAULT_CONFIG are never aliased
+    # into the returned/live config: in-place writes through a merged config
+    # (e.g. cfg.setdefault("window", {})) must not leak back into the module
+    # defaults. See PF-hardening-13.
+    result = copy.deepcopy(base)
     for k, v in override.items():
         if k in result and isinstance(result[k], dict) and isinstance(v, dict):
             result[k] = _deep_merge(result[k], v)
