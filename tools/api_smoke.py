@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""api_smoke.py — read-only API route smoke guard for PulseForge.
+"""api_smoke.py — API route + bridge smoke guard for PulseForge.
 
 WHY THIS EXISTS
 ---------------
@@ -14,6 +14,8 @@ it was caught by hand. This script is the repeatable guard so that:
   * a dropped/renamed handler method, or
   * a broken GET route (non-200, or a 500 "Unknown endpoint" masquerading as
     a real answer),
+  * a `web_server.py` call into a bridge slot that no longer exists, or
+  * a client `fetch` target in the web panel that no route serves,
 
 is caught automatically instead of shipping.
 
@@ -26,11 +28,30 @@ WHAT IT DOES
    http://127.0.0.1:8765) and reports any non-200 (or a 500
    "Unknown endpoint" body) as FAIL, with the response body.
 
-2. STATIC BRIDGE GUARD (no app needed): scans `pulseforge/main.py` for every
-   `self._soundboard.<name>(` call and asserts each `<name>` is `def`-ined in
-   `pulseforge/backend/soundboard.py`. This is *exactly* the class of bug that
-   shipped (a bridge slot calling a method that no longer exists) and it is
-   caught without starting the app.
+2. STATIC BRIDGE GUARD (no app needed) — four checks, all pure text inspection:
+
+   a. main.py -> soundboard.py: every `self._soundboard.<name>(` call is a
+      `def`-ined method in `soundboard.py`. This is *exactly* the class of bug
+      that shipped.
+
+   b. web_server.py -> main.py: every `bridge.<name>(` / `self._bridge.<name>(`
+      call into the QML bridge is a `def` on `PulseForgeBridge` in `main.py`.
+      This is the largest drift surface (~87 call sites) and was previously
+      unguarded.
+
+   c. getattr feature-detection: the `getattr(bridge, "<name>")` /
+      `getattr(sb, "<name>")` probes in `web_server.py` are resolved against
+      `main.py` / `soundboard.py` when they are statically resolvable (a public
+      method or class attribute). Private (`_`-prefixed) attributes are skipped
+      and reported: their presence is a runtime concern, not a static contract.
+
+   d. route + client cross-check (the write surface): every declared route in
+      `web_server.py` is well-formed and unique, its branch terminates, and
+      every `/api/...` target used by the web panel (`pulseforge/web/js/**` and
+      `index.html`) corresponds to a real server route — including the HTTP
+      method where the call site names one (`getR`/`postR`/`.get`/`.post`).
+      Dynamic `/api/.../` prefixes built by string concatenation are reported
+      and skipped.
 
 SAFETY
 ------
@@ -73,9 +94,51 @@ EXPECTED_EXCEPTIONS = {
     ),
 }
 
+# `getattr(<obj>, "<name>")` probes whose target name is deliberately absent and
+# handled by an explicit fallback. Each entry documents WHY, so a reviewer can
+# see this is a reviewed, pre-existing mismatch — never a way to hide new drift:
+# any probe name NOT listed here still FAILs. See PF-architecture-6 / PF-bug-7.
+EXPECTED_ABSENT_PROBES = {
+    "bridge.stopAllSounds": (
+        "PulseForgeBridge has no `stopAllSounds` slot and never did (the probe "
+        "arrived with the WP-J routes in web_server.py). /api/soundboard/stop-all "
+        "probes it and falls back to `sb.stop_all_sounds()`, so the request is "
+        "correct — but the probe is dead. Recorded as the real pre-existing "
+        "mismatch the extended guard surfaced; kept explicit (not deleted) so the "
+        "guard stays green without masking any other probe drift."
+    ),
+}
+
 ROUTE_RE = re.compile(r'path\s*==\s*"(/api/[^"]+)"\s*and\s+method\s*==\s*"GET"')
+# Any declared route (used for the write-route integrity + client cross-check).
+ROUTE_ANY_RE = re.compile(
+    r'path\s*==\s*"(/api/[^"]+)"\s+and\s+method\s*==\s*"(GET|POST|PUT)"'
+)
 CALL_RE = re.compile(r"self\._soundboard\.([A-Za-z_]\w*)\s*\(")
 DEF_RE = re.compile(r"^\s*def\s+([A-Za-z_]\w*)\s*\(", re.MULTILINE)
+# A `self.<name>` assignment or a module/class-level `<name> =` binding — enough
+# to treat a public attribute as "exists" for the getattr feature probes.
+ATTR_RE = re.compile(r"^\s*(?:self\.)?([A-Za-z_]\w*)\s*(?::[^=\n]+)?=", re.MULTILINE)
+# Calls into the QML bridge, whether via the local `bridge` name or `self._bridge`.
+BRIDGE_CALL_RE = re.compile(r"(?:self\._)?bridge\.([A-Za-z_]\w*)\s*\(")
+# `getattr(<target>, "<name>")` feature-detection probes.
+GETATTR_RE = re.compile(
+    r'getattr\(\s*([A-Za-z_][\w.]*)\s*,\s*"([A-Za-z_]\w*)"'
+)
+# A literal `/api/...` string in the web panel.
+JS_LITERAL_RE = re.compile(r'"(/api/[^"]*)"')
+# A literal route immediately named with its HTTP method at the call site.
+JS_CALL_RE = re.compile(r'\b(getR|postR|putR|get|post|put)\s*\(\s*"(/api/[^"]*)"')
+JS_METHODS = {
+    "getR": "GET",
+    "postR": "POST",
+    "putR": "PUT",
+    "get": "GET",
+    "post": "POST",
+    "put": "PUT",
+}
+# The QML bridge class lives only in main.py; slots are its 4-space defs.
+BRIDGE_CLASS = "PulseForgeBridge"
 
 
 def _looks_like_repo(path: Path) -> bool:
@@ -111,6 +174,42 @@ def find_repo(explicit: str | None) -> Path:
     )
 
 
+# ─── source slicing / text helpers ──────────────────────────────────────────
+
+def class_body(text: str, class_name: str) -> str | None:
+    """Return the source of a top-level class body (defs + attributes only)."""
+    lines = text.splitlines()
+    start = None
+    for i, line in enumerate(lines):
+        if re.match(r"^class\s+" + re.escape(class_name) + r"\b", line):
+            start = i
+            break
+    if start is None:
+        return None
+    end = len(lines)
+    for i in range(start + 1, len(lines)):
+        line = lines[i]
+        if line and not line[0].isspace():
+            end = i
+            break
+    return "\n".join(lines[start:end])
+
+
+def defined_methods(text: str) -> set[str]:
+    """Every `def <name>(` in `text`."""
+    return set(DEF_RE.findall(text))
+
+
+def bound_attributes(text: str) -> set[str]:
+    """Every name assigned as `self.<name>` or a module/class-level binding."""
+    return set(ATTR_RE.findall(text))
+
+
+def resolvable_names(text: str) -> set[str]:
+    """Names that a static reader can see exist: methods + bound attributes."""
+    return defined_methods(text) | bound_attributes(text)
+
+
 def derive_get_routes(web_server: Path) -> list[str]:
     """Return sorted unique GET routes from web_server.py, in file order."""
     seen: list[str] = []
@@ -120,6 +219,13 @@ def derive_get_routes(web_server: Path) -> list[str]:
             seen.append(route)
     return seen
 
+
+def derive_route_pairs(web_server_text: str) -> list[tuple[str, str]]:
+    """Return every declared (path, method), in file order, duplicates included."""
+    return [(m.group(1), m.group(2)) for m in ROUTE_ANY_RE.finditer(web_server_text)]
+
+
+# ─── live route smoke ────────────────────────────────────────────────────────
 
 def run_route_smoke(base_url: str, routes: list[str]) -> list[tuple[str, int, str]]:
     """GET each route; return (route, code, body) for non-OK ones only.
@@ -165,11 +271,9 @@ def run_route_smoke(base_url: str, routes: list[str]) -> list[tuple[str, int, st
     return failures
 
 
-def run_static_guard(repo: Path) -> list[str]:
-    """Scan main.py bridge slots vs soundboard.py method definitions.
+# ─── static check (a): main.py bridge slots -> soundboard.py methods ─────────
 
-    Returns a list of missing method names (FAILs).
-    """
+def check_soundboard_slots(repo: Path) -> list[str]:
     main_py = repo / "pulseforge" / "main.py"
     sb_py = repo / "pulseforge" / "backend" / "soundboard.py"
     print("── STATIC BRIDGE GUARD (main.py -> soundboard.py) ──")
@@ -183,17 +287,200 @@ def run_static_guard(repo: Path) -> list[str]:
         name = m.group(1)
         if name not in calls:
             calls.append(name)
-    defined = set(DEF_RE.findall(sb_py.read_text(encoding="utf-8")))
+    # Bridge slots may also call soundboard *attributes*, so allow bound attrs.
+    sb_text = sb_py.read_text(encoding="utf-8")
+    defined = defined_methods(sb_text) | bound_attributes(sb_text)
 
     missing = [c for c in calls if c not in defined]
     print(f"  scanned {len(calls)} distinct self._soundboard.<name>() call(s) "
-          f"against {len(defined)} method def(s)")
+          f"against {len(defined)} method/attribute name(s)")
     if missing:
         for name in missing:
             print(f"  FAIL {name}() called in main.py but not defined in soundboard.py")
     else:
-        print(f"  OK all {len(calls)} bridge slot call(s) resolve to a defined method")
+        print(f"  OK all {len(calls)} soundboard slot call(s) resolve")
+    return [f"soundboard:{n}" for n in missing]
+
+
+# ─── static check (b): web_server.py bridge calls -> main.py slots ───────────
+
+def check_bridge_slots(repo: Path) -> list[str]:
+    web_py = repo / "pulseforge" / "backend" / "web_server.py"
+    main_py = repo / "pulseforge" / "main.py"
+    print("── STATIC BRIDGE GUARD (web_server.py -> main.py slots) ──")
+    if not web_py.is_file() or not main_py.is_file():
+        print(f"  FAIL missing source file (web_server.py={web_py.is_file()}, "
+              f"main.py={main_py.is_file()})")
+        return ["<source file missing>"]
+
+    calls: list[str] = []
+    for m in BRIDGE_CALL_RE.finditer(web_py.read_text(encoding="utf-8")):
+        name = m.group(1)
+        if name not in calls:
+            calls.append(name)
+
+    body = class_body(main_py.read_text(encoding="utf-8"), BRIDGE_CLASS) or ""
+    defined = defined_methods(body) | bound_attributes(body)
+
+    missing = [c for c in calls if c not in defined]
+    print(f"  scanned {len(calls)} distinct bridge.<name>() call(s) in "
+          f"web_server.py against {len(defined)} {BRIDGE_CLASS} slot/attr name(s)")
+    if missing:
+        for name in missing:
+            print(f"  FAIL bridge.{name}() called in web_server.py but no such "
+                  f"slot/attribute on {BRIDGE_CLASS} in main.py")
+    else:
+        print(f"  OK all {len(calls)} web_server -> bridge slot call(s) resolve")
+    return [f"bridge:{n}" for n in missing]
+
+
+# ─── static check (c): getattr feature-detection probes ─────────────────────
+
+def check_getattr_probes(repo: Path) -> list[str]:
+    web_py = repo / "pulseforge" / "backend" / "web_server.py"
+    main_py = repo / "pulseforge" / "main.py"
+    sb_py = repo / "pulseforge" / "backend" / "soundboard.py"
+    print("── STATIC FEATURE-DETECT GUARD (web_server.py getattr probes) ──")
+    if not web_py.is_file() or not main_py.is_file() or not sb_py.is_file():
+        print("  FAIL missing source file")
+        return ["<source file missing>"]
+
+    main_body = class_body(main_py.read_text(encoding="utf-8"), BRIDGE_CLASS) or ""
+    main_names = defined_methods(main_body) | bound_attributes(main_body)
+    sb_text = sb_py.read_text(encoding="utf-8")
+    sb_names = resolvable_names(sb_text)
+
+    targets = {
+        "bridge": ("main.py", main_names),
+        "self._bridge": ("main.py", main_names),
+        "sb": ("soundboard.py", sb_names),
+        "self._soundboard": ("soundboard.py", sb_names),
+    }
+
+    missing: list[str] = []
+    skipped: list[str] = []
+    probes = GETATTR_RE.findall(web_py.read_text(encoding="utf-8"))
+    for target, name in probes:
+        if target not in targets:
+            skipped.append(f"{target}.{name} (unknown target)")
+            continue
+        label, names = targets[target]
+        key = f"{target}.{name}"
+        # A `_`-prefixed name is a private attribute, not a static contract:
+        # presence is a runtime concern, so we report and skip it.
+        if name.startswith("_"):
+            skipped.append(f"{target}.{name} (private attribute — not statically guaranteed)")
+            continue
+        # A reviewed, deliberately-absent probe with a documented fallback.
+        if key in EXPECTED_ABSENT_PROBES:
+            skipped.append(f"{key} (expected-absent; see EXPECTED_ABSENT_PROBES)")
+            continue
+        if name not in names:
+            missing.append(f"{target}.{name} not found in {label}")
+
+    print(f"  scanned {len(probes)} getattr feature probe(s): "
+          f"{len(probes) - len(skipped) - len(missing)} resolved, "
+          f"{len(skipped)} skipped (non-static), {len(missing)} missing")
+    for s in skipped:
+        print(f"  SKIP {s}")
+    for m in missing:
+        print(f"  FAIL {m}")
+    if not missing and not skipped:
+        print("  OK all feature-detected names resolve statically")
     return missing
+
+
+# ─── static check (d): route integrity + client/server cross-check ──────────
+
+def check_routes_and_client(repo: Path) -> list[str]:
+    web_py = repo / "pulseforge" / "backend" / "web_server.py"
+    print("── STATIC ROUTE + CLIENT CROSS-CHECK (web_server.py <-> web panel) ──")
+    if not web_py.is_file():
+        print(f"  FAIL missing {web_py}")
+        return ["<source file missing>"]
+
+    text = web_py.read_text(encoding="utf-8")
+    lines = text.splitlines()
+    pairs = derive_route_pairs(text)
+    path_set = {p for p, _ in pairs}
+    pair_set = set(pairs)
+
+    # (d1) well-formed + unique (path, method) declarations.
+    failures: list[str] = []
+    seen: set[tuple[str, str]] = set()
+    for pair in pairs:
+        if pair in seen:
+            failures.append(f"duplicate route {pair[1]} {pair[0]}")
+        seen.add(pair)
+
+    # (d2) every declared branch terminates (return/raise) — a stub route that
+    # falls through with no response is the empty-handler class of bug.
+    decl_lines: list[tuple[int, str, str]] = []
+    for i, line in enumerate(lines):
+        m = ROUTE_ANY_RE.search(line)
+        if m:
+            decl_lines.append((i, m.group(1), m.group(2)))
+    for idx, (i, path, method) in enumerate(decl_lines):
+        end = decl_lines[idx + 1][0] if idx + 1 < len(decl_lines) else len(lines)
+        body = "\n".join(lines[i:end])
+        if "return" not in body and "raise" not in body:
+            failures.append(f"empty handler: {method} {path} (branch never returns/raises)")
+
+    # (d3) client targets vs server routes.
+    js_files = sorted((repo / "pulseforge" / "web").rglob("*.js"))
+    index = repo / "pulseforge" / "web" / "index.html"
+    sources = [f.read_text(encoding="utf-8") for f in js_files]
+    if index.is_file():
+        sources.append(index.read_text(encoding="utf-8"))
+    blob = "\n".join(sources)
+
+    literals: list[str] = []
+    for m in JS_LITERAL_RE.finditer(blob):
+        if m.group(1) not in literals:
+            literals.append(m.group(1))
+    dynamic = [l for l in literals if l.endswith("/")]
+    unknown = [l for l in literals if not l.endswith("/") and l not in path_set]
+
+    method_sites = 0
+    method_mismatch: list[str] = []
+    for m in JS_CALL_RE.finditer(blob):
+        fn, path = m.group(1), m.group(2)
+        if path.endswith("/") or path not in path_set:
+            continue
+        method_sites += 1
+        method = JS_METHODS[fn]
+        if (path, method) not in pair_set:
+            method_mismatch.append(f"{method} {path} used by {fn}() has no such server route")
+
+    failures += [f"client target {p} has no server route" for p in unknown]
+    failures += method_mismatch
+
+    print(f"  {len(pairs)} declared route(s) ({sum(1 for _, m in pairs if m == 'GET')} GET, "
+          f"{sum(1 for _, m in pairs if m == 'POST')} POST, "
+          f"{sum(1 for _, m in pairs if m == 'PUT')} PUT) across "
+          f"{len(js_files) + (1 if index.is_file() else 0)} web source(s)")
+    print(f"  {len(literals)} distinct /api/ literal(s): "
+          f"{len(literals) - len(dynamic) - len(unknown)} matched, "
+          f"{len(dynamic)} dynamic prefix(es) skipped, {len(unknown)} unknown; "
+          f"{method_sites} method-typed call site(s) checked")
+    for p in dynamic:
+        print(f"  SKIP dynamic prefix {p!r} (built by concatenation)")
+    for msg in failures:
+        print(f"  FAIL {msg}")
+    if not failures:
+        print("  OK every declared route is unique/terminating and every client "
+              "target maps to a real route")
+    return failures
+
+
+def run_static_guard(repo: Path) -> list[str]:
+    """Run all static checks; return FAIL descriptions (empty == OK)."""
+    failures: list[str] = []
+    failures += check_soundboard_slots(repo)
+    failures += check_bridge_slots(repo)
+    failures += check_getattr_probes(repo)
+    failures += check_routes_and_client(repo)
+    return failures
 
 
 def main() -> int:
@@ -202,7 +489,7 @@ def main() -> int:
                     help=f"running app base URL (default {DEFAULT_BASE_URL})")
     ap.add_argument("--repo", default=None, help="repo root")
     ap.add_argument("--static-only", action="store_true",
-                    help="run only the static bridge guard (no app needed)")
+                    help="run only the static guards (no app needed)")
     args = ap.parse_args()
 
     repo = find_repo(args.repo)
@@ -219,7 +506,7 @@ def main() -> int:
 
     print("── SUMMARY ──")
     print(f"  routes FAIL: {len(route_fails)}")
-    print(f"  bridge FAIL: {len(static_fails)}")
+    print(f"  static FAIL: {len(static_fails)}")
     if route_fails or static_fails:
         print("  RESULT: FAIL")
         return 1

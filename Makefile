@@ -17,15 +17,19 @@ PYTHON_SITE = $(shell python3 -c "import site; print(site.getsitepackages()[0])"
 # WHY: a bulk edit once deleted a 2-line method (`is_recording_enabled`) while
 # inserting another, so GET /api/soundboard/recording 500'd (AttributeError)
 # under the generic "Unknown endpoint" shape. `smoke` GET-sweeps every read
-# route derived from web_server.py against a RUNNING app AND checks that every
-# `self._soundboard.<method>()` the bridge calls is defined in soundboard.py.
-# `smoke-static` is the no-app-needed half and is part of `make gate`.
+# route derived from web_server.py against a RUNNING app. `smoke-static` is the
+# no-app-needed half and is part of `make gate`; it is pure text inspection and
+# covers (a) main.py `self._soundboard.*` -> soundboard.py, (b) web_server.py
+# `bridge.*` -> main.py slots, (c) `getattr` feature-detected names, and
+# (d) route integrity + `/api/...` client-target vs server-route cross-check.
 SMOKE = python3 tools/api_smoke.py
 
 smoke:
 	$(SMOKE)
 
-# Static bridge-method check only — no running app required.
+# Static checks only — no running app required. Includes the web_server.py ->
+# main.py bridge-slot guard (PF-architecture-6) and the write-route/client
+# cross-check (PF-bug-7).
 smoke-static:
 	$(SMOKE) --static-only
 
