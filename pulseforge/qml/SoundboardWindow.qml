@@ -52,7 +52,10 @@ Window {
     property bool clipClipping: false
     // Master soundboard volume 0.0–1.0 (persisted by the backend)
     property real masterVolume: 1.0
-    property string outputTarget: "pulseforge_gaming"
+    // Output bus (XOR): aux is always audible in main via the permanent
+    // loopback; main mix is an independent add that bites on stream.
+    property string outputTarget: "pulseforge_stream"
+    property bool mainMix: true
     property bool assignMode: false  // after publish, next slot click assigns
     property string publishedName: ""
     property string clipSource: ""  // source file of the loaded clip ('' = capture)
@@ -78,21 +81,24 @@ Window {
         if (typeof PulseForge !== "undefined") {
             outputTarget = PulseForge.getSoundboardOutput()
             outputCombo.currentIndex = _targetToIndex(outputTarget)
+            mainMix = PulseForge.getSoundboardMainMix()
             masterVolume = PulseForge.getSoundboardMasterVolume()
             masterSlider.value = masterVolume
         }
     }
 
     function _targetToIndex(target) {
-        var map = {"pulseforge_gaming": 0, "pulseforge_game": 1, "pulseforge_chat": 2,
-                   "pulseforge_media": 3, "pulseforge_aux": 4, "pulseforge_stream": 5}
+        // Legacy names may still arrive from an un-migrated config; they all
+        // behave as Stream now (backend migrates them to stream + main mix).
+        var map = {"pulseforge_aux": 0, "pulseforge_stream": 1,
+                   "pulseforge_gaming": 1, "pulseforge_game": 1,
+                   "pulseforge_chat": 1, "pulseforge_media": 1}
         return map[target] !== undefined ? map[target] : 0
     }
 
     function _indexToTarget(idx) {
-        var targets = ["pulseforge_gaming", "pulseforge_game", "pulseforge_chat",
-                       "pulseforge_media", "pulseforge_aux", "pulseforge_stream"]
-        return targets[idx] || "pulseforge_gaming"
+        var targets = ["pulseforge_aux", "pulseforge_stream"]
+        return targets[idx] || "pulseforge_stream"
     }
 
     // ─── Publish with in-app collision handling ───
@@ -746,13 +752,44 @@ Window {
                 ComboBox {
                     id: outputCombo
                     Layout.fillWidth: true
-                    model: ["Main Mix + Stream", "Game", "Chat", "Media", "Aux", "Stream Only"]
+                    model: ["Aux", "Stream"]
                     font.pixelSize: 10
                     onActivated: {
                         var target = _indexToTarget(currentIndex)
                         sbWindow.outputTarget = target
                         if (typeof PulseForge !== "undefined")
                             PulseForge.setSoundboardOutput(target)
+                    }
+                }
+
+                // Main mix: independent add on top of the target (green on /
+                // red off). Only audible on Stream — Aux is always in main.
+                CheckBox {
+                    id: mainMixChk
+                    text: "Main mix"
+                    font.pixelSize: 10
+                    checked: sbWindow.mainMix
+                    onToggled: {
+                        sbWindow.mainMix = checked
+                        if (typeof PulseForge !== "undefined")
+                            PulseForge.setSoundboardMainMix(checked)
+                    }
+                    indicator: Rectangle {
+                        implicitWidth: 14
+                        implicitHeight: 14
+                        x: mainMixChk.leftPadding
+                        y: mainMixChk.topPadding + mainMixChk.availableHeight / 2 - height / 2
+                        radius: 7
+                        color: mainMixChk.checked ? "#3a8a4a" : "#aa3333"
+                        border.width: 1
+                        border.color: mainMixChk.checked ? "#3a8a4a" : "#aa3333"
+                    }
+                    contentItem: Text {
+                        text: mainMixChk.text
+                        font: mainMixChk.font
+                        color: sbWindow.textDim
+                        leftPadding: mainMixChk.indicator.width + 4
+                        verticalAlignment: Text.AlignVCenter
                     }
                 }
             }

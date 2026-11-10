@@ -1,328 +1,324 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en" data-accent="cyan" data-finish="flat" data-theme="dark">
 <head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
-    <meta name="theme-color" content="#0d0d12">
-    <title>PulseForge</title>
-    <link rel="stylesheet" href="style.css">
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>PulseForge — UI Prototype</title>
+<link rel="stylesheet" href="css/tokens.css">
+<link rel="stylesheet" href="css/app.css">
 </head>
 <body>
+<div id="aurora" aria-hidden="true"><i></i><i></i><i></i></div>
 
-<!-- ─── Header ─── -->
-<div id="header">
-    <div id="logo">🔊 PulseForge</div>
-    <div id="tabs">
-        <button class="tab-btn active" data-tab="soundboard">Soundboard</button>
-        <button class="tab-btn" data-tab="mixer">Mixer</button>
-        <button class="tab-btn" data-tab="mic">Mic</button>
+<div id="app">
+  <div id="frame">
+    <header id="tb">
+      <div class="logo"><img src="img/logo.png" alt="PulseForge" width="21" height="21"></div>
+      <div class="brand">PulseForge</div>
+      <div class="sp"></div>
+      <button class="tbtn2" id="btnPal" aria-label="Command palette" aria-haspopup="dialog" aria-expanded="false" aria-controls="palette" aria-keyshortcuts="Meta+K Control+K">⌘K</button>
+      <button class="tbtn2 rec" id="btnCap" aria-label="Capture all channels"><span class="d" aria-hidden="true"></span>CAPTURE ALL</button>
+      <div class="dot" title="Connected" role="status" aria-label="Connection status"></div>
+    </header>
+
+    <div id="body">
+      <main id="main">
+        <div id="strips" role="group" aria-label="Channel mixer"></div>
+        <div id="toastbar" role="status" aria-live="polite">
+          <span>✓</span><span id="tbMsg">All devices ready</span>
+          <div class="sp"></div>
+          <span class="hstat" id="tbStat">6 sinks · 44.1 kHz</span>
+        </div>
+      </main>
+
+      <aside id="wing" aria-label="Panel wing"><div id="wingBody"><div class="pane" data-pane="sb"><div class="sbhead"><div class="sbnameRow"><button class="sbarrow" data-nav="prev" aria-label="Previous page">‹</button><span class="sbname" id="sbName">Page 1</span><button class="sbarrow" data-nav="next" aria-label="Next page">›</button></div><div class="sbtools"><span class="sbsub mono" id="sbSub">1 of 3</span><span class="sp"></span><button class="sbicon" id="sbRename" title="Rename page" aria-label="Rename page">✎</button><button class="sbicon sbdanger" id="sbDel" title="Delete this page" aria-label="Delete this page">✕</button><button class="sbarrow add" data-nav="add" title="Add page" aria-label="Add page">＋</button></div></div><div class="sbset" id="sbSet"><div class="sbslides" id="sbSlides"></div></div><div class="sbdock"><div class="sl sbmaster"><span class="sll">Master vol</span><input type="range" id="sbMaster" min="0" max="100" value="100" aria-label="Master volume (global)"><span class="rv mono" id="sbMasterV">100%</span></div><div class="btnrow"><button class="btn" id="btnPopOut">⧉ Pop out</button><button class="btn" id="btnStopAll">⏹ Stop all</button><span class="sp"></span><span class="sbstate mono" id="sbPlayState">stopped</span></div></div><!-- NO waveform / visualizer in this pane (SPEC §1 "Removed") --></div><div class="pane" data-pane="mic"><div><div class="pt">Mic Chain</div><div class="ps">Denoise · Comp · EQ active</div></div><div class="row"><span class="rn"><b>Enable processing</b></span><span class="sw on" data-sw="" role="switch" tabindex="0" aria-checked="true" aria-label="Enable processing switch"></span></div><div class="row"><span class="rn">Monitor to mix</span><span class="sw" data-sw="" role="switch" tabindex="0" aria-checked="false" aria-label="Monitor to mix switch"></span></div><div class="sl"><span class="sll" style="width:77px">Preset</span><select id="eqPresetW"><option>Custom</option></select></div><div class="note" id="presetNoteW" style="text-align:center">Applies the saved 8-band EQ curve</div><div class="sec">SOUND EFFECTS <span class="soon">coming soon</span></div><div class="fxlist"><button class="fxrow" disabled aria-disabled="true"><span class="fxn">Voice changer</span><span class="fxb">Coming soon</span></button><button class="fxrow" disabled aria-disabled="true"><span class="fxn">Reverb</span><span class="fxb">Coming soon</span></button><button class="fxrow" disabled aria-disabled="true"><span class="fxn">Radio</span><span class="fxb">Coming soon</span></button><button class="fxrow" disabled aria-disabled="true"><span class="fxn">Robot</span><span class="fxb">Coming soon</span></button></div><div class="btnrow"><button class="btn" data-open="#popMic">Open mic settings ⚙</button></div></div><div class="pane" data-pane="cap"><div><div class="pt">Capture &amp; Clips</div><div class="ps">15 s ring buffer · all channels</div></div><div class="rec"><span class="lamp"></span><span>LIVE — ALL CHANNELS ROLLING</span></div><div class="chchips" id="capchips"><span class="chchip on"><i></i>Game</span><span class="chchip on"><i></i>Chat</span><span class="chchip on"><i></i>Media</span><span class="chchip on"><i></i>Aux</span><span class="chchip on"><i></i>Mic</span></div><div class="btnrow"><button class="btn" id="alloff">⏹ All off</button><span class="chip mono" id="capstate"></span></div><div><div class="sec">LIVE CHANNEL METER</div><div class="meter" id="capwave" role="img" aria-label="Live channel level meter"></div></div><button class="btn pri" id="btnCap2" style="width:100%;justify-content:center">⏺ Capture mix — all channels</button><div><div class="sec">LAST 5 CLIPS — open into the editor</div><div class="l5" id="last5"></div></div><div class="note">Everything records into a <b>15 s ring buffer</b>. Capture freezes a synchronised snapshot of every channel; you choose what goes into the mix in the editor.</div></div><div class="pane" data-pane="rt"><div><div class="pt">App Routing</div><div class="ps">drag an app onto a channel strip</div></div><div id="applist"><div class="arow" draggable="true" data-i="0"><span class="an">Counter-Strike 2</span><select title="Route to channel"><option>Unrouted</option><option selected="">Game</option><option>Chat</option><option>Media</option><option>Aux</option></select></div><div class="arow" draggable="true" data-i="1"><span class="an">Discord</span><select title="Route to channel"><option>Unrouted</option><option>Game</option><option selected="">Chat</option><option>Media</option><option>Aux</option></select></div><div class="arow" draggable="true" data-i="2"><span class="an">Spotify</span><select title="Route to channel"><option>Unrouted</option><option>Game</option><option>Chat</option><option selected="">Media</option><option>Aux</option></select></div><div class="arow" draggable="true" data-i="3"><span class="an">Firefox</span><select title="Route to channel"><option>Unrouted</option><option>Game</option><option>Chat</option><option>Media</option><option selected="">Aux</option></select></div><div class="arow" draggable="true" data-i="4"><span class="an">OBS Studio</span><select title="Route to channel"><option>Unrouted</option><option>Game</option><option>Chat</option><option>Media</option><option>Aux</option></select></div><div class="arow" draggable="true" data-i="5"><span class="an">Steam</span><select title="Route to channel"><option>Unrouted</option><option>Game</option><option>Chat</option><option>Media</option><option>Aux</option></select></div></div><div class="hint">Drop onto a strip to route · ◀ unrouted</div></div><div class="pane" data-pane="set"><div><div class="pt">Settings</div><div class="ps">Appearance · devices · soundboard · window</div></div><div class="sec">APPEARANCE</div><div class="scard"><div class="setrow stack"><div class="st"><span class="slb">Accent<span class="sh" data-help="Highlight colour used across the interface. Pick a preset or create your own with the custom wheel." role="button" tabindex="0" aria-label="About accent colour">?</span></span></div><div class="swatches" id="accentSw" role="radiogroup" aria-label="Accent colour"><div class="sw2 on" data-ac="cyan" style="background:#9CD4F7" role="radio" tabindex="0" aria-checked="true" aria-label="Accent cyan"></div><div class="sw2" data-ac="blue" style="background:#8FB6F5" role="radio" tabindex="0" aria-checked="false" aria-label="Accent blue"></div><div class="sw2" data-ac="indigo" style="background:#A99BF7" role="radio" tabindex="0" aria-checked="false" aria-label="Accent indigo"></div><div class="sw2" data-ac="violet" style="background:#C0A2F7" role="radio" tabindex="0" aria-checked="false" aria-label="Accent violet"></div><div class="sw2" data-ac="magenta" style="background:#E79BF7" role="radio" tabindex="0" aria-checked="false" aria-label="Accent magenta"></div><div class="sw2" data-ac="rose" style="background:#F79BC8" role="radio" tabindex="0" aria-checked="false" aria-label="Accent rose"></div><div class="sw2" data-ac="amber" style="background:#E3B261" role="radio" tabindex="0" aria-checked="false" aria-label="Accent amber"></div><div class="sw2" data-ac="emerald" style="background:#7FE3B0" role="radio" tabindex="0" aria-checked="false" aria-label="Accent emerald"></div><div class="sw2" data-ac="lime" style="background:#B6E36F" role="radio" tabindex="0" aria-checked="false" aria-label="Accent lime"></div><div class="sw2 custom" data-ac="custom" role="radio" tabindex="0" aria-checked="false" aria-label="Custom accent colour">+</div></div><div id="acPickerHost"></div></div><div class="setrow"><span class="slb">Theme<span class="sh" data-help="Dark or light appearance for the whole interface." role="button" tabindex="0" aria-label="About theme">?</span></span><div class="seg" id="segTheme" role="group" aria-label="Theme"><button class="on" data-t="dark" aria-pressed="true">Dark</button><button data-t="light" aria-pressed="false">Light</button></div></div><div class="setrow"><span class="slb">Finish<span class="sh" data-help="Flat is crisp; Blurred adds a glass effect to panels and overlays." role="button" tabindex="0" aria-label="About finish">?</span></span><div class="seg" id="segFinish" role="group" aria-label="Finish"><button class="on" data-f="flat" aria-pressed="true">Flat</button><button data-f="blur" aria-pressed="false">Blurred</button></div></div></div><div class="sec">DEVICES</div><div class="scard"><div class="setrow"><span class="slb">Output<span class="sh" data-help="Physical output device used for monitoring and the main mix." role="button" tabindex="0" aria-label="About output device">?</span></span><div class="dev" data-dev="OUT" role="button" tabindex="0" aria-haspopup="listbox" aria-expanded="false" aria-label="Output device"><b>OUT</b><span>Scarlett 2i2</span></div></div><div class="setrow"><span class="slb">Input<span class="sh" data-help="Microphone or input device feeding the mic chain." role="button" tabindex="0" aria-label="About input device">?</span></span><div class="dev" data-dev="IN" role="button" tabindex="0" aria-haspopup="listbox" aria-expanded="false" aria-label="Input device"><b>IN</b><span>Insta360 Link</span></div></div><div class="setrow"><span class="slb">Aux input<span class="sh" data-help="External source mixed into the Aux channel." role="button" tabindex="0" aria-label="About aux input">?</span></span><div class="dev" data-dev="AUX" role="button" tabindex="0" aria-haspopup="listbox" aria-expanded="false" aria-label="Aux input"><b>AUX</b><span>None</span></div></div><div class="setrow"><span class="slb">Stream device<span class="sh" data-help="Device or bus exposed to streaming software." role="button" tabindex="0" aria-label="About stream device">?</span></span><div class="dev" data-dev="STRM" role="button" tabindex="0" aria-haspopup="listbox" aria-expanded="false" aria-label="Stream device"><b>STRM</b><span>Stream Mix</span></div></div></div><div class="sec">SOUNDBOARD <span class="ssub">output · mix · clips</span></div><div class="scard"><div class="setrow"><span class="slb">Output target<span class="sh" data-help="Which virtual sink the soundboard plays into — Aux or Stream." role="button" tabindex="0" aria-label="About output target">?</span></span><div class="sboutrow" role="group" aria-label="Output target (Aux or Stream)"><button class="pill sbxor" data-t="aux" aria-pressed="false">Aux</button><button class="pill sbxor on" data-t="stream" aria-pressed="true">Stream</button></div></div><div class="setrow"><span class="slb">Main mix<span class="sh" data-help="Include the master mix in the soundboard output bus." role="button" tabindex="0" aria-label="About main mix">?</span></span><button class="sbmix on" id="sbMix" aria-pressed="true"><span class="mixled" aria-hidden="true"></span><span class="mixtxt" id="sbMixTxt">On</span></button></div><div class="setrow stack" id="setSoundFolder"><div class="st"><span class="slb">Sound folder<span class="sh" data-help="Folder scanned recursively for sound clips. Auto-created if missing. Slots reference the file where it lives and are cleared when it is gone." role="button" tabindex="0" aria-label="About sound folder">?</span></span><button class="btn" id="btnFolder" style="padding:6px 11px">Change</button></div><div class="setrowsub mono sbpath" id="sfPath" title="">…</div></div><div class="setrow" hidden><span class="sbmixstate" id="sbMixState"></span></div></div><div class="sec">WINDOW</div><div class="scard"><div class="setrow"><span class="slb">Scale<span class="sh" data-help="Scales the whole window and every element for high-resolution monitors. 100% is native; 200% doubles the size." role="button" tabindex="0" aria-label="About UI scale">?</span></span><div class="dev" data-dev="SCALE" role="button" tabindex="0" aria-haspopup="listbox" aria-expanded="false" aria-label="UI scale"><b>SCALE</b><span id="winScale">100%</span></div></div><div class="setrow"><span class="slb">Remember size &amp; position<span class="sh" data-help="Reopen PulseForge at the window size and position you last used." role="button" tabindex="0" aria-label="About remembering window geometry">?</span></span><span class="sw" id="winRemember" data-sw="" role="switch" tabindex="0" aria-checked="false" aria-label="Remember window size and position switch"></span></div><div class="setrow"><span class="slb">Always on top<span class="sh" data-help="Keep the PulseForge window above other windows." role="button" tabindex="0" aria-label="About always on top">?</span></span><span class="sw on" id="winOntop" data-sw="" role="switch" tabindex="0" aria-checked="true" aria-label="Always on top switch"></span></div><div class="setrow"><span class="slb">Start minimized<span class="sh" data-help="Launch hidden in the system tray; click the tray icon to show the window." role="button" tabindex="0" aria-label="About start minimized">?</span></span><span class="sw" id="winStartMin" data-sw="" role="switch" tabindex="0" aria-checked="false" aria-label="Start minimized switch"></span></div><div class="setrow"><span class="slb">Wing width<span class="sh" data-help="Width of the side panel strip." role="button" tabindex="0" aria-label="About wing width">?</span></span><input type="range" id="wingRange" min="260" max="420" value="300" aria-label="Wing width"><span class="mono" id="wingVal" style="font-size:11px;color:var(--txf);width:34px;text-align:right">300</span></div></div></div></aside>
+
+      <nav id="rail" role="tablist" aria-orientation="vertical" aria-label="Workspace panels">
+        <button class="bm on" data-p="sb" role="tab" aria-selected="true" aria-label="Soundboard"><span class="ti" aria-hidden="true">🎛</span><span class="tl">SOUND</span><span class="sd g" aria-hidden="true"></span></button>
+        <button class="bm" data-p="mic" role="tab" aria-selected="false" aria-label="Mic chain"><span class="ti" aria-hidden="true">🎙</span><span class="tl">MIC</span><span class="sd a" aria-hidden="true"></span></button>
+        <button class="bm" data-p="cap" role="tab" aria-selected="false" aria-label="Capture"><span class="ti" aria-hidden="true">⏺</span><span class="tl">CAPT</span><span class="sd r" aria-hidden="true"></span></button>
+        <button class="bm" data-p="rt" role="tab" aria-selected="false" aria-label="App routing"><span class="ti" aria-hidden="true">↔</span><span class="tl">ROUTE</span></button>
+        <div class="sp" role="presentation"></div>
+        <button class="bm" data-p="set" role="tab" aria-selected="false" aria-label="Settings"><span class="ti" aria-hidden="true">⚙</span><span class="tl">SETTINGS</span></button>
+      </nav>
     </div>
-    <div id="status-dot"></div>
+  </div>
 </div>
 
-<!-- ─── Content ─── -->
-<div id="content">
-
-    <!-- ═══ Tab: Soundboard ═══ -->
-    <div id="tab-soundboard" class="tab-panel active">
-
-        <!-- Pages -->
-        <div id="soundboard-pages">
-            <button class="page-btn active" data-page="0">Page 1</button>
-            <button class="page-btn" data-page="1">Page 2</button>
-            <button class="page-btn" data-page="2">Page 3</button>
-        </div>
-
-        <!-- 3×3 Grid -->
-        <div id="soundboard-grid"></div>
-
-        <!-- Output target -->
-        <div class="section-card">
-            <div class="section-title">Output Target</div>
-            <div class="output-selector" id="sb-output-selector">
-                <button class="output-btn active" data-target="pulseforge_gaming">Main + Stream</button>
-                <button class="output-btn" data-target="pulseforge_game">Game</button>
-                <button class="output-btn" data-target="pulseforge_chat">Chat</button>
-                <button class="output-btn" data-target="pulseforge_media">Media</button>
-                <button class="output-btn" data-target="pulseforge_aux">Aux</button>
-                <button class="output-btn" data-target="pulseforge_stream">Stream Only</button>
-            </div>
-        </div>
-
-        <!-- Recording -->
-        <div class="section-card">
-            <div class="section-title">Recording</div>
-            <div class="recording-toggle">
-                <label class="toggle">
-                    <input type="checkbox" id="rec-enabled" checked>
-                    <span class="toggle-switch"></span>
-                    <span class="toggle-label">Recording Enabled</span>
-                </label>
-            </div>
-            <div class="rec-channels" id="rec-channels">
-                <div class="rec-channel" data-channel="game">
-                    <div class="rec-dot"></div>
-                    <span>Game</span>
-                </div>
-                <div class="rec-channel" data-channel="chat">
-                    <div class="rec-dot"></div>
-                    <span>Chat</span>
-                </div>
-                <div class="rec-channel" data-channel="media">
-                    <div class="rec-dot"></div>
-                    <span>Media</span>
-                </div>
-                <div class="rec-channel" data-channel="aux">
-                    <div class="rec-dot"></div>
-                    <span>Aux</span>
-                </div>
-                <div class="rec-channel" data-channel="mic">
-                    <div class="rec-dot"></div>
-                    <span>Mic</span>
-                </div>
-            </div>
-        </div>
-
-        <!-- Clip capture -->
-        <div class="section-card">
-            <div class="section-title">Clip Capture</div>
-            <div class="btn-row" style="margin-bottom: 10px;">
-                <button class="btn" id="btn-capture-game">⏺ Game</button>
-                <button class="btn" id="btn-capture-chat">⏺ Chat</button>
-                <button class="btn" id="btn-capture-media">⏺ Media</button>
-                <button class="btn" id="btn-capture-aux">⏺ Aux</button>
-                <button class="btn" id="btn-capture-mic">⏺ Mic</button>
-            </div>
-            <div class="clip-waveform">
-                <canvas id="clip-canvas"></canvas>
-            </div>
-            <div class="clip-trim-controls">
-                <label>Start:</label>
-                <input type="range" id="clip-trim-start" min="0" max="15" step="0.1" value="0">
-                <label>End:</label>
-                <input type="range" id="clip-trim-end" min="0" max="15" step="0.1" value="15">
-            </div>
-            <div class="btn-row">
-                <button class="btn btn-primary" id="btn-clip-play">▶ Preview</button>
-                <button class="btn" id="btn-clip-stop">⏹ Stop</button>
-                <input type="text" id="clip-name" placeholder="Clip name" style="flex:1; min-width: 100px;">
-                <button class="btn btn-success" id="btn-clip-publish">Publish</button>
-                <button class="btn btn-primary" id="btn-clip-assign1">Assign</button>
-                <button class="btn" id="btn-clip-clear">Clear</button>
-            </div>
-        </div>
-
+<!-- clip editor -->
+<div class="pop" id="popClip" style="left: 144px; top: 123.362px; width: 792px;">
+  <div class="ph2"><span style="font-size:14px" aria-hidden="true">✂</span><span class="t2">Clip Editor</span><span class="x" data-close="" role="button" tabindex="0" aria-label="Close Clip Editor">✕</span></div>
+  <div class="pb">
+    <!-- §3.2 IDENTITY ROW: name · dur · source · sr · kind · ch | Undo · Memory · Open file -->
+    <div class="row meta ed-ident">
+      <span class="chip mono" id="clName">Teamfight Mix</span>
+      <span class="chip">15.0 s</span>
+      <span class="chip src" id="clSrc">● Captured · 15 s ring</span>
+      <span class="chip">48 kHz</span>
+      <span class="chip kind" id="kindchip">PF multichannel</span>
+      <span class="chip" id="clCh">5 channels</span>
+      <span class="sp"></span>
+      <button class="btn sm" id="undo" title="Undo (Ctrl+Z)">↺ Undo</button>
+      <span class="memwrap"><button class="btn sm" id="membtn" aria-haspopup="menu" aria-expanded="false">⏱ Memory ▾</button><div class="menu" id="memmenu" role="menu" aria-label="Recent clips"></div></span>
+      <button class="btn sm" id="openfile" title="Import a file from disk">⇩ Open file…</button>
     </div>
-
-    <!-- ═══ Tab: Mixer ═══ -->
-    <div id="tab-mixer" class="tab-panel">
-
-        <!-- Master VU -->
-        <div class="master-vu">
-            <div class="section-title">Master VU</div>
-            <div class="master-vu-bars">
-                <div class="master-vu-bar">
-                    <div class="vu-meter"><div class="vu-fill" id="vu-master-main"></div></div>
-                    <label>Main Mix</label>
-                </div>
-                <div class="master-vu-bar">
-                    <div class="vu-meter"><div class="vu-fill stream" id="vu-master-stream"></div></div>
-                    <label>Stream Mix</label>
-                </div>
-            </div>
-        </div>
-
-        <!-- Channels -->
-        <div class="mixer-grid" id="mixer-grid"></div>
-
+    <!-- §3.3 CHANNELS CARD (grows; hidden for a single clip; NO collapse) -->
+    <div id="mixerwrap" class="card grow">
+      <div class="rackhead" id="rackhead">
+        <span class="sec">CHANNELS IN MIX</span>
+        <span class="sp"></span>
+        <span class="chip mono" id="rackSum">5 channels · all in</span>
+      </div>
+      <div class="rack" id="rack" role="group" aria-label="Channels in mix"><div class="rrow"><span class="rname">Game</span><div class="rmwave"><i style="height:50.4286%"></i><i style="height:60.6651%"></i><i style="height:94.1212%"></i><i style="height:55.2775%"></i><i style="height:70.5763%"></i><i style="height:35.0835%"></i><i style="height:72.8143%"></i><i style="height:32.2467%"></i><i style="height:62.7946%"></i><i style="height:35.9353%"></i><i style="height:41.3155%"></i><i style="height:56.7458%"></i><i style="height:34.0004%"></i><i style="height:24.2344%"></i><i style="height:28.7102%"></i><i style="height:60.2852%"></i><i style="height:38.7693%"></i><i style="height:82.4752%"></i><i style="height:65.5279%"></i><i style="height:45.1707%"></i><i style="height:53.6684%"></i><i style="height:58.3199%"></i><i style="height:38.2985%"></i><i style="height:64.4877%"></i><i style="height:88.2548%"></i><i style="height:86.9773%"></i><i style="height:60.7814%"></i><i style="height:32.7701%"></i><i style="height:39.9144%"></i><i style="height:49.4540%"></i><i style="height:55.7682%"></i><i style="height:50.9259%"></i><i style="height:45.0552%"></i><i style="height:43.0875%"></i><i style="height:26.0460%"></i><i style="height:61.8028%"></i><i style="height:30.7116%"></i><i style="height:36.7977%"></i><i style="height:69.7691%"></i><i style="height:51.2607%"></i><i style="height:43.3414%"></i><i style="height:92.6207%"></i><i style="height:39.1797%"></i><i style="height:33.8984%"></i><i style="height:37.3867%"></i><i style="height:36.8048%"></i><i style="height:43.9997%"></i><i style="height:54.4493%"></i></div><input class="rlev" type="range" min="0" max="100" value="100" aria-label="Game level"><span class="rlv mono">100%</span><button class="rtog on" aria-pressed="true">IN</button><button class="rso" aria-pressed="false">S</button></div><div class="rrow"><span class="rname">Chat</span><div class="rmwave"><i style="height:50.9749%"></i><i style="height:83.2191%"></i><i style="height:49.7748%"></i><i style="height:76.5649%"></i><i style="height:48.4064%"></i><i style="height:70.5095%"></i><i style="height:66.9376%"></i><i style="height:25.7295%"></i><i style="height:51.4327%"></i><i style="height:38.5298%"></i><i style="height:35.0601%"></i><i style="height:31.3449%"></i><i style="height:42.8823%"></i><i style="height:36.7461%"></i><i style="height:54.8625%"></i><i style="height:76.9130%"></i><i style="height:81.0529%"></i><i style="height:56.3665%"></i><i style="height:69.7977%"></i><i style="height:32.9822%"></i><i style="height:92.6695%"></i><i style="height:46.3988%"></i><i style="height:91.9584%"></i><i style="height:40.7343%"></i><i style="height:44.2646%"></i><i style="height:44.1470%"></i><i style="height:69.5069%"></i><i style="height:53.2840%"></i><i style="height:36.3805%"></i><i style="height:39.2076%"></i><i style="height:40.9798%"></i><i style="height:37.0474%"></i><i style="height:29.5013%"></i><i style="height:22.3265%"></i><i style="height:60.2005%"></i><i style="height:72.2307%"></i><i style="height:69.6068%"></i><i style="height:62.0360%"></i><i style="height:86.7046%"></i><i style="height:79.1628%"></i><i style="height:50.8861%"></i><i style="height:88.3295%"></i><i style="height:87.1565%"></i><i style="height:74.3056%"></i><i style="height:60.6753%"></i><i style="height:34.2694%"></i><i style="height:88.4748%"></i><i style="height:82.0723%"></i></div><input class="rlev" type="range" min="0" max="100" value="82" aria-label="Chat level"><span class="rlv mono">82%</span><button class="rtog on" aria-pressed="true">IN</button><button class="rso" aria-pressed="false">S</button></div><div class="rrow"><span class="rname">Media</span><div class="rmwave"><i style="height:51.3189%"></i><i style="height:40.1777%"></i><i style="height:69.4395%"></i><i style="height:36.7385%"></i><i style="height:27.4518%"></i><i style="height:49.8468%"></i><i style="height:61.1635%"></i><i style="height:64.7340%"></i><i style="height:40.9695%"></i><i style="height:42.3003%"></i><i style="height:28.4525%"></i><i style="height:49.0175%"></i><i style="height:52.4289%"></i><i style="height:50.2252%"></i><i style="height:82.8514%"></i><i style="height:33.5315%"></i><i style="height:62.0312%"></i><i style="height:94.1877%"></i><i style="height:73.9182%"></i><i style="height:88.1222%"></i><i style="height:63.6251%"></i><i style="height:34.3537%"></i><i style="height:77.6352%"></i><i style="height:82.8276%"></i><i style="height:65.1241%"></i><i style="height:64.0866%"></i><i style="height:77.3659%"></i><i style="height:72.0211%"></i><i style="height:32.9258%"></i><i style="height:29.6912%"></i><i style="height:27.5079%"></i><i style="height:24.5647%"></i><i style="height:57.7591%"></i><i style="height:43.3382%"></i><i style="height:49.0363%"></i><i style="height:30.4462%"></i><i style="height:55.2179%"></i><i style="height:29.3354%"></i><i style="height:42.0239%"></i><i style="height:43.5870%"></i><i style="height:58.4928%"></i><i style="height:83.5897%"></i><i style="height:67.4787%"></i><i style="height:46.5766%"></i><i style="height:83.5056%"></i><i style="height:31.6590%"></i><i style="height:66.8257%"></i><i style="height:46.1025%"></i></div><input class="rlev" type="range" min="0" max="100" value="70" aria-label="Media level"><span class="rlv mono">70%</span><button class="rtog on" aria-pressed="true">IN</button><button class="rso" aria-pressed="false">S</button></div><div class="rrow"><span class="rname">Aux</span><div class="rmwave"><i style="height:51.4553%"></i><i style="height:61.8160%"></i><i style="height:87.8117%"></i><i style="height:56.8144%"></i><i style="height:62.1134%"></i><i style="height:30.6536%"></i><i style="height:55.5338%"></i><i style="height:56.5242%"></i><i style="height:31.4500%"></i><i style="height:50.4894%"></i><i style="height:65.8698%"></i><i style="height:68.3851%"></i><i style="height:62.5782%"></i><i style="height:64.5727%"></i><i style="height:52.7166%"></i><i style="height:49.7899%"></i><i style="height:41.8241%"></i><i style="height:66.6337%"></i><i style="height:77.8481%"></i><i style="height:75.6215%"></i><i style="height:34.3414%"></i><i style="height:89.5299%"></i><i style="height:63.3380%"></i><i style="height:59.0272%"></i><i style="height:84.7665%"></i><i style="height:82.5992%"></i><i style="height:28.5220%"></i><i style="height:36.6628%"></i><i style="height:29.5760%"></i><i style="height:20.9614%"></i><i style="height:55.3692%"></i><i style="height:53.9364%"></i><i style="height:46.1293%"></i><i style="height:66.6226%"></i><i style="height:36.2625%"></i><i style="height:39.5906%"></i><i style="height:39.3506%"></i><i style="height:55.6124%"></i><i style="height:58.5003%"></i><i style="height:72.0276%"></i><i style="height:66.0838%"></i><i style="height:78.4546%"></i><i style="height:47.4500%"></i><i style="height:86.4284%"></i><i style="height:39.0453%"></i><i style="height:94.0134%"></i><i style="height:45.7649%"></i><i style="height:72.0688%"></i></div><input class="rlev" type="range" min="0" max="100" value="100" aria-label="Aux level"><span class="rlv mono">100%</span><button class="rtog on" aria-pressed="true">IN</button><button class="rso" aria-pressed="false">S</button></div><div class="rrow"><span class="rname">Mic</span><div class="rmwave"><i style="height:51.3808%"></i><i style="height:82.1938%"></i><i style="height:45.9674%"></i><i style="height:75.2012%"></i><i style="height:41.7312%"></i><i style="height:61.0120%"></i><i style="height:50.0874%"></i><i style="height:48.8171%"></i><i style="height:25.5996%"></i><i style="height:59.3292%"></i><i style="height:59.5547%"></i><i style="height:37.5882%"></i><i style="height:73.2580%"></i><i style="height:79.6743%"></i><i style="height:81.8650%"></i><i style="height:66.6640%"></i><i style="height:86.4234%"></i><i style="height:38.0566%"></i><i style="height:81.5470%"></i><i style="height:62.7899%"></i><i style="height:72.6593%"></i><i style="height:76.8881%"></i><i style="height:49.2162%"></i><i style="height:35.9545%"></i><i style="height:42.9415%"></i><i style="height:42.5503%"></i><i style="height:36.7232%"></i><i style="height:53.9000%"></i><i style="height:26.3544%"></i><i style="height:54.5374%"></i><i style="height:42.3715%"></i><i style="height:46.8121%"></i><i style="height:32.5176%"></i><i style="height:42.0050%"></i><i style="height:75.7743%"></i><i style="height:49.2686%"></i><i style="height:82.4562%"></i><i style="height:83.1372%"></i><i style="height:75.4609%"></i><i style="height:34.5147%"></i><i style="height:73.5801%"></i><i style="height:72.9815%"></i><i style="height:95.0853%"></i><i style="height:58.4233%"></i><i style="height:61.1668%"></i><i style="height:90.0346%"></i><i style="height:86.7791%"></i><i style="height:37.7875%"></i></div><input class="rlev" type="range" min="0" max="100" value="100" aria-label="Mic level"><span class="rlv mono">100%</span><button class="rtog on" aria-pressed="true">IN</button><button class="rso" aria-pressed="false">S</button></div></div>
     </div>
-
-    <!-- ═══ Tab: Mic ═══ -->
-    <div id="tab-mic" class="tab-panel">
-
-        <!-- Mic sub-tabs (Basic / Advanced) -->
-        <div class="subtabs" id="mic-subtabs">
-            <button class="subtab-btn active" data-micsub="basic">Basic</button>
-            <button class="subtab-btn" data-micsub="advanced">Advanced</button>
+    <!-- §3.3 single-clip card -->
+    <div id="usernote" class="usernote card grow hidden">
+        <div class="scrow"><span class="rname">Clip</span><div class="rmwave" id="srcw"></div>
+        <input class="rlev" type="range" min="0" max="100" value="100" aria-label="Clip level"><span class="rlv mono">100%</span></div>
+        <div class="scnote note">Single-channel clip — no mix to balance. Trim, level, normalise, preview and export all apply.</div>
+      </div>
+    <!-- §3.4 WAVEFORM CARD -->
+    <div class="card">
+      <div class="row"><span class="sec">WAVEFORM</span><span class="sp"></span>
+        <div class="legend"><span><i style="background:var(--green)"></i>kept</span><span><i style="background:var(--txf);opacity:.5"></i>discarded</span><span><i style="background:var(--red)"></i>playhead</span></div>
+        <span class="seg" id="zoom" role="group" aria-label="Waveform zoom"><button data-z="fit" class="on">Fit</button><button data-z="1">1×</button><button data-z="2">2×</button><button data-z="4">4×</button></span></div>
+      <div class="waved" id="waved" role="group" aria-label="Mix waveform"><div class="guide" style="top:25%"></div><div class="guide" style="top:75%"></div><div class="zero"></div><div class="wavetrack"><div class="bars" id="mixbars"><i style="height:48.1832%"></i><i style="height:94.0153%"></i><i style="height:72.9247%"></i><i style="height:92.4492%"></i><i style="height:33.4868%"></i><i style="height:82.4135%"></i><i style="height:49.3776%"></i><i style="height:29.4277%"></i><i style="height:28.3919%"></i><i style="height:70.9616%"></i><i style="height:64.5370%"></i><i style="height:40.5686%"></i><i style="height:35.5919%"></i><i style="height:43.6289%"></i><i style="height:50.5418%"></i><i style="height:63.5852%"></i><i style="height:68.3288%"></i><i style="height:51.5462%"></i><i style="height:57.5882%"></i><i style="height:83.9324%"></i><i style="height:54.5136%"></i><i style="height:63.6707%"></i><i style="height:38.1021%"></i><i style="height:82.9402%"></i><i style="height:88.2897%"></i><i style="height:55.3079%"></i><i style="height:42.3699%"></i><i style="height:91.7836%"></i><i style="height:35.9430%"></i><i style="height:53.3412%"></i><i style="height:50.2787%"></i><i style="height:29.2269%"></i><i style="height:27.2004%"></i><i style="height:46.2673%"></i><i style="height:47.3743%"></i><i style="height:22.7468%"></i><i style="height:48.6222%"></i><i style="height:68.7781%"></i><i style="height:39.0666%"></i><i style="height:60.0290%"></i><i style="height:49.1632%"></i><i style="height:48.8941%"></i><i style="height:63.5356%"></i><i style="height:78.3994%"></i><i style="height:52.6170%"></i><i style="height:42.7297%"></i><i style="height:91.2881%"></i><i style="height:73.6838%"></i><i style="height:56.0678%"></i><i style="height:94.1202%"></i><i style="height:59.0550%"></i><i style="height:38.2866%"></i><i style="height:40.4037%"></i><i style="height:72.6102%"></i><i style="height:51.1372%"></i><i style="height:42.5915%"></i><i style="height:25.8073%"></i><i style="height:35.3662%"></i><i style="height:28.1376%"></i><i style="height:22.4385%"></i><i style="height:59.7489%"></i><i style="height:67.7683%"></i><i style="height:35.9206%"></i><i style="height:62.1189%"></i><i style="height:77.2592%"></i><i style="height:88.8387%"></i><i style="height:56.4164%"></i><i style="height:59.4743%"></i><i style="height:75.3987%"></i><i style="height:87.8077%"></i><i style="height:64.8727%"></i><i style="height:61.9286%"></i><i style="height:79.0413%"></i><i style="height:86.1089%"></i><i style="height:45.5190%"></i><i style="height:72.9369%"></i><i style="height:33.9175%"></i><i style="height:34.4284%"></i></div>
+        <div class="trimz a" id="za" aria-hidden="true"></div><div class="trimz b" id="zb" aria-hidden="true"></div>
+        <div class="ph" id="ph" title="Playhead"></div>
+        <div class="trimh l" id="hl" role="slider" tabindex="0" aria-label="Trim start" aria-valuemin="0" aria-valuemax="100"><div class="knob" aria-hidden="true"></div></div><div class="trimh r" id="hr" role="slider" tabindex="0" aria-label="Trim end" aria-valuemin="0" aria-valuemax="100"><div class="knob" aria-hidden="true"></div></div>
+          </div>
+          <div class="ruler" id="ruler"><span class="mono">0.0 s</span><span class="mono">3.8 s</span><span class="mono">7.5 s</span><span class="mono">11.3 s</span><span class="mono">15.0 s</span></div>
+          
         </div>
-
-        <!-- Microphone -->
-        <div class="mic-section">
-            <div class="mic-section-header">
-                <div class="mic-section-title">Microphone</div>
-            </div>
-            <div class="param-row">
-                <span class="param-label">Volume</span>
-                <input type="range" id="mic-volume" min="0" max="100" value="100">
-                <span class="param-value" id="mic-volume-val">100%</span>
-            </div>
-            <div class="param-row">
-                <label class="toggle"><input type="checkbox" id="mic-mute"><span class="toggle-switch"></span><span class="toggle-label">Mute</span></label>
-            </div>
-            <div class="param-row">
-                <label class="toggle"><input type="checkbox" id="mic-monitor"><span class="toggle-switch"></span><span class="toggle-label">Monitor (hear yourself)</span></label>
-            </div>
-            <div class="param-row">
-                <label class="toggle"><input type="checkbox" id="mic-stream"><span class="toggle-switch"></span><span class="toggle-label">Stream to viewers</span></label>
-            </div>
-            <div class="param-row">
-                <div class="vu-meter" style="flex: 1;">
-                    <div class="vu-fill" id="vu-mic"></div>
-                </div>
-                <span class="param-label" style="width: auto;">Mic VU</span>
-            </div>
-        </div>
-
-        <!-- DeepVQE AI Denoise -->
-        <div class="mic-section">
-            <div class="mic-section-header">
-                <div class="mic-section-title">AI Denoise (DeepVQE)</div>
-                <label class="toggle"><input type="checkbox" id="deepvqe-enabled"><span class="toggle-switch"></span></label>
-            </div>
-            <div class="param-row">
-                <span class="param-label">Strength</span>
-                <input type="range" id="deepvqe-strength" min="0" max="100" value="70">
-                <span class="param-value" id="deepvqe-strength-val">70%</span>
-            </div>
-        </div>
-
-        <!-- Adaptive Ambient NR -->
-        <div class="mic-section mic-adv">
-            <div class="mic-section-header">
-                <div class="mic-section-title">Ambient NR (room tone)</div>
-                <label class="toggle"><input type="checkbox" id="ambient-enabled"><span class="toggle-switch"></span></label>
-            </div>
-            <div class="param-row">
-                <span class="param-label">Amount</span>
-                <input type="range" id="ambient-level" min="0" max="100" value="40">
-                <span class="param-value" id="ambient-level-val">40%</span>
-            </div>
-        </div>
-
-        <!-- High-pass -->
-        <div class="mic-section mic-adv">
-            <div class="mic-section-header">
-                <div class="mic-section-title">High-Pass Filter</div>
-                <label class="toggle"><input type="checkbox" id="hpf-enabled"><span class="toggle-switch"></span></label>
-            </div>
-            <div class="param-row">
-                <span class="param-label">Freq</span>
-                <input type="range" id="hpf-freq" min="20" max="300" step="1" value="90">
-                <span class="param-value" id="hpf-freq-val">90 Hz</span>
-            </div>
-        </div>
-
-        <!-- Multiband compressor -->
-        <div class="mic-section mic-adv">
-            <div class="mic-section-header">
-                <div class="mic-section-title">Multiband Compressor (4-band)</div>
-                <label class="toggle"><input type="checkbox" id="mbcomp-enabled"><span class="toggle-switch"></span></label>
-            </div>
-        </div>
-
-        <!-- Limiter -->
-        <div class="mic-section mic-adv">
-            <div class="mic-section-header">
-                <div class="mic-section-title">Output Limiter</div>
-                <label class="toggle"><input type="checkbox" id="limiter-enabled"><span class="toggle-switch"></span></label>
-            </div>
-            <div class="param-row">
-                <span class="param-label">Ceiling</span>
-                <input type="range" id="limiter-ceiling" min="-12" max="0" step="1" value="-1">
-                <span class="param-value" id="limiter-ceiling-val">-1 dB</span>
-            </div>
-        </div>
-
-        <!-- Gate auto-threshold -->
-        <div class="mic-section mic-adv">
-            <div class="mic-section-header">
-                <div class="mic-section-title">Gate Auto-Threshold</div>
-                <label class="toggle"><input type="checkbox" id="gate-auto"><span class="toggle-switch"></span></label>
-            </div>
-        </div>
-
-        <!-- Gate -->
-        <div class="mic-section">
-            <div class="mic-section-header">
-                <div class="mic-section-title">Noise Gate</div>
-                <label class="toggle"><input type="checkbox" id="gate-enabled"><span class="toggle-switch"></span></label>
-            </div>
-            <div class="param-row">
-                <span class="param-label">Threshold</span>
-                <input type="range" id="gate-threshold" min="-80" max="0" step="1" value="-50">
-                <span class="param-value" id="gate-threshold-val">-50 dB</span>
-            </div>
-            <div class="param-row">
-                <span class="param-label">Range</span>
-                <input type="range" id="gate-range" min="-80" max="0" step="1" value="-25">
-                <span class="param-value" id="gate-range-val">-25 dB</span>
-            </div>
-            <div class="param-row">
-                <span class="param-label">Attack</span>
-                <input type="range" id="gate-attack" min="1" max="500" step="1" value="25">
-                <span class="param-value" id="gate-attack-val">25 ms</span>
-            </div>
-            <div class="param-row">
-                <span class="param-label">Hold</span>
-                <input type="range" id="gate-hold" min="0" max="2000" step="10" value="300">
-                <span class="param-value" id="gate-hold-val">300 ms</span>
-            </div>
-            <div class="param-row">
-                <span class="param-label">Release</span>
-                <input type="range" id="gate-release" min="10" max="2000" step="10" value="200">
-                <span class="param-value" id="gate-release-val">200 ms</span>
-            </div>
-        </div>
-
-        <!-- Compressor -->
-        <div class="mic-section">
-            <div class="mic-section-header">
-                <div class="mic-section-title">Compressor</div>
-                <label class="toggle"><input type="checkbox" id="comp-enabled"><span class="toggle-switch"></span></label>
-            </div>
-            <div class="param-row">
-                <span class="param-label">Threshold</span>
-                <input type="range" id="comp-threshold" min="-60" max="0" step="1" value="-20">
-                <span class="param-value" id="comp-threshold-val">-20 dB</span>
-            </div>
-            <div class="param-row">
-                <span class="param-label">Ratio</span>
-                <input type="range" id="comp-ratio" min="1" max="20" step="0.5" value="3">
-                <span class="param-value" id="comp-ratio-val">3:1</span>
-            </div>
-            <div class="param-row">
-                <span class="param-label">Makeup</span>
-                <input type="range" id="comp-makeup" min="0" max="24" step="0.5" value="0">
-                <span class="param-value" id="comp-makeup-val">0 dB</span>
-            </div>
-        </div>
-
-        <!-- EQ -->
-        <div class="mic-section">
-            <div class="mic-section-header">
-                <div class="mic-section-title">Equalizer (8-band)</div>
-                <label class="toggle"><input type="checkbox" id="eq-enabled"><span class="toggle-switch"></span></label>
-            </div>
-            <div class="eq-bands" id="eq-bands-grid"></div>
-        </div>
-
+      <div class="trims"><span id="t0" class="mono" hidden>▶ 0.42 s</span><span id="t1" class="mono" hidden>7.48 s selected</span><span id="t2" class="mono" hidden>7.90 s ⏹</span>
+        <span>Start</span><input class="numfld mono" id="fs" value="0.42" aria-label="Trim start seconds">
+        <span>End</span><input class="numfld mono" id="fe" value="7.90" aria-label="Trim end seconds">
+        <span class="keptfig mono">kept <b id="kept">7.48</b> s</span>
+        <span class="sp"></span><span>Snap</span><div class="sw" id="snap" title="Snap to transients" role="switch" tabindex="0" aria-checked="false"></div>
+        <span class="chip">click inside the window to audition</span></div>
     </div>
-
+    <!-- §3.5 LEVEL CARD -->
+    <div class="card">
+      <div class="gainrow"><span class="lbl">Level</span><input type="range" id="mixGain" class="gfld" min="0" max="200" value="100" aria-label="Level (0–200%)"><span class="dbread mono" id="gainv">100% · 0.0 dB</span><span class="led" id="led"></span><button class="btn" id="norm">Normalize −1 dB</button><button class="btn ghost" id="revert" disabled>Revert</button><button class="btn ghost" id="resetTrim" data-up="Trim reset">↩ Reset trim</button></div>
+    </div>
+  </div>
+  <!-- §3.6 PINNED FOOTER — 50/50; positions never move -->
+    <div class="footer">
+      <div class="half left">
+        <button class="btn" id="prev" data-up="Previewing mix">▶ Preview</button>
+        <button class="btn" id="stop" data-up="Stopped">⏹ Stop</button>
+        <button class="btn" id="loop">↻ Loop</button>
+      </div>
+      <div class="half right">
+        <input class="namein mono" id="clTitle" value="Teamfight Mix" placeholder="Click to rename…" aria-label="Clip name">
+        <div class="zfinrow"><button class="btn pri" id="expbtn" aria-expanded="false">★ Export → Soundboard</button><button class="btn dng" id="disc" data-up="Discarded">Discard…</button></div>
+      </div>
+    </div>
+</div><!-- mic settings -->
+<div class="pop" id="popMic" style="right: 180px; top: 70.7031px; width: 564px;">
+  <div class="ph2"><span style="font-size:14px" aria-hidden="true">🎙</span><span class="t2">Mic Settings</span><span class="x" data-close="" role="button" tabindex="0" aria-label="Close Mic Settings">✕</span></div>
+  <div class="mtabs" id="mtabs" role="tablist" aria-label="Mic settings view"><button class="mtab on" data-mt="simple" role="tab" aria-selected="true">Simple</button><button class="mtab" data-mt="adv" role="tab" aria-selected="false">Advanced</button></div>
+  <div class="pb">
+    <div class="swset"><div class="swpill"><span>Enable processing</span><span class="sw on" data-sw="" role="switch" tabindex="0" aria-checked="true" aria-label="Enable processing switch"></span></div>
+      <div class="swpill"><span>Monitor to mix</span><span class="sw" data-sw="" role="switch" tabindex="0" aria-checked="false" aria-label="Monitor to mix switch"></span></div></div>
+    <div data-mp="simple" role="tabpanel" aria-label="Simple">
+      <div style="display:flex;flex-direction:column;gap:11px">
+        <div class="sl"><span class="sll" style="width:52px">Preset</span>
+          <select id="eqPreset"><option>Custom</option></select>
+          <button class="btn" id="btnPresetSave">+ Save</button></div>
+        <div class="micEq" id="micEqA"></div>
+        <div class="hint">Drag points · scroll = Q · double-click = reset</div>
+        <div class="sec">ESSENTIALS</div>
+        <div class="g2">
+          <div class="block"><div class="bh"><span class="bn">AI Denoise</span><span class="sw on" data-sw="" role="switch" tabindex="0" aria-checked="true" aria-label="AI Denoise switch"></span></div><input type="range" value="70"><span class="rv mono" style="text-align:left">70%</span></div>
+          <div class="block"><div class="bh"><span class="bn">Noise Gate</span><span class="sw on" data-sw="" role="switch" tabindex="0" aria-checked="true" aria-label="Noise Gate switch"></span></div><input type="range" value="40"><span class="rv mono" style="text-align:left">−50 dB</span></div>
+          <div class="block"><div class="bh"><span class="bn">High-Pass</span><span class="sw on" data-sw="" role="switch" tabindex="0" aria-checked="true" aria-label="High-Pass switch"></span></div><input type="range" value="30"><span class="rv mono" style="text-align:left">90 Hz</span></div>
+          <div class="block"><div class="bh"><span class="bn">Compressor</span><span class="sw on" data-sw="" role="switch" tabindex="0" aria-checked="true" aria-label="Compressor switch"></span></div><input type="range" value="25"><span class="rv mono" style="text-align:left">3:1</span></div>
+        </div>
+      </div>
+    </div>
+    <div data-mp="adv" role="tabpanel" aria-label="Advanced" style="display:none">
+      <div style="display:flex;flex-direction:column;gap:11px">
+        <div class="sec">DYNAMICS &amp; REPAIR</div>
+        <div class="g2">
+          <div class="block"><div class="bh"><span class="bn">🌫 Ambient NR</span><span class="sw on" data-sw="" role="switch" tabindex="0" aria-checked="true" aria-label="🌫 Ambient NR switch"></span></div><input type="range" value="40"><span class="rv mono" style="text-align:left">40%</span></div>
+          <div class="block"><div class="bh"><span class="bn">🎚 Multiband</span><span class="sw" data-sw="" role="switch" tabindex="0" aria-checked="false" aria-label="🎚 Multiband switch"></span></div><input type="range" value="50"><span class="rv mono" style="text-align:left">off</span></div>
+          <div class="block"><div class="bh"><span class="bn">🚪 Gate auto</span><span class="sw" data-sw="" role="switch" tabindex="0" aria-checked="false" aria-label="🚪 Gate auto switch"></span></div><input type="range" value="20"><span class="rv mono" style="text-align:left">+6 dB</span></div>
+          <div class="block"><div class="bh"><span class="bn">Limiter</span><span class="sw on" data-sw="" role="switch" tabindex="0" aria-checked="true" aria-label="Limiter switch"></span></div><input type="range" value="25"><span class="rv mono" style="text-align:left">−1 dB</span></div>
+        </div>
+        <div class="sec">GATE — FULL</div>
+        <div class="g2">
+          <div class="block"><div class="bh"><span class="bn">Threshold</span><span class="rv mono">−50 dB</span></div><input type="range" value="40"></div>
+          <div class="block"><div class="bh"><span class="bn">Range</span><span class="rv mono">−25 dB</span></div><input type="range" value="30"></div>
+          <div class="block"><div class="bh"><span class="bn">Attack</span><span class="rv mono">25 ms</span></div><input type="range" value="10"></div>
+          <div class="block"><div class="bh"><span class="bn">Hold</span><span class="rv mono">300 ms</span></div><input type="range" value="15"></div>
+        </div>
+        <div class="sec">COMPRESSOR — FULL</div>
+        <div class="g2">
+          <div class="block"><div class="bh"><span class="bn">Threshold</span><span class="rv mono">−20 dB</span></div><input type="range" value="35"></div>
+          <div class="block"><div class="bh"><span class="bn">Makeup</span><span class="rv mono">0 dB</span></div><input type="range" value="12"></div>
+        </div>
+      </div>
+    </div>
+  </div>
 </div>
 
-<!-- ─── Modal (in-app dialog, no system popups) ─── -->
-<div id="modal-overlay" class="modal-overlay">
-    <div class="modal-card">
-        <div class="modal-title" id="modal-title"></div>
-        <div class="modal-body" id="modal-body"></div>
-        <input type="text" id="modal-input" class="modal-input" />
-        <div class="modal-actions" id="modal-actions"></div>
+<!-- pop-out tab strip (POPOUT-ONLY; html[data-popout] + html[data-pfview] drive it) -->
+<div class="pftabs" id="pfTabs" role="tablist" aria-label="Soundboard views"><button class="pftab on" data-tab="sb" role="tab" aria-selected="true">🎛 Soundboard</button><button class="pftab" data-tab="clip" role="tab" aria-selected="false">✂ Clip Editor</button><span class="sp"></span><button class="pfx" id="pfClose" data-close="" role="button" tabindex="0" aria-label="Close window">✕</button></div>
+
+<!-- soundboard pop-out (real OS window via the host) -->
+<div class="pop" id="popSb">
+  <div class="ph2"><span style="font-size:14px" aria-hidden="true">🎛</span><span class="t2">Soundboard</span><span class="x" data-close="" role="button" tabindex="0" aria-label="Close Soundboard">✕</span></div>
+  <div class="pb sbp-pb">
+    <div class="sbp-body">
+      <div class="sbp-main">
+        <div class="sbhead">
+          <div class="sbnameRow"><button class="sbarrow" data-nav="prev" aria-label="Previous page">‹</button><span class="sbname" id="sbpName">Page 1</span><button class="sbarrow" data-nav="next" aria-label="Next page">›</button></div>
+          <div class="sbtools"><span class="sbsub mono" id="sbpSub">1 of 3</span><span class="sp"></span><button class="sbicon" id="sbpRename" title="Rename page" aria-label="Rename page">✎</button></div>
+        </div>
+        <div class="sbp-board" id="sbpBoard"><div class="pads" id="sbpPads"></div></div>
+        <div class="sbdock">
+          <div class="sl sbmaster"><span class="sll">Master vol</span><input type="range" id="sbpMaster" min="0" max="100" value="100" aria-label="Master volume"><span class="rv mono" id="sbpMasterV">100%</span></div>
+          <div class="btnrow"><button class="btn" id="sbpClose">⧉ Close</button><button class="btn" id="sbpStop">⏹ Stop all</button><span class="sp"></span><span class="sbstate mono" id="sbpState">stopped</span></div>
+        </div>
+      </div>
+      <aside class="sbp-rail" aria-label="Pages">
+        <div class="sbp-rhead">PAGES<span class="sbp-rc" id="sbpCount">3</span></div>
+        <div class="sbp-rlist" id="sbpRail"></div>
+        <button class="sbp-add" id="sbpAdd">＋ New page</button>
+        <div class="sbp-hint">Drag the grip to reorder · click to switch</div>
+      </aside>
     </div>
+  </div>
 </div>
 
-<!-- ─── Toast ─── -->
-<div id="toast"></div>
+<!-- palette (P6-B: dialog semantics; focus rules live in css/app.css) -->
+<div id="palette" role="dialog" aria-modal="true" aria-label="Command palette"><div id="palCard">
+  <input id="palIn" role="searchbox" aria-label="Search commands" aria-autocomplete="list" aria-controls="palList" placeholder="Type a command…  (capture, gem, theme, mic, route, mute)">
+  <div id="palList" role="listbox" aria-label="Commands"></div>
+</div></div>
 
-<script src="app.js"></script>
+<div id="toasts" role="status" aria-live="polite" aria-label="Notifications"></div>
+
+<script src="js/core/api.js"></script>
+<script src="js/core/ws.js"></script>
+<script src="js/core/store.js"></script>
+<script src="js/core/view.js"></script>
+<script src="js/core/models.js"></script>
+<script src="js/core/editorDoc.js"></script>
+<script src="js/shell/toasts.js"></script>
+<script src="js/shell/rail.js"></script>
+<script src="js/shell/theme.js"></script><script src="js/shell/colorpicker.js"></script>
+<script src="js/shell/palette.js"></script>
+<script src="js/shell/strips.js"></script>
+<script src="js/shell/a11y.js"></script>
+<script src="js/shell/window.js"></script>
+<script src="js/shell/devices.js"></script><script src="js/shell/settings.js"></script>
+<script src="js/panels/soundboard.js"></script><script src="js/panels/sound-browser.js"></script><script src="js/panels/sound-aurora.js"></script>
+<script src="js/panels/soundboard-popout.js"></script>
+<script src="js/panels/mic.js"></script>
+<script src="js/panels/capture.js"></script>
+<script src="js/panels/routing.js"></script>
+<script src="js/mic/eq-display.js"></script>
+<script src="js/mic/spectrum.js"></script>
+<script src="js/editors/clip.js"></script><script src="js/editors/clip-sessions.js"></script>
+<script src="js/editors/mic-settings.js"></script>
+<script src="js/shell/boot.js"></script>
+<script>
+/* FOUNDATION SHELL — pop-out tab strip (Soundboard | Clip Editor), SPEC §2.1–2.3.
+   POPOUT-ONLY: returns immediately unless window.js has set html[data-popout],
+   so the main window (and the pixel harness, which never passes ?popout=1) is
+   untouched. It owns exactly two things:
+     1. the VISUAL tab state — html[data-pfview="sb"|"clip"] + .pftab.on/aria-selected
+        (the CSS in app.css uses data-pfview to show ONE surface at a time), and
+     2. the HASH (#sb / #clip), so a reload lands on the same tab.
+   It performs ZERO network I/O on boot: the surface entry points are called only
+   from a real tab click / hashchange, and only when that surface is not already
+   shown. `PF.soundboardPopout.mount` / `PF.editors.clip.show` are the stable
+   contract (both are in the frozen module APIs, SPEC §4); D may take the wiring
+   over in panels/soundboard.js without changing this markup. */
+(function () {
+  "use strict";
+  var html = document.documentElement;
+  if (!html.hasAttribute("data-popout")) return;      /* §2.3 pop-out only */
+  var TABS = [].slice.call(document.querySelectorAll(".pftab[data-tab]"));
+  if (!TABS.length) return;
+
+  function route() {
+    var h = String(window.location.hash || "").replace(/^#\/?/, "");
+    return (h === "clip" || h === "sb") ? h : null;
+  }
+  function paint(n) {
+    for (var i = 0; i < TABS.length; i++) {
+      var on = (TABS[i].getAttribute("data-tab") === n);
+      TABS[i].classList.toggle("on", on);
+      try { TABS[i].setAttribute("aria-selected", on ? "true" : "false"); } catch (e) {}
+    }
+    if (n) html.setAttribute("data-pfview", n);
+    else html.removeAttribute("data-pfview");
+  }
+  function shown(id) {
+    var el = document.getElementById(id);
+    return !!(el && el.classList && el.classList.contains("show"));
+  }
+  /* idempotent: never re-mounts a surface that is already on screen */
+  function surface(n) {
+    var S = window.PF && window.PF.soundboardPopout;
+    var C = window.PF && window.PF.editors && window.PF.editors.clip;
+    try {
+      /* A real TAB CLICK is an EXPLICIT open: use the editor's open() (which
+         hydrates once so the surface shows real data), not the bare show()
+         (resting, no I/O). Falls back to show() when open() is absent. */
+      if (n === "clip") {
+        if (!shown("popClip")) {
+          if (C && C.open) C.open();
+          else if (C && C.show) C.show();
+        }
+      } else if (n === "sb") {
+        if (!shown("popSb") && S && S.mount) S.mount();
+      }
+    } catch (e) { /* the shell must never break boot */ }
+  }
+  function go(n) {
+    if (!n) return;
+    var cur = String(window.location.hash || "").replace(/^#\/?/, "");
+    paint(n);
+    if (cur !== n) { try { window.location.hash = n; } catch (e) { surface(n); } }
+    else surface(n);
+  }
+  for (var i = 0; i < TABS.length; i++) {
+    (function (b) {
+      b.addEventListener("click", function (e) {
+        if (e.preventDefault) e.preventDefault();
+        go(b.getAttribute("data-tab"));
+      });
+    })(TABS[i]);
+  }
+  /* The tab strip IS the window titlebar (owner 2026-10-18): the ✕ lives here
+     now, so it must close the pop-out OS window (the in-card .ph2 header is
+     hidden by CSS in the tabbed pop-out). Defers to the shell's closeSelf(). */
+  var X = document.getElementById("pfClose");
+  if (X) {
+    var doClose = function (e) {
+      if (e && e.preventDefault) e.preventDefault();
+      var w = window.PF && window.PF.shell && window.PF.shell.window;
+      if (w && typeof w.closeSelf === "function" && w.closeSelf()) return;
+      try { window.close(); } catch (err) {}
+    };
+    X.addEventListener("click", doClose);
+    X.addEventListener("keydown", function (e) {
+      if (!e || !e.key) return;
+      if (e.key === "Enter" || e.key === " " || e.key === "Spacebar") doClose(e);
+    });
+  }
+  paint(route());                                     /* boot: mirror the hash, no I/O */
+  window.addEventListener("hashchange", function () {
+    var n = route();
+    paint(n);
+    surface(n);
+  });
+})();
+</script>
+
 </body>
 </html>

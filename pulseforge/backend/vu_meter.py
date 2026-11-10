@@ -76,6 +76,7 @@ class MonitorProcess:
             self._proc = subprocess.Popen(
                 [
                     "pw-cat", "--record",
+                    "--raw",  # stdout WAV framing emits garbage on PipeWire 1.6.x
                     "--format", "f32",
                     "--rate", "48000",
                     "--channels", "1",

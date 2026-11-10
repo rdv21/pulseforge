@@ -32,7 +32,7 @@
     "/api/mic/gate/auto_threshold":  { auto_threshold: "auto" },
     "/api/mic/eq/band":              { band: "idx" },     // freq/gain/q pass through
     "/api/mixer/mute":               { mute: "muted", on: "muted" },
-    "/api/mic/mute":                 { mute: "muted" },
+    "/api/mic/mute":                 { mute: "muted", on: "muted" },
     "/api/soundboard/output":        { output: "target" },
     "/api/mixer/route":              { app_name: "app", sink_input_id: "sinkInputId" },
     "/api/soundboard/master-volume": { value: "volume" },
@@ -45,7 +45,26 @@
     "/api/mic/ambient_nr/level":    { value: "level" },
     /* C.5 — MIC strip: mic is NOT a mixer group; use the dedicated mic routes */
     "/api/mic/volume":             { value: "volume" },
-    "/api/mic/stream":             { on: "enabled" }
+    "/api/mic/stream":             { on: "enabled" },
+    /* CLIP-EDITOR-SPEC §3.2 — clip/session routes. Keys are the handler's EXACT
+       names (E2); declared here so no call site ever invents a wire key. */
+    "/api/clip/sessions":          { limit: "limit" },
+    "/api/clip/load":              { id: "id" },
+    "/api/clip/forget":            { id: "id" },
+    "/api/clip/rename":            { id: "id", name: "name" },   // §9 session rename
+    "/api/clip/export":            { mode: "mode", name: "name", page: "page", index: "index", id: "id" },
+    "/api/clip/trim":              { start: "start", end: "end", channel: "channel" },
+    "/api/clip/normalize":         {},
+    "/api/soundboard/channels/stop-all": {},
+    /* CLIP-EDITOR-REPAIR R2 — per-channel mix (level/exclude/solo). E2 owns the
+       route; A consumes it. Params are present-keys-only; keys are the handler's
+       exact names. */
+    "/api/soundboard/mix/channel": { channel: "channel", level: "level", excluded: "excluded", soloed: "soloed" },
+    /* CLIP-EDITOR REDESIGN — the full-state editor document (EDITOR-CONTRACTS.md §1).
+       The client posts the WHOLE doc as ONE JSON `doc` param (URL-encoded by the
+       encoder). Subject kind+id, rev, op_id, trim, gain, ceiling_db, channels,
+       solo_bank ride INSIDE that JSON — never as separate wire keys. */
+    "/api/edit/state": { doc: "doc" }
   };
 
   /* Error surface: PF.shell.toasts.err -> PF.toasts.err -> no-op. */
@@ -115,7 +134,12 @@
        (used by state hydration, which must not alarm the user or disturb the
        resting view when a route is absent). */
     get:  function(path, params, opts){ return call("GET",  path, params, 1, opts && opts.quiet); },
-    post: function(path, params){ return call("POST", path, params, 0, false); },
+    /* post(path, params?, opts?) — opts.quiet suppresses the failure toast.
+       REQUIRED for background mirrors (e.g. store.js's /api/ui-state write):
+       a best-effort write must never surface an error toast, and in a static
+       render harness (no backend) the route 404s, which would paint a toast
+       into every pane capture. */
+    post: function(path, params, opts){ return call("POST", path, params, 0, opts && opts.quiet); },
     WIRE: WIRE
   };
 })();

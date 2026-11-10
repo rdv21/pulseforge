@@ -23,8 +23,8 @@
     { ic: "\ud83c\udf99", t: "Open Mic chain", run: function () { openPane("mic"); } },
     { ic: "\u23fa", t: "Open Capture", run: function () { openPane("cap"); } },
     { ic: "\u2194", t: "Open App Routing", run: function () { openPane("rt"); } },
-    { ic: "\ud83c\udf9a", t: "Open Mic Settings (Simple)", run: function () { openPane("mic"); showPop("#popMic"); } },
-    { ic: "\u2702", t: "Open Clip Editor", run: function () { showPop("#popClip"); } },
+    { ic: "\ud83c\udf9a", t: "Open Mic Settings (Simple)", run: function () { openPane("mic"); openEditorPop("#popMic"); } },
+    { ic: "\u2702", t: "Open Clip Editor", run: function () { openEditorPop("#popClip"); } },
     { ic: "\ud83c\udfa8", t: "Cycle accent colour", run: function () { cycleAccent(); } },
     { ic: "\u25d0", t: "Toggle flat / blurred", run: function () { toggleFinish(); } },
     { ic: "\u2600", t: "Toggle dark / light", run: function () { toggleTheme(); } },
@@ -69,6 +69,20 @@
     if (r.right > window.innerWidth - 8) p.style.left = Math.max(8, window.innerWidth - r.width - 24) + "px";
     if (r.left < 8) p.style.left = "24px";
     if (r.bottom > window.innerHeight - 8) p.style.top = Math.max(8, window.innerHeight - r.height - 24) + "px";
+  }
+
+  /* Open an editor, PREFERRING a real OS window: in the desktop host the
+     QWebChannel bridge raises the pop-out. A plain browser (and the pop-out
+     window itself) falls back to the inline overlay. */
+  function openEditorPop(sel) {
+    var w = window.PF && window.PF.shell && window.PF.shell.window;
+    var route = (sel === "#popMic") ? "mic" : "clip";
+    if (w && typeof w.openPopout === "function" &&
+        !(typeof w.isPopout === "function" && w.isPopout())) {
+      if (w.openPopout(route)) return true;
+    }
+    showPop(sel);
+    return false;
   }
 
   function cycleAccent() {
@@ -126,7 +140,7 @@
     var name = "capture_" + d.toISOString().slice(0, 10) + "_" + pad(d.getHours()) + pad(d.getMinutes());
     var nm = document.getElementById("clName");
     if (nm) nm.textContent = name;
-    showPop("#popClip");
+    openEditorPop("#popClip");
     var msg = document.getElementById("tbMsg");
     if (msg) msg.textContent = "Captured mix \u2192 editor";
     var b = document.getElementById("btnCap");

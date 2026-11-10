@@ -27,6 +27,11 @@ CHANNELS = 1  # Hardware mic is mono — capture mono, process mono, output mono
 BUFFER_SAMPLES = 480  # 10ms
 BUFFER_BYTES = BUFFER_SAMPLES * CHANNELS * 4  # float32 = 4 bytes
 
+# Capture-side garbage clamp. Hardware mic signal never approaches this
+# magnitude; anything larger (or non-finite) is uninitialized graph memory
+# read at connect time — see the sanitizer in _process_loop.
+CAPTURE_CLAMP = 2.0
+
 # Spectrum analyzer settings
 FFT_SIZE = 2048      # ~43ms window at 48kHz → ~23Hz resolution
 HOP_SIZE = 3072      # Update spectrum every ~64ms (~15fps) — sufficient for visual display
@@ -168,6 +173,7 @@ class NativeMicChain:
         # Start capture: pw-cat --record from hardware mic
         capture_cmd = [
             "pw-cat", "--record",
+            "--raw",  # stdout WAV framing emits garbage on PipeWire 1.6.x; raw is clean
             "--format", "f32",
             "--rate", str(SAMPLE_RATE),
             "--channels", str(CHANNELS),
@@ -219,6 +225,7 @@ class NativeMicChain:
             self._capture_proc = subprocess.Popen(
                 [
                     "pw-cat", "--record",
+                    "--raw",  # stdout WAV framing emits garbage on PipeWire 1.6.x
                     "--format", "f32",
                     "--rate", str(SAMPLE_RATE),
                     "--channels", str(CHANNELS),
@@ -440,6 +447,7 @@ class NativeMicChain:
             self._capture_proc = subprocess.Popen(
                 [
                     "pw-cat", "--record",
+                    "--raw",  # stdout WAV framing emits garbage on PipeWire 1.6.x
                     "--format", "f32",
                     "--rate", str(SAMPLE_RATE),
                     "--channels", str(CHANNELS),
@@ -534,6 +542,33 @@ class NativeMicChain:
                 # For mono (CHANNELS=1), squeeze to 1D so processors use mono path
                 if CHANNELS == 1:
                     block = block.squeeze()  # (480,) 1D array
+
+                # ── Capture sanitizer ──
+                # At connect time the capture pw-cat can read UNINITIALIZED
+                # graph buffers before the source is ready: blocks arrive with
+                # NaN / huge finite values (~1e22-1e38) / denormals. Those pass
+                # every downstream isnan-only guard (a huge value is "finite"),
+                # blow the mic output to full-scale static, and permanently
+                # poison the DeepVQE recurrent state (one bad block -> every
+                # later block NaN). Zero the non-finite, hard-clamp the
+                # magnitude to a level no real mic signal reaches, and reset
+                # the denoiser so it recovers instead of staying corrupt.
+                try:
+                    _raw = np.asarray(block, dtype=np.float64)
+                    _max = float(np.max(np.abs(_raw))) if _raw.size else 0.0
+                    if not np.isfinite(_max) or _max > CAPTURE_CLAMP:
+                        _nb = int(np.sum(~np.isfinite(_raw)))
+                        print(f"  NativeMicChain: sanitized capture block "
+                              f"(max={_max:.3e}, nonfinite={_nb})", flush=True)
+                        block = np.nan_to_num(np.asarray(block, dtype=np.float32),
+                                              nan=0.0, posinf=0.0, neginf=0.0)
+                        np.clip(block, -CAPTURE_CLAMP, CAPTURE_CLAMP, out=block)
+                        self._deepvqe.reset()
+                    else:
+                        block = np.asarray(block, dtype=np.float32)
+                except Exception:
+                    block = np.nan_to_num(np.asarray(block, dtype=np.float32),
+                                          nan=0.0, posinf=0.0, neginf=0.0)
 
                 # ── Processing chain ──
                 # AI denoise → adaptive NR → gate → HPF → EQ → comp → limiter
@@ -660,6 +695,7 @@ class NativeMicChain:
             self._capture_proc = subprocess.Popen(
                 [
                     "pw-cat", "--record",
+                    "--raw",  # stdout WAV framing emits garbage on PipeWire 1.6.x
                     "--format", "f32",
                     "--rate", str(SAMPLE_RATE),
                     "--channels", str(CHANNELS),

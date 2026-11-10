@@ -13,6 +13,8 @@ Architecture:
 All recording is done by monitoring the existing virtual sinks —
 no additional PipeWire nodes are created.
 """
+import secrets
+import shutil
 import subprocess
 import threading
 import time
@@ -35,6 +37,27 @@ RECORDABLE_CHANNELS = ["game", "chat", "media", "aux", "mic"]
 
 # Where published clips are saved
 PUBLISH_DIR = Path.home() / "Music" / "Soundboard REC"
+
+# ─── Output routing (SPEC §2.16–19 / §3.3) ───
+# The user's ears: pulseforge_gaming.monitor is looped to the hardware sink.
+MAIN_MIX_SINK = "pulseforge_gaming"
+# Permanently looped into MAIN_MIX_SINK at startup (verified live), so sounds
+# sent to the aux bus are always audible in main without a second playback.
+AUX_BUS = "pulseforge_aux"
+STREAM_SINK = "pulseforge_stream"
+
+# Audio extensions accepted by the sound-folder browser (SPEC §2.8).
+AUDIO_EXTS = {".wav", ".mp3", ".ogg", ".flac", ".opus"}
+
+# Our own scratch exports; never list them as user sounds.
+SCRATCH_FILES = {"_preview.wav", "_publish.wav"}
+
+# ─── Session store (SPEC §2.13–2.15 / §3.3) ───
+# The last SESSION_KEEP clips/sessions are held newest-first OUTSIDE the sound
+# folder, in a private data dir, so a privacy erase (§2.14) cannot miss a copy.
+#   ~/.local/share/pulseforge/clips/<id>/manifest.json
+#   ~/.local/share/pulseforge/clips/<id>/<channel>.wav   (PF multichannel only)
+SESSION_KEEP = 10
 
 
 @dataclass
@@ -72,6 +95,12 @@ class MultiChannelClip:
     trim_end: float = 0.0
     # Editor gain for the mix: 0.0–2.0, 1.0 = unity
     gain: float = 1.0
+    # Per-channel mix controls (SPEC §2.6). A missing key means the neutral
+    # default, so an untouched snapshot mixes exactly as it always did.
+    levels: dict = field(default_factory=dict)          # channel -> 0.0–2.0
+    excluded: dict = field(default_factory=dict)        # channel -> bool
+    soloed: dict = field(default_factory=dict)          # channel -> bool (§9)
+    channel_trims: dict = field(default_factory=dict)   # channel -> (start, end) s
 
     def channel_list(self) -> list:
         """Channel names held by this snapshot, in insertion order."""
@@ -94,6 +123,73 @@ class MultiChannelClip:
     def trimmed_duration(self) -> float:
         s, e = self.trimmed_frames
         return (e - s) / float(self.sample_rate)
+
+    # ─── Per-channel mix controls (SPEC §2.6 / §9) ───
+
+    def level_of(self, channel: str) -> float:
+        """Channel level (0.0–2.0); 1.0 = unity when unset."""
+        try:
+            return max(0.0, min(2.0, float(self.levels.get(channel, 1.0))))
+        except (TypeError, ValueError):
+            return 1.0
+
+    def set_level(self, channel: str, level: float):
+        """Set one channel's level (clamped 0.0–2.0)."""
+        self.levels[str(channel)] = max(0.0, min(2.0, float(level)))
+
+    def is_excluded(self, channel: str) -> bool:
+        """True when the channel is excluded from the mix."""
+        return bool(self.excluded.get(channel, False))
+
+    def set_excluded(self, channel: str, excluded: bool):
+        """Include/exclude one channel in the mix."""
+        self.excluded[str(channel)] = bool(excluded)
+
+    def is_soloed(self, channel: str) -> bool:
+        """True when the channel is soloed (any solo hides the rest, SPEC §9)."""
+        return bool(self.soloed.get(channel, False))
+
+    def set_soloed(self, channel: str, soloed: bool):
+        """Solo/mute one channel for the mix."""
+        self.soloed[str(channel)] = bool(soloed)
+
+    def channel_trim(self, channel: str) -> tuple:
+        """(start, end) seconds for one channel: its own trim, else the shared one."""
+        own = self.channel_trims.get(channel)
+        if not own:
+            return (self.trim_start, self.trim_end)
+        try:
+            return (float(own[0]), float(own[1]))
+        except (TypeError, ValueError, IndexError):
+            return (self.trim_start, self.trim_end)
+
+    def set_channel_trim(self, channel: str, start: float, end: float):
+        """Set a per-channel trim (seconds, clamped to the snapshot)."""
+        s = max(0.0, min(float(start), self.duration))
+        e = max(s, min(float(end), self.duration))
+        self.channel_trims[str(channel)] = (s, e)
+
+    def active_channels(self) -> list:
+        """Channel names that belong in the mix (any solo wins over exclude)."""
+        names = self.channel_list()
+        solos = [c for c in names if self.is_soloed(c)]
+        if solos:
+            return solos
+        return [c for c in names if not self.is_excluded(c)]
+
+    def is_edited(self) -> bool:
+        """True when the snapshot is edited beyond a whole-length unity mix."""
+        if abs(float(self.gain) - 1.0) > 1e-9:
+            return True
+        if abs(float(self.trim_start)) > 1e-9:
+            return True
+        if abs(float(self.trim_end) - float(self.duration)) > 1e-6:
+            return True
+        if any(abs(self.level_of(c) - 1.0) > 1e-9 for c in self.channel_list()):
+            return True
+        if any(self.is_excluded(c) or self.is_soloed(c) for c in self.channel_list()):
+            return True
+        return bool(self.channel_trims)
 
 
 @dataclass
@@ -145,6 +241,513 @@ class AudioClip:
     @property
     def trimmed_duration(self) -> float:
         return self.trim_end - self.trim_start
+
+
+class ClipSessionStore:
+    """Directory-of-bundles store for the last MAX_SESSIONS clip sessions.
+
+    SPEC §2.13–2.15 / §3.3. One directory per session under a private data dir
+    (default ``~/.local/share/pulseforge/clips/`` — deliberately OUTSIDE the
+    sound folder so a privacy erase cannot miss a copy), holding a
+    ``manifest.json`` plus, for PF multichannel entries, one 16-bit PCM WAV stem
+    per captured channel::
+
+        <root>/<id>/manifest.json
+        <root>/<id>/game.wav  chat.wav  media.wav  aux.wav  mic.wav
+
+    User single-channel entries reference the user's OWN file by path and keep
+    only the manifest (the sidecar that carries trim/gain/edits) — the audio
+    file is NEVER copied, rewritten or deleted by this store.
+
+    Ordering / retention: every entry carries a monotonic ``seq`` (persisted in
+    ``<root>/state.json``) so "newest first" is deterministic even for entries
+    saved inside the same millisecond. Saving an 11th entry erases the OLDEST
+    entry's whole directory from disk (privacy, §2.14).
+
+    Bundle writes are crash-safe (§9): files are written into a hidden temp
+    directory which is then renamed into place in a single step, so a crash can
+    never leave a half-written session visible. Stems store the FULL untrimmed
+    capture, which is what keeps trim/exclude/gain re-editable on recall.
+    """
+
+    MAX_SESSIONS = SESSION_KEEP
+    PF_MULTICHANNEL = "pf_multichannel"
+    USER_SINGLE = "user_single"
+    _ID_CHARS = set("0123456789abcdefghijklmnopqrstuvwxyz"
+                    "ABCDEFGHIJKLMNOPQRSTUVWXYZ-_")
+
+    def __init__(self, root=None, max_sessions: int = MAX_SESSIONS):
+        self.max_sessions = max(1, int(max_sessions))
+        self.root = Path(root).expanduser() if root else self.default_root()
+        self._lock = threading.Lock()
+        try:
+            self.root.mkdir(parents=True, exist_ok=True)
+            os.chmod(self.root, 0o700)  # private (privacy, §2.14)
+        except Exception as e:
+            print(f"  Soundboard: session store — cannot create {self.root}: {e}")
+
+    @staticmethod
+    def default_root() -> Path:
+        """The private clips dir: ``$PULSEFORGE_CLIPS_DIR`` → ``$XDG_DATA_HOME``.
+
+        Production default is ``~/.local/share/pulseforge/clips/`` (SPEC §2.15).
+        The env override exists so a test or a non-standard deploy can redirect
+        the store without touching the sound folder.
+        """
+        override = os.environ.get("PULSEFORGE_CLIPS_DIR", "").strip()
+        if override:
+            return Path(override).expanduser()
+        base = os.environ.get("XDG_DATA_HOME", "").strip()
+        base_path = Path(base).expanduser() if base else (Path.home() / ".local" / "share")
+        return base_path / "pulseforge" / "clips"
+
+    # ─── ids / ordering ───
+
+    @property
+    def _state_file(self) -> Path:
+        return self.root / "state.json"
+
+    def _new_id(self) -> str:
+        """A stable, sortable, path-safe id (millisecond stamp + random tail)."""
+        return f"{int(time.time() * 1000):013d}-{secrets.token_hex(4)}"
+
+    def _next_seq(self) -> int:
+        """Monotonic sequence number for deterministic newest-first ordering."""
+        with self._lock:
+            seq = 0
+            try:
+                if self._state_file.is_file():
+                    seq = int(json.loads(self._state_file.read_text()).get("seq", 0))
+            except Exception:
+                seq = 0
+            seq += 1
+            try:
+                self._state_file.write_text(json.dumps({"seq": seq}))
+            except Exception as e:
+                print(f"  Soundboard: session store — seq write failed: {e}")
+            return seq
+
+    def _is_valid_id(self, session_id) -> bool:
+        """Reject anything that is not a plain id (no path traversal)."""
+        s = str(session_id or "")
+        return 0 < len(s) <= 64 and all(c in self._ID_CHARS for c in s)
+
+    def _entry_dir(self, session_id) -> Optional[Path]:
+        """Directory of one entry, or None for an invalid / escaping id."""
+        if not self._is_valid_id(session_id):
+            return None
+        entry_dir = self.root / str(session_id)
+        try:
+            if entry_dir.resolve().parent != self.root.resolve():
+                return None
+        except Exception:
+            return None
+        return entry_dir
+
+    @staticmethod
+    def _read_manifest(entry_dir: Path) -> Optional[dict]:
+        """Read one entry's manifest.json (None when missing/corrupt)."""
+        try:
+            path = entry_dir / "manifest.json"
+            if not path.is_file():
+                return None
+            data = json.loads(path.read_text())
+            return data if isinstance(data, dict) else None
+        except Exception as e:
+            print(f"  Soundboard: session store — bad manifest in {entry_dir.name}: {e}")
+            return None
+
+    def _scan(self) -> list:
+        """Every entry as [(manifest, dir)] sorted NEWEST first."""
+        entries: list = []
+        try:
+            children = list(self.root.iterdir())
+        except Exception as e:
+            print(f"  Soundboard: session store — scan failed: {e}")
+            return []
+        for child in children:
+            if not child.is_dir() or child.name.startswith("."):
+                continue
+            manifest = self._read_manifest(child)
+            if manifest is None:
+                continue
+            entries.append((manifest, child))
+        entries.sort(key=lambda item: (
+            int(item[0].get("seq", 0) or 0),
+            float(item[0].get("created", 0) or 0),
+            str(item[0].get("id", "")),
+        ), reverse=True)
+        return entries
+
+    @staticmethod
+    def _safe_stem(channel: str) -> str:
+        """Filesystem-safe stem for a channel name."""
+        stem = "".join(c for c in str(channel or "") if c.isalnum() or c in "-_")
+        return stem or "ch"
+
+    # ─── public reads ───
+
+    def _public_entry(self, manifest: dict, entry_dir: Path) -> dict:
+        """Route-shaped view of an entry (SPEC §3.2 /clip/sessions item).
+
+        ``path`` is the user's own file for user_single and null for a PF
+        multichannel session (it has no single file until it is exported); the
+        additive keys below save the editor a second round-trip.
+        """
+        kind = str(manifest.get("kind", self.PF_MULTICHANNEL))
+        channels = list(manifest.get("channels", []) or [])
+        entry = {
+            "id": str(manifest.get("id", entry_dir.name)),
+            "name": str(manifest.get("name", "")),
+            "kind": kind,
+            "channels": channels,
+            "duration": float(manifest.get("duration", 0.0) or 0.0),
+            "created": float(manifest.get("created", 0.0) or 0.0),
+            "edited": bool(manifest.get("edited", False)),
+            "path": (str(manifest.get("source_path", "")) or None)
+                    if kind == self.USER_SINGLE else None,
+            # Additive extras (harmless to a caller that ignores them).
+            "trim_start": float(manifest.get("trim_start", 0.0) or 0.0),
+            "trim_end": float(manifest.get("trim_end", 0.0) or 0.0),
+            "gain": float(manifest.get("gain", 1.0) or 1.0),
+            "levels": dict(manifest.get("levels", {}) or {}),
+            "excluded": dict(manifest.get("excluded", {}) or {}),
+            "soloed": dict(manifest.get("soloed", {}) or {}),
+            "channel_trims": dict(manifest.get("channel_trims", {}) or {}),
+            "dir": str(entry_dir),
+        }
+        return entry
+
+    def list_sessions(self, limit: int = MAX_SESSIONS) -> list:
+        """Newest-first entries for the memory drop-down / last-5 (§2.16/§2.18)."""
+        entries = self._scan()
+        try:
+            n = int(limit)
+        except (TypeError, ValueError):
+            n = self.max_sessions
+        if n <= 0:
+            n = self.max_sessions
+        return [self._public_entry(m, d) for m, d in entries[:n]]
+
+    def count(self) -> int:
+        """Number of entries currently on disk."""
+        return len(self._scan())
+
+    def load_session(self, session_id) -> Optional[dict]:
+        """Read one entry's manifest plus its resolved paths. No side effects.
+
+        Returns None for an unknown/invalid id. The returned dict carries the
+        route-shaped keys, plus ``sample_rate``, ``stems`` (channel -> WAV path,
+        PF only) and ``source_path`` (user_single only).
+        """
+        entry_dir = self._entry_dir(session_id)
+        if entry_dir is None or not entry_dir.is_dir():
+            return None
+        manifest = self._read_manifest(entry_dir)
+        if manifest is None:
+            return None
+        entry = self._public_entry(manifest, entry_dir)
+        entry["sample_rate"] = int(manifest.get("sample_rate", SAMPLE_RATE) or SAMPLE_RATE)
+        if entry["kind"] == self.PF_MULTICHANNEL:
+            entry["stems"] = {
+                ch: str(entry_dir / f"{self._safe_stem(ch)}.wav") for ch in entry["channels"]
+            }
+            entry["source_path"] = ""
+        else:
+            entry["stems"] = {}
+            entry["source_path"] = str(manifest.get("source_path", ""))
+        return entry
+
+    # ─── erase ───
+
+    def forget_session(self, session_id) -> bool:
+        """Erase one entry (privacy, §2.14). PF stems are deleted with it; a
+        user entry only loses its sidecar — the user's own audio is never
+        touched. Returns True when something was removed."""
+        entry_dir = self._entry_dir(session_id)
+        if entry_dir is None or not entry_dir.is_dir():
+            return False
+        return self._erase_dir(entry_dir, reason="forgotten")
+
+    # ─── rename ───
+
+    def rename_session(self, session_id, name) -> bool:
+        """Rewrite one entry's display name in its manifest (SPEC §9).
+
+        Only ``manifest.name`` changes — every other key is carried over
+        verbatim, the stems stay where they are, and a user entry's own audio
+        file is never touched. The rewrite is crash-safe the way the bundle
+        writes are: the new manifest goes to a temp file INSIDE the entry dir
+        and is ``os.replace()``d over the old one in a single step, so a crash
+        mid-write cannot leave a truncated manifest behind.
+
+        Returns True when the name was applied, False for an unknown/invalid id
+        or a blank name (nothing is written in either case).
+        """
+        new_name = str(name or "").strip()
+        if not new_name:
+            return False
+        entry_dir = self._entry_dir(session_id)
+        if entry_dir is None or not entry_dir.is_dir():
+            return False
+        manifest = self._read_manifest(entry_dir)
+        if manifest is None:
+            return False
+
+        manifest["name"] = new_name
+        tmp_path = ""
+        try:
+            fd, tmp_path = tempfile.mkstemp(prefix=".manifest-", suffix=".json",
+                                            dir=str(entry_dir))
+            with os.fdopen(fd, "w") as handle:
+                handle.write(json.dumps(manifest, indent=2))
+            os.replace(tmp_path, str(entry_dir / "manifest.json"))
+            tmp_path = ""  # consumed by os.replace
+        except Exception as e:
+            print(f"  Soundboard: session store — rename failed for {entry_dir.name}: {e}")
+            return False
+        finally:
+            if tmp_path:
+                try:
+                    os.unlink(tmp_path)
+                except Exception:
+                    pass
+        print(f"  Soundboard: session store — renamed '{entry_dir.name}' → '{new_name}'")
+        return True
+
+    def _erase_dir(self, entry_dir: Path, reason: str = "") -> bool:
+        try:
+            shutil.rmtree(entry_dir)
+            print(f"  Soundboard: session store — erased '{entry_dir.name}'"
+                  + (f" ({reason})" if reason else ""))
+            return True
+        except Exception as e:
+            print(f"  Soundboard: session store — erase failed for {entry_dir.name}: {e}")
+            return False
+
+    def _prune(self) -> list:
+        """Erase entries past the retention window; returns the erased ids."""
+        erased: list = []
+        for manifest, entry_dir in self._scan()[self.max_sessions:]:
+            if self._erase_dir(entry_dir, reason=f"retention {self.max_sessions}"):
+                erased.append(str(manifest.get("id", entry_dir.name)))
+        return erased
+
+    # ─── writes ───
+
+    def _commit_bundle(self, tmp: Path, target: Path):
+        """Atomically move a finished temp bundle into place (§9 crash-safety)."""
+        if target.exists():
+            old = self.root / f".old-{target.name}-{secrets.token_hex(2)}"
+            os.rename(target, old)
+            try:
+                os.rename(tmp, target)
+            except Exception:
+                os.rename(old, target)  # roll back, never lose the old bundle
+                raise
+            shutil.rmtree(old, ignore_errors=True)
+        else:
+            os.rename(tmp, target)
+
+    @staticmethod
+    def _write_stem(path: Path, samples, sample_rate: int) -> bool:
+        """Write one channel's float32 buffer as a 16-bit PCM WAV stem."""
+        try:
+            frames = np.asarray(samples)
+            if frames.ndim == 1:
+                frames = frames.reshape(-1, 1)
+            if frames.shape[1] not in (1, 2):
+                frames = frames[:, :2]
+            int_samples = (frames.astype(np.float32) * 32767).clip(-32768, 32767).astype(np.int16)
+            with wave.open(str(path), "w") as wf:
+                wf.setnchannels(frames.shape[1])
+                wf.setsampwidth(2)
+                wf.setframerate(int(sample_rate))
+                wf.writeframes(int_samples.tobytes())
+            return True
+        except Exception as e:
+            print(f"  Soundboard: session store — stem write failed: {e}")
+            return False
+
+    def load_stems(self, entry: dict) -> Optional[dict]:
+        """Read a PF entry's stems back as {channel: float32 (N, ch)}.
+
+        Returns None when nothing could be read.
+        """
+        entry_dir = self._entry_dir(entry.get("id", ""))
+        if entry_dir is None:
+            return None
+        out: dict = {}
+        for channel, rel in (entry.get("stems") or {}).items():
+            path = entry_dir / Path(str(rel)).name
+            try:
+                with wave.open(str(path), "r") as wf:
+                    nch = wf.getnchannels()
+                    data = wf.readframes(wf.getnframes())
+                arr = np.frombuffer(data, dtype=np.int16).astype(np.float32) / 32768.0
+                usable = (len(arr) // nch) * nch
+                if usable == 0:
+                    continue
+                out[channel] = arr[:usable].reshape(-1, nch)
+            except Exception as e:
+                print(f"  Soundboard: session store — stem read failed ({channel}): {e}")
+        return out or None
+
+    @staticmethod
+    def _manifest_edited(manifest: dict) -> bool:
+        """True when a manifest carries edits beyond a whole-length unity clip."""
+        duration = float(manifest.get("duration", 0.0) or 0.0)
+        if abs(float(manifest.get("gain", 1.0) or 1.0) - 1.0) > 1e-9:
+            return True
+        if abs(float(manifest.get("trim_start", 0.0) or 0.0)) > 1e-9:
+            return True
+        if duration > 0.0 and abs(float(manifest.get("trim_end", 0.0) or 0.0) - duration) > 1e-6:
+            return True
+        if any(abs(float(v) - 1.0) > 1e-9 for v in (manifest.get("levels") or {}).values()):
+            return True
+        if any(bool(v) for v in (manifest.get("excluded") or {}).values()):
+            return True
+        if any(bool(v) for v in (manifest.get("soloed") or {}).values()):
+            return True
+        return bool(manifest.get("channel_trims"))
+
+    def save_pf_multichannel(self, clip: "MultiChannelClip", name: str = "") -> Optional[dict]:
+        """Write a capture as a PF multichannel session (§2.13–2.15).
+
+        Stores the FULL untrimmed stems (so trim/exclude/gain stay re-editable)
+        as 16-bit PCM WAV — one per channel — plus manifest.json carrying the
+        edit state. The live clip object is the single source of truth for the
+        edit state. Returns the new entry's public dict (with its ``id``), or
+        None when there is nothing to store.
+        """
+        if clip is None or not getattr(clip, "buffers", None):
+            return None
+        channels = clip.channel_list()
+        if not channels:
+            return None
+
+        session_id = self._new_id()
+        target = self.root / session_id
+        tmp = self.root / f".tmp-{session_id}"
+        try:
+            tmp.mkdir(parents=True, exist_ok=False)
+            for channel in channels:
+                self._write_stem(tmp / f"{self._safe_stem(channel)}.wav",
+                                 clip.buffers[channel], clip.sample_rate)
+            manifest = {
+                "id": session_id,
+                "kind": self.PF_MULTICHANNEL,
+                "seq": self._next_seq(),
+                "name": (name or "").strip() or f"Capture {time.strftime('%H:%M:%S')}",
+                "created": time.time(),
+                "duration": float(clip.duration),
+                "sample_rate": int(clip.sample_rate),
+                "channels": channels,
+                "trim_start": float(clip.trim_start),
+                "trim_end": float(clip.trim_end),
+                "gain": float(clip.gain),
+                "levels": {c: clip.level_of(c) for c in channels},
+                "excluded": {c: clip.is_excluded(c) for c in channels},
+                "soloed": {c: clip.is_soloed(c) for c in channels},
+                "channel_trims": {
+                    c: [clip.channel_trims[c][0], clip.channel_trims[c][1]]
+                    for c in channels if c in clip.channel_trims
+                },
+                "stems": {c: f"{self._safe_stem(c)}.wav" for c in channels},
+            }
+            manifest["edited"] = self._manifest_edited(manifest)
+            (tmp / "manifest.json").write_text(json.dumps(manifest, indent=2))
+            self._commit_bundle(tmp, target)
+        except Exception as e:
+            print(f"  Soundboard: session store — save failed: {e}")
+            shutil.rmtree(tmp, ignore_errors=True)
+            return None
+
+        self._prune()
+        print(f"  Soundboard: session store — saved '{session_id}' "
+              f"({len(channels)} ch, {clip.duration:.1f}s)")
+        return self._public_entry(manifest, target)
+
+    def save_user_single(self, source_path: str, name: str = "", *,
+                         duration: float = 0.0, trim_start: float = 0.0,
+                         trim_end: float = None, gain: float = 1.0) -> Optional[dict]:
+        """Register a user's own single-channel file (path ref + sidecar).
+
+        The audio file is NEVER copied, rewritten or deleted — only a small
+        manifest (the sidecar carrying trim/gain/edits) is stored. Re-saving the
+        same path UPDATES the existing entry (same id) instead of duplicating
+        it, which keeps an edit loop from filling the memory list. Returns the
+        entry's public dict, or None when the path is not a readable file.
+        """
+        raw = str(source_path or "").strip()
+        if not raw:
+            return None
+        path = Path(raw).expanduser()
+        if not path.is_file():
+            print(f"  Soundboard: session store — not a file: {raw}")
+            return None
+        resolved = str(path)
+        duration = float(duration or 0.0)
+        end = duration if trim_end is None else float(trim_end)
+
+        existing = None
+        for manifest, entry_dir in self._scan():
+            if manifest.get("kind") == self.USER_SINGLE \
+                    and str(manifest.get("source_path", "")) == resolved:
+                existing = (manifest, entry_dir)
+                break
+        old_id = str(existing[0].get("id", "")) if existing else ""
+        session_id = old_id if self._is_valid_id(old_id) else self._new_id()
+        target = self.root / session_id
+        tmp = self.root / f".tmp-{session_id}"
+        try:
+            tmp.mkdir(parents=True, exist_ok=False)
+            manifest = {
+                "id": session_id,
+                "kind": self.USER_SINGLE,
+                "seq": self._next_seq(),
+                "name": (name or "").strip() or path.stem,
+                "created": time.time(),
+                "duration": duration,
+                "sample_rate": SAMPLE_RATE,
+                "channels": ["file"],
+                "source_path": resolved,
+                "trim_start": float(trim_start),
+                "trim_end": end,
+                "gain": max(0.0, min(2.0, float(gain))),
+                "levels": {},
+                "excluded": {},
+                "soloed": {},
+                "channel_trims": {},
+                "stems": {},
+            }
+            manifest["edited"] = self._manifest_edited(manifest)
+            (tmp / "manifest.json").write_text(json.dumps(manifest, indent=2))
+            self._commit_bundle(tmp, target)
+        except Exception as e:
+            print(f"  Soundboard: session store — save failed: {e}")
+            shutil.rmtree(tmp, ignore_errors=True)
+            return None
+
+        self._prune()
+        print(f"  Soundboard: session store — {'updated' if existing else 'saved'} "
+              f"user clip '{resolved}' as '{session_id}'")
+        return self._public_entry(manifest, target)
+
+    def save_session(self, kind: str, clip: "MultiChannelClip" = None,
+                     source_path: str = "", name: str = "", **kwargs) -> Optional[dict]:
+        """Save one entry by kind — the single entry point the routes call.
+
+        ``kind`` is ``"pf_multichannel"`` (pass ``clip``) or ``"user_single"``
+        (pass ``source_path``; extras: duration/trim_start/trim_end/gain).
+        Returns the entry's public dict, or None for an unknown kind / bad input.
+        """
+        if kind == self.PF_MULTICHANNEL:
+            return self.save_pf_multichannel(clip, name)
+        if kind == self.USER_SINGLE:
+            return self.save_user_single(source_path, name, **kwargs)
+        print(f"  Soundboard: session store — unknown kind '{kind}'")
+        return None
 
 
 class ChannelRecorder:
@@ -389,7 +992,7 @@ class SoundboardBackend:
       - Clip capture → trim/edit → publish to MP3 → slot assignment
     """
 
-    def __init__(self, config_dir: Path):
+    def __init__(self, config_dir: Path, session_store: "ClipSessionStore" = None):
         self._config_dir = config_dir / "soundboard"
         self._config_dir.mkdir(parents=True, exist_ok=True)
         self._config_file = self._config_dir / "soundboard.json"
@@ -403,17 +1006,41 @@ class SoundboardBackend:
         self.last_active_tab = 0
         self.delete_confirm_disabled = False
 
-        # Output target for soundboard playback (default: main mix)
-        self.output_target: str = "pulseforge_gaming"
+        # Output routing (SPEC §3.3). AUX is a 2-way XOR with Stream; Main mix
+        # is an independent add that only bites on the Stream target.
+        self.output_target: str = "pulseforge_stream"
+        self.main_mix: bool = True
+
+        # Root folder scanned by the sound browser (auto-created on read).
+        self.sound_folder: str = str(PUBLISH_DIR)
+
+        # Browser-preview children (separate from slot playback).
+        self._preview_procs: list = []
 
         # Channel recorders — always running
         self._recorders: dict[str, ChannelRecorder] = {}
+        # channel -> (source, channels) from the last start_all_recording(), so
+        # a capture-wing chip can start one channel on demand (SPEC §2.17).
+        self._recorder_sources: dict = {}
 
         # Current clip being edited
         self._current_clip: Optional[AudioClip] = None
 
         # Last synchronised multi-channel snapshot (capture_all → publish_mix)
         self._multi_clip: Optional[MultiChannelClip] = None
+
+        # Multi-channel mixer ceiling in dBFS (SPEC §2.26). Default −3 dB, the
+        # historical fixed MIX_HEADROOM value, so an untouched mix is bit-identical.
+        self.mix_ceiling_db: float = self.MIX_HEADROOM_DB
+
+        # Id of the session entry the loaded mix came from / was captured as
+        # ("" when the mix is a fresh capture or was discarded).
+        self._loaded_session_id: str = ""
+
+        # Session store (SPEC §2.13–2.15): last 10 clips, newest first, held
+        # OUTSIDE the sound folder in a private data dir so a privacy erase is
+        # complete. Redirect with $PULSEFORGE_CLIPS_DIR (tests / non-standard deploy).
+        self.session_store = session_store or ClipSessionStore()
 
         # Last published clip (for slot assignment flow)
         self._last_published_path: str = ""
@@ -454,6 +1081,28 @@ class SoundboardBackend:
             self.master_volume = float(data.get("master_volume", 1.0))
             self.master_volume = max(0.0, min(1.0, self.master_volume))
 
+            # Output model with legacy migration (SPEC §3.3): the shipped
+            # default was pulseforge_gaming, i.e. the old dual main+stream
+            # route. Mapping it to stream + main_mix=True keeps exactly the
+            # behaviour a working config already had. Unknown values fall
+            # back to stream so a hand-edited file can never break playback.
+            stored_target = str(data.get("output_target", "pulseforge_stream"))
+            if stored_target in ("pulseforge_gaming", "pulseforge_game",
+                                 "pulseforge_chat", "pulseforge_media"):
+                stored_target = "pulseforge_stream"
+                stored_main_mix = True
+            elif stored_target in (AUX_BUS, STREAM_SINK):
+                stored_main_mix = bool(data.get("main_mix", True))
+            else:
+                stored_target = "pulseforge_stream"
+                stored_main_mix = bool(data.get("main_mix", True))
+            self.output_target = stored_target
+            self.main_mix = bool(stored_main_mix)
+
+            stored_folder = data.get("sound_folder", "")
+            if isinstance(stored_folder, str) and stored_folder.strip():
+                self.sound_folder = str(Path(stored_folder).expanduser())
+
             pages: list[list[SoundSlot]] = []
             for page_data in data.get("pages", []):
                 slots = [SoundSlot() for _ in range(self.SLOTS_PER_TAB)]
@@ -493,6 +1142,9 @@ class SoundboardBackend:
             "tab_names": list(self.tab_names),
             "last_active_tab": self.last_active_tab,
             "master_volume": self.master_volume,
+            "output_target": self.output_target,
+            "main_mix": self.main_mix,
+            "sound_folder": self.sound_folder,
             "pages": [],
         }
         for page in self.pages:
@@ -591,8 +1243,53 @@ class SoundboardBackend:
         self._save_config()
         return final
 
+    def move_tab(self, from_index: int, to_index: int) -> bool:
+        """Reorder a page: move `from_index` to `to_index` (SPEC POPOUT §3.1).
+
+        `self.pages` and `self.tab_names` are INDEX-PARALLEL, so both arrays
+        move together — the whole slot-list object travels (insert/pop), which
+        is what keeps a page's clips bound to its name. Refuses an out-of-range
+        index (returns False, changing nothing); a no-op move (from == to)
+        returns True and touches nothing. If the moved page was the active one,
+        `last_active_tab` follows it to its new index; an active page sitting
+        between from and to shifts by one so the SAME page stays visible.
+
+        Reordering is ALWAYS allowed — MIN_TABS / MAX 16 constrain how many
+        pages exist, never their order. Persists with _save_config().
+        """
+        count = len(self.pages)
+        if not (0 <= from_index < count) or not (0 <= to_index < count):
+            return False
+        if from_index == to_index:
+            return True
+
+        # Repoint the active marker BEFORE the arrays shift, using the move
+        # semantics (not the resulting list) so the same page stays selected.
+        active = self.last_active_tab
+        if active == from_index:
+            active = to_index
+        elif from_index < active <= to_index:
+            active -= 1
+        elif to_index <= active < from_index:
+            active += 1
+
+        self.pages.insert(to_index, self.pages.pop(from_index))
+        self.tab_names.insert(to_index, self.tab_names.pop(from_index))
+        self.last_active_tab = active
+        self.current_page = active
+        self._save_config()
+        return True
+
     def get_tab_names(self) -> list:
         return list(self.tab_names)
+
+    def get_tab_clip_counts(self) -> list:
+        """Number of BOUND (set) slots per page, in tab order.
+
+        For a surface that LISTS every page (the pop-out's PAGES rail), so each
+        row can show its clip count without loading all 16 pages' slots.
+        """
+        return [sum(1 for slot in page if slot.file_path) for page in self.pages]
 
     def get_tab_count(self) -> int:
         return len(self.pages)
@@ -644,13 +1341,19 @@ class SoundboardBackend:
 
     # ─── Playback ───
 
-    _DUAL_OUTPUT_TARGETS = {"pulseforge_gaming"}
-
     def _get_playback_targets(self) -> list:
-        """Determine which PipeWire sinks to play to based on output_target."""
-        if self.output_target in self._DUAL_OUTPUT_TARGETS:
-            return ["pulseforge_gaming", "pulseforge_stream"]
-        return [self.output_target]
+        """Deduped sinks for the current output model (SPEC §2.18).
+
+        Aux is always audible in main through the permanent
+        pulseforge_aux.monitor → pulseforge_gaming loopback, so it is never
+        also sent to MAIN_MIX_SINK (that would double it).
+        """
+        if self.output_target == AUX_BUS:
+            return [AUX_BUS]
+        targets = [STREAM_SINK]
+        if self.main_mix:
+            targets.append(MAIN_MIX_SINK)
+        return targets
 
     def _reap(self):
         """Reap exited pw-play children so they don't linger as zombies.
@@ -670,7 +1373,9 @@ class SoundboardBackend:
                 except Exception:
                     pass
             self._clip_procs = [p for p in clip_procs if p.poll() is None]
-
+        preview_procs = getattr(self, "_preview_procs", None)
+        if preview_procs:
+            self._preview_procs = [p for p in preview_procs if p.poll() is None]
     def play_sound(self, page: int, index: int):
         """Play the sound assigned to a slot, routed to the output target(s)."""
         slot = self.get_slot(page, index)
@@ -727,6 +1432,9 @@ class SoundboardBackend:
                 if slot._procs:
                     self.stop_playback(page_idx, slot_idx)
                     stopped += 1
+        # A preview is a sound too: Stop all must silence it as well so the
+        # pushed playing state goes empty immediately.
+        self.stop_preview()
         self._reap()
         print(f"  Soundboard: stop-all — stopped {stopped} slot(s)")
         return stopped
@@ -741,6 +1449,9 @@ class SoundboardBackend:
         if not self.recording_enabled:
             print(f"  Soundboard: recording disabled, skipping")
             return
+        # Remember the source map so a capture-wing chip can start a single
+        # channel later without a second source registry (SPEC §2.17).
+        self._recorder_sources = dict(channel_monitor_map)
         import threading
         def _start_channel(ch, source_name, channels, delay):
             time.sleep(delay)
@@ -764,6 +1475,36 @@ class SoundboardBackend:
             self._recorders[channel].stop()
             print(f"  Soundboard: recording stopped for '{channel}'")
         self._recorders.clear()
+
+    def start_channel_recording(self, channel: str) -> bool:
+        """Start recording ONE channel (capture-wing chip on, SPEC §2.17).
+
+        The capture-wing chips control which channels are being captured. The
+        recorder is created from the already-registered source map so the chip
+        path and the startup path build identical recorders. Returns True when
+        the channel is recording afterwards (already-recording counts as True).
+        """
+        if self.is_channel_recording(channel):
+            return True
+        mapping = getattr(self, "_recorder_sources", None) or {}
+        if channel not in mapping:
+            print(f"  Soundboard: no source known for channel '{channel}'")
+            return False
+        source_name, channels = mapping[channel]
+        recorder = ChannelRecorder(channel, source_name, channels)
+        recorder.start()
+        self._recorders[channel] = recorder
+        print(f"  Soundboard: recording started for '{channel}' ({channels}ch)")
+        return recorder.is_running
+
+    def stop_channel_recording(self, channel: str) -> bool:
+        """Stop recording ONE channel (capture-wing chip off, SPEC §2.17)."""
+        recorder = self._recorders.pop(channel, None)
+        if recorder is None:
+            return False
+        recorder.stop()
+        print(f"  Soundboard: recording stopped for '{channel}'")
+        return True
 
     def get_recording_channels(self) -> list:
         """Return list of currently recording channel names."""
@@ -808,7 +1549,15 @@ class SoundboardBackend:
     # two perfectly correlated channels hit it exactly, and a fixed −3 dB keeps
     # that worst case in range. The final clamp is a safety net for pathological
     # sums, not the primary level control.
+    #
+    # SPEC §2.26 gives this same −3 dB a real, adjustable meaning as the mix
+    # CEILING (the editor's Limiter slider). The Limiter control posts
+    # ``ceiling`` to mix/trim, so it must no longer wipe the trim window
+    # (defect 26) and the meter now reports both the pre-ceiling mix peak (the
+    # level normalize_mix targets) and the ceilinged output peak (what the
+    # exported file will actually carry).
     MIX_HEADROOM = 0.7071067811865476
+    MIX_HEADROOM_DB = -3.0
 
     def capture_all(self) -> Optional[MultiChannelClip]:
         """Freeze a synchronised snapshot of ALL recording channels at one instant.
@@ -855,6 +1604,9 @@ class SoundboardBackend:
         self._multi_clip = clip
         print(f"  Soundboard: captured multi-channel snapshot "
               f"({len(buffers)} channels, {clip.duration:.1f}s)")
+        # Remember the capture (SPEC §2.13–2.15). Written whole, once, on
+        # capture — never incrementally (no streaming recorder, §2.4).
+        self._remember_capture(clip)
         return clip
 
     def get_multi_clip(self) -> Optional[MultiChannelClip]:
@@ -862,8 +1614,14 @@ class SoundboardBackend:
         return self._multi_clip
 
     def clear_multi_clip(self):
-        """Discard the current multi-channel snapshot."""
+        """Discard the current multi-channel snapshot (SPEC §2.27).
+
+        Stops the mix preview too so "Discard" cannot leave audio playing, and
+        drops the loaded-session id (the on-disk bundle is the store's job, not
+        this method's)."""
+        self.stop_clip_preview()
         self._multi_clip = None
+        self._loaded_session_id = ""
 
     def set_multi_clip_trim(self, trim_start: float, trim_end: float):
         """Set the shared trim region on the multi-channel snapshot (seconds)."""
@@ -880,6 +1638,204 @@ class SoundboardBackend:
             return
         clip.gain = max(0.0, min(2.0, float(gain)))
 
+    def set_multi_clip_channel_level(self, channel: str, level: float):
+        """Set one channel's mix level (0.0–2.0) on the multi-channel snapshot.
+
+        Unknown channels are ignored so a stale wire key cannot invent a stem.
+        """
+        clip = self._multi_clip
+        if not clip or channel not in clip.buffers:
+            return
+        clip.set_level(channel, level)
+
+    def set_multi_clip_channel_excluded(self, channel: str, excluded: bool):
+        """Include/exclude one channel of the mix (SPEC §2.6)."""
+        clip = self._multi_clip
+        if not clip or channel not in clip.buffers:
+            return
+        clip.set_excluded(channel, excluded)
+
+    def set_multi_clip_channel_soloed(self, channel: str, soloed: bool):
+        """Solo one channel of the mix — any solo hides the rest (SPEC §9)."""
+        clip = self._multi_clip
+        if not clip or channel not in clip.buffers:
+            return
+        clip.set_soloed(channel, soloed)
+
+    def set_multi_clip_channel_trim(self, channel: str, start: float, end: float):
+        """Set a per-channel trim on the mix (SPEC §3.2 `clip/trim?channel=`)."""
+        clip = self._multi_clip
+        if not clip or channel not in clip.buffers:
+            return
+        clip.set_channel_trim(channel, start, end)
+
+    def normalize_mix(self) -> float:
+        """Set the MIX gain so the trimmed mix peak lands at −1 dBFS.
+
+        Mirrors normalize_clip() for the MultiChannelClip (SPEC §3.3): measures
+        the trimmed peak with the mix AT UNITY GAIN, then sets
+        ``gain = 10**(-1/20) / peak`` clamped to 0.0–2.0 and returns the applied
+        gain. Works in both directions (boosts quiet mixes, quietens hot ones).
+        No-op returning the current gain when there is no snapshot or the
+        trimmed peak is 0.
+        """
+        clip = self._multi_clip
+        if not clip:
+            return 1.0
+        # Peak measured at unity gain and BEFORE the ceiling safety margin,
+        # exactly like normalize_clip() measures its trimmed samples raw.
+        base_peak = self._mix_peak(clip, 1.0, with_ceiling=False)
+        if base_peak <= 0.0:
+            return float(clip.gain)
+        target = 10.0 ** (-1.0 / 20.0)  # −1 dBFS ≈ 0.8913
+        gain = target / base_peak
+        clip.gain = max(0.0, min(2.0, gain))
+        return clip.gain
+
+    def _cdbfs_factor(self) -> float:
+        """Amplitude factor of the optional mix ceiling (−3 dB default, §2.26).
+
+        ``self.mix_ceiling_db`` is the SAME level publish_mix() folds into the
+        mix as a limiter/ceiling: the meter ``get_waveform`` reports and the
+        ``./ceiling`` preview endpoint both agree with the exported file, so the
+        gain slider can be reasoned about against what will actually be written.
+        """
+        try:
+            db = float(getattr(self, "mix_ceiling_db", -3.0))
+        except (TypeError, ValueError):
+            db = -3.0
+        return float(10.0 ** (db / 20.0))
+
+    def _mix_sum(self, clip: "MultiChannelClip", names: list, gain: float,
+                 with_ceiling: bool = True) -> Optional[np.ndarray]:
+        """Unclamped sample-wise sum of the selected channels' trim windows.
+
+        One place owns the "what is the mix" arithmetic so the rendered mix
+        (mix_channels), the meter (get_multi_clip_state) and normalize_mix()
+        can never disagree: per-channel trim window, per-channel level, the mix
+        gain and (optionally) the ceiling factor. Channels with differing
+        per-channel trims are summed into the mean window, matching the render.
+        Returns float32 (N, 2), or None when nothing contributes.
+        """
+        if clip is None or not names:
+            return None
+        g = float(gain)
+        if with_ceiling:
+            g *= self._cdbfs_factor()
+        segments: list = []
+        for name in names:
+            start_s, end_s = clip.channel_trim(name)
+            start = max(0, min(int(start_s * clip.sample_rate), clip.frame_count))
+            end = max(start, min(int(end_s * clip.sample_rate), clip.frame_count))
+            if end <= start:
+                continue
+            segment = self._as_stereo(clip.buffers[name][start:end], CHANNELS)
+            segments.append(segment.astype(np.float32, copy=False)
+                            * (clip.level_of(name) * g))
+        if not segments:
+            return None
+        lengths = {len(s) for s in segments}
+        if len(lengths) == 1:
+            total = np.zeros((len(segments[0]), CHANNELS), dtype=np.float32)
+        else:
+            frames = max(1, min(int(round(sum(len(s) for s in segments) / len(segments))),
+                                max(lengths)))
+            total = np.zeros((frames, CHANNELS), dtype=np.float32)
+        for segment in segments:
+            usable = min(len(total), len(segment))
+            if usable > 0:
+                total[:usable] += segment[:usable]
+        return total
+
+    def _mix_peak(self, clip: "MultiChannelClip", gain: float = None,
+                  with_ceiling: bool = True) -> float:
+        """Peak of the trimmed MIX at a given gain, without clamping.
+
+        The mix is the SUM of its channels, so this peaks the summed buffer —
+        exactly what normalize_clip() does for its single trimmed clip.
+        ``gain=None`` uses the clip's current gain. Reads channel level/exclude/
+        solo and per-channel trims, all defaulting to the old behaviour.
+        ``with_ceiling=False`` leaves out the ceiling safety margin, which is
+        the level ``normalize_mix()`` targets (mirroring normalize_clip(),
+        which measures its trimmed samples raw); the default includes it, which
+        is what the exported file actually carries.
+        """
+        if clip is None:
+            return 0.0
+        names = [c for c in clip.active_channels() if c in clip.buffers]
+        total = self._mix_sum(clip, names,
+                              float(clip.gain if gain is None else gain),
+                              with_ceiling=with_ceiling)
+        if total is None or total.size == 0:
+            return 0.0
+        return float(np.max(np.abs(total)))
+
+    @staticmethod
+    def _db(peak: float) -> float:
+        """dBFS of a linear peak, with the guarded −inf the clip meter uses."""
+        return 20.0 * float(np.log10(peak)) if peak > 0.0 else -999.0
+
+    def get_multi_clip_state(self) -> dict:
+        """Gain/peak/clipping info for the mix (mirrors get_clip_clip_state).
+
+        ``peak`` is the gained trimmed mix peak BEFORE the ceiling margin — the
+        level ``normalize_mix()`` drives to −1 dBFS. ``output_peak`` is the same
+        mix with the ceiling applied, i.e. what the exported file carries. The
+        clipping lamp follows the output, so it lights only when the file really
+        would clip (SPEC §9).
+        """
+        clip = self._multi_clip
+        if not clip:
+            return {"gain": 1.0, "peak": 0.0, "peak_db": -999.0,
+                    "output_peak": 0.0, "output_peak_db": -999.0,
+                    "clipping": False}
+        peak = self._mix_peak(clip, with_ceiling=False)
+        output_peak = self._mix_peak(clip, with_ceiling=True)
+        return {
+            "gain": float(clip.gain),
+            "peak": peak,
+            "peak_db": self._db(peak),
+            "output_peak": output_peak,
+            "output_peak_db": self._db(output_peak),
+            "clipping": output_peak > 1.0,
+        }
+
+    def get_multi_clip_channel_state(self) -> list:
+        """Per-channel mix state for the rack: level/exclude/solo/trim/peak.
+
+        The rack reads one list instead of one call per channel.
+        """
+        clip = self._multi_clip
+        if not clip:
+            return []
+        # Per-channel peaks are reported pre-ceiling, like the mix meter.
+        g = float(clip.gain)
+        solos = [c for c in clip.channel_list() if clip.is_soloed(c)]
+        rows: list = []
+        for name in clip.channel_list():
+            start_s, end_s = clip.channel_trim(name)
+            start = max(0, min(int(start_s * clip.sample_rate), clip.frame_count))
+            end = max(start, min(int(end_s * clip.sample_rate), clip.frame_count))
+            peak = 0.0
+            if end > start:
+                segment = np.asarray(clip.buffers[name][start:end], dtype=np.float32)
+                if segment.size:
+                    peak = float(np.max(np.abs(segment))) * clip.level_of(name) * g
+            rows.append({
+                "channel": name,
+                "level": clip.level_of(name),
+                "excluded": clip.is_excluded(name),
+                "soloed": clip.is_soloed(name),
+                "in_mix": name in clip.active_channels(),
+                "muted_by_solo": bool(solos) and name not in solos,
+                "trim_start": start_s,
+                "trim_end": end_s,
+                "peak": peak,
+                "peak_db": self._db(peak),
+                "clipping": peak > 1.0,
+            })
+        return rows
+
     def get_multi_clip_info(self) -> dict:
         """Return info about the multi-channel snapshot for the UI."""
         clip = self._multi_clip
@@ -889,7 +1845,21 @@ class SoundboardBackend:
                 "duration": 0.0, "sample_rate": SAMPLE_RATE,
                 "trim_start": 0.0, "trim_end": 0.0,
                 "trimmed_duration": 0.0, "gain": 1.0,
+                # Same additive keys as the loaded branch so a route can read
+                # any of them without a KeyError on the empty state.
+                "peak": 0.0, "peak_db": -999.0,
+                "output_peak": 0.0, "output_peak_db": -999.0,
+                "clipping": False,
+                "ceiling_db": float(getattr(self, "mix_ceiling_db", -3.0)),
+                "session_id": self._loaded_session_id,
+                "name": self._loaded_session_name(),
+                "edited": False,
+                # Per-channel mix state (§2.6): so the editor's rack shows the
+                # REAL levels/exclude/solo of the loaded clip, not the resting
+                # markup. Empty dicts on the empty state.
+                "levels": {}, "excluded": {}, "soloed": {},
             }
+        state = self.get_multi_clip_state()
         return {
             "available": True,
             "channels": clip.channel_list(),
@@ -900,7 +1870,248 @@ class SoundboardBackend:
             "trim_end": clip.trim_end,
             "trimmed_duration": clip.trimmed_duration,
             "gain": float(clip.gain),
+            # Additive (SPEC §6.5 / §9): the clipping lamp + the applied ceiling
+            # and the memory id this mix was loaded from (or captured as).
+            "peak": state["peak"],
+            "peak_db": state["peak_db"],
+            "output_peak": state["output_peak"],
+            "output_peak_db": state["output_peak_db"],
+            "clipping": state["clipping"],
+            "ceiling_db": float(getattr(self, "mix_ceiling_db", -3.0)),
+            "session_id": self._loaded_session_id,
+            "name": self._loaded_session_name(),
+            "edited": clip.is_edited(),
+            # Per-channel mix state (§2.6) — the rack hydrates from these so the
+            # sliders/IN/S reflect the loaded clip instead of the resting markup.
+            "levels": {c: clip.level_of(c) for c in clip.channel_list()},
+            "excluded": {c: clip.is_excluded(c) for c in clip.channel_list()},
+            "soloed": {c: clip.is_soloed(c) for c in clip.channel_list()},
         }
+
+    # ─── Session store (SPEC §2.13–2.15 / §3.3) ───
+
+    def _loaded_session_name(self) -> str:
+        """Display name of the memory entry the editor currently holds.
+
+        Surfaced on `mix/info` so a surface that hydrates (or re-reads on an
+        `editor` nudge) paints the REAL clip name instead of the generic
+        "Capture mix" placeholder. Best-effort: an unknown id / a store miss
+        yields "" (the editor then keeps its placeholder).
+        """
+        sid = str(getattr(self, "_loaded_session_id", "") or "")
+        if not sid:
+            return ""
+        try:
+            entry = self.session_store.load_session(sid)
+            if isinstance(entry, dict):
+                return str(entry.get("name", "") or "")
+        except Exception:
+            pass
+        return ""
+
+    def _remember_capture(self, clip: "MultiChannelClip"):
+        """Store a fresh capture as a PF multichannel session (best effort).
+
+        Called once, on capture — never incrementally (no streaming recorder,
+        §2.4). A store failure must never break a capture, so any error is
+        reported and swallowed.
+        """
+        try:
+            entry = self.session_store.save_pf_multichannel(clip)
+            if entry:
+                self._loaded_session_id = entry["id"]
+        except Exception as e:
+            print(f"  Soundboard: session store — capture not remembered: {e}")
+
+    def get_recorders(self) -> dict:
+        """Live ChannelRecorder map (channel -> recorder) for channel discovery."""
+        return dict(self._recorders)
+
+    def list_sessions(self, limit: int = SESSION_KEEP) -> list:
+        """Newest-first session entries (SPEC §3.2 GET /clip/sessions)."""
+        return self.session_store.list_sessions(limit)
+
+    def load_session(self, session_id: str) -> Optional[dict]:
+        """Read one session entry (SPEC §3.2 POST /clip/load).
+
+        Pure read, so E2 is free to compose the editor shape the route returns
+        from it (mix/info-like for PF, clip/info-like for user). Returns None
+        for an unknown id (the route answers `available: false`).
+        """
+        return self.session_store.load_session(session_id)
+
+    def load_session_stems(self, session_id: str) -> Optional[dict]:
+        """Read a PF entry's stems back as {channel: float32 array}."""
+        entry = self.session_store.load_session(session_id)
+        if not entry or entry.get("kind") != ClipSessionStore.PF_MULTICHANNEL:
+            return None
+        return self.session_store.load_stems(entry)
+
+    def restore_session(self, session_id: str, make_editable: bool = True) -> Optional[dict]:
+        """Load a PF session into the editor and make it re-mixable (SPEC §1).
+
+        Rebuilds the MultiChannelClip from the stored stems, re-applies the
+        saved trim/gain/level/exclude/solo state, and (by default) makes it
+        ``self._multi_clip`` so the mixer rack is SHOWN for a PF session and
+        every mix route acts on it. Returns the public entry with an extra
+        ``available`` flag (False when the stems could not be read), or None for
+        an unknown id. A ``user_single`` entry is NOT loaded here — that path is
+        a single-channel file and belongs to ``load_sound_file``.
+        """
+        entry = self.session_store.load_session(session_id)
+        if not entry:
+            return None
+        if entry.get("kind") != ClipSessionStore.PF_MULTICHANNEL:
+            return entry
+
+        stems = self.session_store.load_stems(entry)
+        if not stems:
+            entry["available"] = False
+            return entry
+
+        frames = min(len(v) for v in stems.values())
+        buffers = {ch: arr[-frames:] for ch, arr in stems.items()}
+        clip = MultiChannelClip(
+            buffers=buffers,
+            start_time=0.0,
+            duration=frames / float(entry.get("sample_rate", SAMPLE_RATE) or SAMPLE_RATE),
+            sample_rate=int(entry.get("sample_rate", SAMPLE_RATE) or SAMPLE_RATE),
+        )
+        clip.trim_start = float(entry.get("trim_start", 0.0) or 0.0)
+        clip.trim_end = float(entry.get("trim_end", clip.duration) or clip.duration)
+        clip.gain = max(0.0, min(2.0, float(entry.get("gain", 1.0) or 1.0)))
+        for name, level in (entry.get("levels") or {}).items():
+            clip.set_level(name, level)
+        for name, excluded in (entry.get("excluded") or {}).items():
+            clip.set_excluded(name, bool(excluded))
+        for name, soloed in (entry.get("soloed") or {}).items():
+            clip.set_soloed(name, bool(soloed))
+        for name, window in (entry.get("channel_trims") or {}).items():
+            try:
+                clip.set_channel_trim(name, window[0], window[1])
+            except (TypeError, ValueError, IndexError):
+                pass
+
+        if make_editable:
+            self._multi_clip = clip
+            self._loaded_session_id = str(entry.get("id", ""))
+        entry["available"] = True
+        entry["buffer_channels"] = clip.channel_list()
+        return entry
+
+    def open_session(self, session_id: str) -> Optional[dict]:
+        """Open a memory entry into the editor (SPEC §3.2 POST /clip/load).
+
+        For a PF multichannel entry this restores the re-mixable mix (rack
+        SHOWN). For a user_single entry there is no mix: the user's own file is
+        decoded into the single-clip editor with ``load_sound_file`` (rack
+        HIDDEN), and the stored edit state (trim/gain) is re-applied — the file
+        itself is never modified. Returns a single dict describing what happened,
+        or None for an unknown id.
+        """
+        entry = self.session_store.load_session(session_id)
+        if not entry:
+            return None
+        if entry.get("kind") == ClipSessionStore.PF_MULTICHANNEL:
+            return self.restore_session(session_id)
+
+        result = self.load_session(session_id)
+        source = entry.get("source_path", "")
+        loaded = bool(source) and self.load_sound_file(source)
+        if loaded:
+            clip = self.get_current_clip()
+            if clip is not None:
+                # Re-apply the saved edit state without touching the file.
+                self.clear_multi_clip()
+                self._loaded_session_id = str(entry.get("id", ""))
+                end = float(entry.get("trim_end", 0.0) or 0.0) or clip.duration
+                self.set_clip_trim(float(entry.get("trim_start", 0.0) or 0.0), end)
+                self.set_clip_gain(float(entry.get("gain", 1.0) or 1.0))
+        if result is not None:
+            result["available"] = loaded
+            result["loaded"] = loaded
+            if not loaded:
+                result["missing"] = True
+        return result
+
+    def forget_session(self, session_id: str) -> dict:
+        """Erase one memory entry (SPEC §3.2 POST /clip/forget; §2.14).
+
+        Removes the bundle from disk (PF stems included) and clears the loaded
+        session id when it pointed at this entry.
+        """
+        removed = self.session_store.forget_session(session_id)
+        if removed and self._loaded_session_id == str(session_id):
+            self._loaded_session_id = ""
+        return {"status": "ok", "removed": removed}
+
+    def rename_session(self, session_id: str, name: str) -> dict:
+        """Rename one memory entry (SPEC §9; route POST /api/clip/rename).
+
+        The store is the only writer of the private clips dir, so the rename
+        goes through ClipSessionStore.rename_session() and the applied name is
+        echoed back so the caller can re-fetch list() and prove persistence.
+        A store refusal — unknown/invalid id, or a blank name — answers
+        ``status: error`` with ``renamed: false`` rather than a false ok.
+        """
+        applied = str(name or "").strip()
+        if not self.session_store.rename_session(session_id, applied):
+            return {"status": "error", "name": "", "renamed": False,
+                    "message": "unknown session id or blank name"}
+        return {"status": "ok", "name": applied, "renamed": True}
+
+    def save_session(self, kind: str, name: str = "", *,
+                     clip: "MultiChannelClip" = None,
+                     source_path: str = "") -> Optional[dict]:
+        """Save one memory entry by kind (SPEC §3.3).
+
+        kind="pf_multichannel" (default: the loaded mix) stores the capture's
+        stems + manifest; kind="user_single" stores a path reference + sidecar
+        (the user's audio file is never rewritten). Returns the entry (with its
+        stable ``id``), or None when there is nothing to save.
+        """
+        if kind == ClipSessionStore.PF_MULTICHANNEL:
+            return self.session_store.save_pf_multichannel(clip or self._multi_clip, name)
+        if kind == ClipSessionStore.USER_SINGLE:
+            source = source_path or self.get_current_source()
+            clip_cur = self.get_current_clip()
+            duration = clip_cur.duration if (clip_cur and source == self.get_current_source()) else 0.0
+            return self.session_store.save_user_single(
+                source, name,
+                duration=duration,
+                trim_start=clip_cur.trim_start if duration else 0.0,
+                trim_end=clip_cur.trim_end if duration else None,
+                gain=clip_cur.gain if duration else 1.0,
+            )
+        print(f"  Soundboard: save_session — unknown kind '{kind}'")
+        return None
+
+    def set_mix_ceiling(self, ceiling_db: float):
+        """Set the mix ceiling in dBFS (the editor's Limiter slider, SPEC §2.26).
+
+        Clamped to a sane window; the default −3 dB reproduces the historical
+        fixed headroom exactly. Returns the applied value.
+        """
+        try:
+            value = float(ceiling_db)
+        except (TypeError, ValueError):
+            return float(self.mix_ceiling_db)
+        self.mix_ceiling_db = max(-24.0, min(0.0, value))
+        return float(self.mix_ceiling_db)
+
+    def get_mix_ceiling(self) -> float:
+        """Return the mix ceiling in dBFS (default −3 dB, SPEC §2.26)."""
+        return float(getattr(self, "mix_ceiling_db", self.MIX_HEADROOM_DB))
+
+    def get_clip_ceiling(self) -> float:
+        """Clipping ceiling in dBFS (−1 dBFS) for a SINGLE clip.
+
+        The single-clip path has no adjustable limiter (that is a mix-only
+        control, SPEC §2.26), so this is the fixed target the normalize clip
+        branch drives to. Exposed so `edit/state` can report an applied
+        `ceiling_db` for a clip subject without inventing a mix value.
+        """
+        return -1.0
 
     @staticmethod
     def _as_stereo(segment: np.ndarray, channels: int) -> np.ndarray:
@@ -916,26 +2127,21 @@ class SoundboardBackend:
     def mix_channels(self, channels: list = None) -> Optional[np.ndarray]:
         """Sum selected channels of the last capture_all() into one stereo array.
 
-        Strategy: plain sample-wise sum of the trimmed regions, scaled by
-        MIX_HEADROOM (−3 dB) and then the mix gain, hard-clamped to ±1.0.
+        Strategy: per-channel sample-wise sum over each channel's trim window,
+        scaled by that channel's level, the mix gain and the ceiling factor
+        (−3 dB by default), then hard-clamped to ±1.0. Exclude/solo are honoured
+        only when the caller does not pass an explicit channel list (a caller
+        that names its channels has already made the selection).
         Returns float32 (N, 2), or None when there is no usable snapshot.
         """
         clip = self._multi_clip
         if clip is None:
             return None
-        names = [c for c in (channels or clip.channel_list()) if c in clip.buffers]
-        if not names:
-            return None
-        start, end = clip.trimmed_frames
-        if end <= start:
+        names = [c for c in (channels or clip.active_channels()) if c in clip.buffers]
+        out = self._mix_sum(clip, names, clip.gain, with_ceiling=True)
+        if out is None:
             return None
 
-        out = np.zeros((end - start, CHANNELS), dtype=np.float32)
-        for name in names:
-            segment = self._as_stereo(clip.buffers[name][start:end], CHANNELS)
-            out += segment.astype(np.float32, copy=False)
-
-        out *= self.MIX_HEADROOM * float(clip.gain)
         clipped = int(np.count_nonzero(np.abs(out) > 1.0))
         if clipped:
             print(f"  Soundboard: mix clamped {clipped} sample(s) at full scale")
@@ -1004,11 +2210,12 @@ class SoundboardBackend:
             print("  Soundboard: publish_mix — empty mix window")
             return None
 
-        PUBLISH_DIR.mkdir(parents=True, exist_ok=True)
         base = self._sanitize_name(name) if (name and name.strip()) \
             else self._auto_mix_base_name(names)
         ext = "wav"
-        out_path = PUBLISH_DIR / f"{base}.{ext}"
+        folder = self._publish_dir()
+        folder.mkdir(parents=True, exist_ok=True)
+        out_path = folder / f"{base}.{ext}"
 
         if out_path.exists() and not overwrite:
             suggestion_stem = self._unique_name(base, ext)
@@ -1018,7 +2225,7 @@ class SoundboardBackend:
                 "exists": True,
                 "suggestion": f"{suggestion_stem}.{ext}",
                 "suggestion_stem": suggestion_stem,
-                "dir": str(PUBLISH_DIR),
+                "dir": str(folder),
             }
             print(f"  Soundboard: mix publish blocked — '{out_path.name}' already "
                   f"exists (suggest '{suggestion_stem}.{ext}')")
@@ -1034,7 +2241,19 @@ class SoundboardBackend:
         return str(out_path)
 
     def get_clip_waveform(self, num_peaks: int = 200) -> list:
-        """Return waveform peaks for the current clip."""
+        """Return waveform peaks for whatever the editor is SHOWING.
+
+        The editor shows EITHER a loaded multi-channel mix OR a single clip. The
+        old body always read the single clip, so once a mix was loaded (capture
+        or a Memory entry) this returned `[]` and the editor fell back to the
+        static markup bars — the reported "placeholder waveforms". Prefer the mix
+        when one is available; fall back to the single clip.
+        """
+        multi = self._multi_clip
+        if multi is not None and multi.frame_count > 0:
+            peaks = self._mix_waveform(multi, num_peaks)
+            if peaks:
+                return peaks
         clip = self.get_current_clip()
         if not clip:
             return []
@@ -1048,6 +2267,121 @@ class SoundboardBackend:
                 rms = float(np.sqrt(np.mean(block**2)))
                 peaks.append({"peak": peak, "rms": rms})
         return peaks
+
+    def get_clip_waveform_scoped(self, num_peaks: int = 200) -> list:
+        """Waveform peaks for the SINGLE current clip, over its TRIM window.
+
+        Subject-scoped sibling of get_clip_waveform() (P5): the old body is
+        mix-first and reads the clip's WHOLE buffer, so a single-clip load
+        returned the mix when one was loaded and raw (un-normalised) peaks
+        otherwise — a quiet MP3 read as a flat line. This always reads the
+        single clip, measures only the trimmed region, and normalises to the
+        window's own max (Q6: window-max basis) so the shape is visible at any
+        level. The UI carries the gain separately, exactly like _mix_waveform().
+        """
+        clip = self.get_current_clip()
+        if not clip:
+            return []
+        trimmed = clip.trimmed_samples
+        if trimmed.size == 0:
+            return []
+        mono = trimmed.mean(axis=1) if trimmed.ndim == 2 else trimmed
+        n = len(mono)
+        if n == 0:
+            return []
+        chunk = max(1, n // num_peaks)
+        nblocks = n // chunk
+        if nblocks < 1:
+            return []
+        blocks = mono[:nblocks * chunk].reshape(nblocks, chunk)
+        peaks_abs = np.abs(blocks).max(axis=1)
+        rms = np.sqrt(np.mean(blocks.astype(np.float64) ** 2, axis=1))
+        top = float(peaks_abs.max()) if peaks_abs.size else 0.0
+        scale = (1.0 / top) if top > 0.0 else 1.0
+        return [{"peak": float(peaks_abs[i]) * scale, "rms": float(rms[i]) * scale}
+                for i in range(nblocks)]
+
+    def _mix_waveform(self, clip: "MultiChannelClip", num_peaks: int = 200) -> list:
+        """Peaks for the SUMMED mix over the shared trim window.
+
+        Uses the same `_mix_sum` arithmetic as the render/meter/normalize so the
+        drawn shape matches the exported file. Normalised to the window's own
+        max so a quiet capture still shows its shape (the UI labels the gain
+        separately; a raw 0.15 peak would otherwise read as a flat line).
+        """
+        names = [c for c in clip.active_channels() if c in clip.buffers]
+        mix = self._mix_sum(clip, names, clip.gain, with_ceiling=True)
+        if mix is None or len(mix) == 0:
+            return []
+        mono = mix.mean(axis=1) if mix.ndim == 2 else mix
+        n = len(mono)
+        if n == 0:
+            return []
+        chunk = max(1, n // num_peaks)
+        nblocks = n // chunk
+        if nblocks < 1:
+            return []
+        trimmed = mono[:nblocks * chunk].reshape(nblocks, chunk)
+        peaks_abs = np.abs(trimmed).max(axis=1)
+        rms = np.sqrt(np.mean(trimmed.astype(np.float64) ** 2, axis=1))
+        top = float(peaks_abs.max()) if peaks_abs.size else 0.0
+        scale = (1.0 / top) if top > 0.0 else 1.0
+        return [{"peak": float(peaks_abs[i]) * scale, "rms": float(rms[i]) * scale}
+                for i in range(nblocks)]
+
+    def get_clip_channel_waveforms(self, num_peaks: int = 160) -> dict:
+        """Per-channel peaks for the editor's rack rows.
+
+        The rack shows ONE waveform PER channel, so the rows must NOT all reuse
+        the summed mix shape (the reported "every waveform shows the same thing,
+        even though the rest should be silent"). Each channel's own buffer is
+        measured over its trim window and scaled by its own level; the values are
+        normalised to a SHARED maximum so a quiet channel reads visibly QUIETER
+        than a loud one (per-channel normalisation would hide the difference).
+        Returns {channel: [{peak,rms}, ...]}; empty when no mix is loaded.
+        """
+        clip = self._multi_clip
+        if clip is None or clip.frame_count == 0:
+            return {}
+        out: dict = {}
+        shared_top = 0.0
+        for name in clip.channel_list():
+            start_s, end_s = clip.channel_trim(name)
+            start = max(0, min(int(start_s * clip.sample_rate), clip.frame_count))
+            end = max(start, min(int(end_s * clip.sample_rate), clip.frame_count))
+            if end <= start:
+                out[name] = []
+                continue
+            seg = clip.buffers[name][start:end]
+            seg = self._as_stereo(seg, CHANNELS) if seg.ndim == 1 else seg
+            mono = seg.mean(axis=1) if seg.ndim == 2 else seg
+            n = len(mono)
+            chunk = max(1, n // num_peaks)
+            nblocks = n // chunk
+            if nblocks < 1:
+                out[name] = []
+                continue
+            trimmed = mono[:nblocks * chunk].reshape(nblocks, chunk)
+            peaks_abs = np.abs(trimmed).max(axis=1)
+            rms = np.sqrt(np.mean(trimmed.astype(np.float64) ** 2, axis=1))
+            try:
+                level = float(clip.level_of(name))
+            except Exception:
+                level = 1.0
+            peaks_abs = peaks_abs * level
+            rms = rms * level
+            top = float(peaks_abs.max()) if peaks_abs.size else 0.0
+            if top > shared_top:
+                shared_top = top
+            out[name] = [{"peak": float(peaks_abs[i]), "rms": float(rms[i])}
+                         for i in range(nblocks)]
+        if shared_top > 0.0:
+            scale = 1.0 / shared_top
+            for name, peaks in out.items():
+                for p in peaks:
+                    p["peak"] *= scale
+                    p["rms"] *= scale
+        return out
 
     def set_clip_trim(self, trim_start: float, trim_end: float):
         """Set the trim region on the current clip (seconds)."""
@@ -1121,14 +2455,36 @@ class SoundboardBackend:
         """Return the master soundboard volume (0.0–1.0)."""
         return float(self.master_volume)
 
+    def _clip_identity(self, clip) -> str:
+        """Stable subject id for a single clip (additive to `clip/info`).
+
+        `clip/info` previously carried NO id, so the client's clip-subject doc
+        posted `subject.id: ""` on the second write — which defeated the P3
+        cross-subject isolation. Preference: the loaded session id, else the
+        source file path, else the clip's channel. Callers that ignore the key
+        keep working unchanged.
+        """
+        sid = str(getattr(self, "_loaded_session_id", "") or "")
+        if sid:
+            return sid
+        src = str(getattr(clip, "source_path", "") or "")
+        if src:
+            return src
+        return str(getattr(clip, "channel", "") or "")
+
     def get_clip_info(self) -> dict:
-        """Return info about the current clip for QML."""
+        """Return info about the current clip for QML.
+
+        Carries an additive `id` (see `_clip_identity`) so the P3 subject doc
+        keeps a non-empty id for a loaded clip.
+        """
         clip = self.get_current_clip()
         if not clip:
             return {
                 "available": False, "duration": 0, "channel": "",
                 "trim_start": 0, "trim_end": 0, "gain": 1.0,
                 "peak": 0.0, "clipping": False, "peak_db": -999.0,
+                "id": "",
             }
         state = self.get_clip_clip_state()
         return {
@@ -1142,6 +2498,7 @@ class SoundboardBackend:
             "peak": state["peak"],
             "clipping": state["clipping"],
             "peak_db": state["peak_db"],
+            "id": self._clip_identity(clip),
         }
 
     def _export_clip_wav(self, clip: AudioClip, output_path: str) -> bool:
@@ -1164,15 +2521,54 @@ class SoundboardBackend:
             print(f"  Soundboard: WAV export error: {e}")
             return False
 
-    def play_clip_preview(self) -> bool:
-        """Play the current trimmed clip via a temp WAV + pw-play."""
-        clip = self.get_current_clip()
-        if not clip:
-            return False
+    def play_clip_preview(self, offset: float = 0.0) -> bool:
+        """Play the current trimmed clip via a temp WAV + pw-play.
+
+        Mix-aware: the editor shows EITHER a multi-channel mix OR a single clip.
+        The old body always read `get_current_clip()`, so Preview played NOTHING
+        once a mix was loaded (the reported "preview is non functional"). Prefer
+        the loaded mix; fall back to the single clip.
+
+        ``offset`` (seconds, from the clip's own start) drops that much audio
+        from the front so Preview resumes from the seek position.
+        """
         self.stop_clip_preview()
         tmp_path = str(self._config_dir / "_preview.wav")
-        if not self._export_clip_wav(clip, tmp_path):
-            return False
+        multi = self._multi_clip
+        rendered = False
+        off = max(0.0, float(offset or 0.0))
+        if multi is not None and multi.frame_count > 0:
+            # mix_channels() ALREADY returns the TRIMMED window (its _mix_sum
+            # sums each channel's trim window). Do NOT slice it again by
+            # trimmed_frames — that indexes a trimmed-length buffer with
+            # full-clip sample indices, so any trim with start > 0 produced an
+            # empty (or wrong) segment and Preview rendered nothing (the
+            # reported "clip fails to play after the handles are moved").
+            seg = self.mix_channels(None)
+            if seg is not None and len(seg) > 0:
+                if off > 0.0:
+                    skip = min(int(off * multi.sample_rate), max(0, len(seg) - 1))
+                    seg = seg[skip:]
+                if len(seg) > 0:
+                    rendered = self._export_mix_wav(seg, tmp_path, multi.sample_rate)
+        if not rendered:
+            clip = self.get_current_clip()
+            if not clip:
+                return False
+            export_clip = clip
+            if off > 0.0:
+                # Drop `off` seconds from the trim start for the single-clip path.
+                try:
+                    samples = clip.trimmed_samples
+                    skip = min(int(off * clip.sample_rate), max(0, len(samples) - 1))
+                    if skip > 0 and len(samples) - skip > 0:
+                        import copy as _copy
+                        export_clip = _copy.copy(clip)
+                        export_clip.samples = samples[skip:]
+                except Exception:
+                    export_clip = clip
+            if not self._export_clip_wav(export_clip, tmp_path):
+                return False
         self._clip_procs = []
         # Preview must go to the gaming mix ONLY — never Stream, never Mic.
         # Deliberately bypass _get_playback_targets() (which dual-routes to
@@ -1376,6 +2772,15 @@ class SoundboardBackend:
 
     # ─── Publish to MP3 ───
 
+    def _publish_dir(self) -> Path:
+        """Folder new clips are written to: the configured sound folder.
+
+        Defaults to PUBLISH_DIR, so existing installs keep their exact path;
+        when the user changes the sound folder, publishes land inside the
+        tree the browser scans (otherwise new sounds would never show up).
+        """
+        return Path(self.get_sound_folder())
+
     @staticmethod
     def _sanitize_name(name: str) -> str:
         """Make a user-supplied name filesystem-safe (no extension handling)."""
@@ -1390,10 +2795,11 @@ class SoundboardBackend:
 
     def _unique_name(self, base: str, ext: str = "mp3") -> str:
         """Return a non-colliding filename stem: 'name', 'name (1)', 'name (2)'..."""
-        if not (PUBLISH_DIR / f"{base}.{ext}").exists():
+        folder = self._publish_dir()
+        if not (folder / f"{base}.{ext}").exists():
             return base
         i = 1
-        while (PUBLISH_DIR / f"{base} ({i}).{ext}").exists():
+        while (folder / f"{base} ({i}).{ext}").exists():
             i += 1
         return f"{base} ({i})"
 
@@ -1407,14 +2813,15 @@ class SoundboardBackend:
         if clip is None:
             return {
                 "available": False, "name": "", "stem": "", "exists": False,
-                "suggestion": "", "suggestion_stem": "", "dir": str(PUBLISH_DIR),
+                "suggestion": "", "suggestion_stem": "", "dir": str(self._publish_dir()),
             }
         if custom_name and custom_name.strip():
             base = self._sanitize_name(custom_name)
         else:
             base = self._auto_base_name(clip)
         name = f"{base}.mp3"
-        exists = (PUBLISH_DIR / name).exists()
+        folder = self._publish_dir()
+        exists = (folder / name).exists()
         suggestion_stem = self._unique_name(base, "mp3") if exists else base
         return {
             "available": True,
@@ -1423,7 +2830,7 @@ class SoundboardBackend:
             "exists": exists,
             "suggestion": f"{suggestion_stem}.mp3",
             "suggestion_stem": suggestion_stem,
-            "dir": str(PUBLISH_DIR),
+            "dir": str(folder),
         }
 
     def _encode_clip_mp3(self, clip: "AudioClip", mp3_path: Path) -> bool:
@@ -1467,14 +2874,15 @@ class SoundboardBackend:
         if not clip:
             return None
 
-        # Ensure publish directory exists
-        PUBLISH_DIR.mkdir(parents=True, exist_ok=True)
+        # Ensure the target folder exists
+        folder = self._publish_dir()
+        folder.mkdir(parents=True, exist_ok=True)
 
         info = self.resolve_publish_name(custom_name)
         if not info["available"]:
             return None
         mp3_name = info["name"]
-        mp3_path = PUBLISH_DIR / mp3_name
+        mp3_path = folder / mp3_name
 
         # Refuse to clobber unless the caller explicitly asked to overwrite.
         if mp3_path.exists() and not overwrite:
@@ -1525,9 +2933,201 @@ class SoundboardBackend:
     # ─── Output Target ───
 
     def set_output_target(self, target: str):
-        self.output_target = target
+        """Set the output bus. Only Aux or Stream; anything else → Stream."""
+        target = str(target or "")
+        self.output_target = target if target in (AUX_BUS, STREAM_SINK) else STREAM_SINK
+        self._save_config()
+
+    def get_output_target(self) -> str:
+        return self.output_target
+
+    def set_main_mix(self, enabled: bool):
+        """Toggle the independent Main-mix add (only audible on Stream)."""
+        self.main_mix = bool(enabled)
+        self._save_config()
+
+    def get_main_mix(self) -> bool:
+        return bool(self.main_mix)
+
+    # ─── Sound folder + browser scan (SPEC §2.1–5) ───
+
+    def get_sound_folder(self) -> str:
+        """Return the configured sound folder, creating it if missing."""
+        path = Path(self.sound_folder).expanduser()
+        if not path.is_absolute():
+            path = Path.home() / path
+        try:
+            path.mkdir(parents=True, exist_ok=True)
+        except Exception as e:
+            print(f"  Soundboard: could not create sound folder '{path}': {e}")
+        self.sound_folder = str(path)
+        return self.sound_folder
+
+    def set_sound_folder(self, path: str) -> str:
+        """Set + create the sound folder. Returns the resolved absolute path."""
+        raw = str(path or "").strip()
+        if not raw:
+            return self.get_sound_folder()
+        target = Path(raw).expanduser()
+        if not target.is_absolute():
+            target = Path.home() / target
+        target = target.resolve()
+        try:
+            target.mkdir(parents=True, exist_ok=True)
+        except Exception as e:
+            print(f"  Soundboard: could not create sound folder '{target}': {e}")
+        self.sound_folder = str(target)
+        self._save_config()
+        return self.sound_folder
+
+    def _clear_missing_slots(self) -> list:
+        """Clear every slot whose bound file is gone (SPEC §2.3/§2.4).
+
+        Returns [{"page","index","file"}] for the caller to report. Saves
+        the config once when anything changed.
+        """
+        cleared: list = []
+        for page_idx, page in enumerate(self.pages):
+            for slot_idx, slot in enumerate(page):
+                if not slot.file_path:
+                    continue
+                if not Path(slot.file_path).is_file():
+                    cleared.append({
+                        "page": page_idx,
+                        "index": slot_idx,
+                        "file": slot.file_path,
+                    })
+                    self.stop_playback(page_idx, slot_idx)
+                    slot.file_path = ""
+                    slot.name = ""
+        if cleared:
+            self._save_config()
+            print(f"  Soundboard: cleared {len(cleared)} slot(s) with missing files")
+        return cleared
+
+    def scan_sound_folder(self) -> dict:
+        """Recursively scan the sound folder, grouped by relative folder.
+
+        Shape: {"folders":[{"name","path","files":[{"name","file"}]}],
+                "cleared":[{"page","index","file"}]}
+
+        The root is its own group (named after the folder itself), then
+        subfolders alphabetically; files alphabetical within a group. Also
+        auto-clears slots whose files disappeared. No-op safe when the
+        folder cannot be read.
+        """
+        root = Path(self.get_sound_folder())
+        cleared = self._clear_missing_slots()
+
+        # Recursive walk; group every file by its relative parent folder.
+        # os.walk lets an unreadable subfolder fail alone instead of aborting
+        # the whole scan.
+        groups: dict = {}
+        for dirpath, dirnames, filenames in os.walk(root):
+            dirnames[:] = sorted(
+                (d for d in dirnames if not d.startswith(".")),
+                key=str.lower,
+            )
+            directory = Path(dirpath)
+            for filename in filenames:
+                if filename.startswith(".") or filename in SCRATCH_FILES:
+                    continue
+                entry = directory / filename
+                if entry.suffix.lower() not in AUDIO_EXTS:
+                    continue
+                if not entry.is_file():
+                    continue
+                rel_parent = directory.relative_to(root)
+                groups.setdefault(rel_parent, []).append(
+                    {"name": entry.stem, "file": str(entry)}
+                )
+
+        # Root group first, then subfolders alphabetically by folder name
+        # (relative path breaks name ties deterministically).
+        rels = sorted(
+            groups.keys(),
+            key=lambda p: (str(p) != ".", p.name.lower(), str(p).lower()),
+        )
+        folders: list = []
+        for rel in rels:
+            directory = root if str(rel) == "." else root / rel
+            folders.append({
+                "name": directory.name,
+                "path": str(directory),
+                "files": sorted(groups[rel], key=lambda f: f["name"].lower()),
+            })
+        if not folders:
+            folders.append({"name": root.name, "path": str(root), "files": []})
+
+        return {"folders": folders, "cleared": cleared}
+
+    # ─── Browser preview (SPEC §3.2) ───
+
+    def preview_sound(self, file: str) -> bool:
+        """Play a browser file through the CURRENT output targets + master vol.
+
+        Own child list (_preview_procs) so a preview never fights slot
+        playback; a new preview replaces the previous one.
+        """
+        if not file or not Path(file).is_file():
+            return False
+        self.stop_preview()
+        self._reap()
+        master = max(0.0, min(1.0, self.master_volume))
+        procs: list = []
+        for target in self._get_playback_targets():
+            try:
+                proc = subprocess.Popen(
+                    ["pw-play", file, "--target", target,
+                     "--volume", str(master)],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                procs.append(proc)
+            except Exception as e:
+                print(f"  Soundboard: preview error ({target}): {e}")
+        self._preview_procs = procs
+        return bool(procs)
+
+    def stop_preview(self):
+        """Stop browser preview playback."""
+        for proc in getattr(self, "_preview_procs", []):
+            try:
+                proc.terminate()
+                proc.wait(timeout=1)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+        self._preview_procs = []
+
+    def is_previewing(self) -> bool:
+        self._reap()
+        return any(p.poll() is None for p in getattr(self, "_preview_procs", []))
+
+    def get_playing_slots(self) -> list:
+        """Slots whose playback children are still alive ([{page,index}])."""
+        self._reap()
+        playing: list = []
+        for page_idx, page in enumerate(self.pages):
+            for slot_idx, slot in enumerate(page):
+                if slot._procs and any(p.poll() is None for p in slot._procs):
+                    playing.append({"page": page_idx, "index": slot_idx})
+        return playing
+
+    def playing_state(self) -> dict:
+        """Push payload for the aurora (SPEC §3.2)."""
+        return {"playing": self.get_playing_slots(), "preview": self.is_previewing()}
 
     def is_recording_enabled(self) -> bool:
+        """Whether soundboard recording is enabled (persisted flag).
+
+        Restored 2026-10-19: a bulk edit to this file accidentally dropped this
+        2-line method while inserting scan_sound_folder(), so main.py's
+        isRecordingEnabled slot raised AttributeError and GET
+        /api/soundboard/recording returned 500.
+        """
         return self.recording_enabled
 
     def set_recording_enabled(self, enabled: bool):
@@ -1540,9 +3140,6 @@ class SoundboardBackend:
             print(f"  Soundboard: recording disabled")
             self.stop_all_recording()
 
-    def get_output_target(self) -> str:
-        return self.output_target
-
     # ─── Lifecycle ───
 
     def cleanup(self):
@@ -1550,6 +3147,7 @@ class SoundboardBackend:
         for page in range(len(self.pages)):
             for i in range(self.SLOTS_PER_TAB):
                 self.stop_playback(page, i)
+        self.stop_preview()
         self.stop_clip_preview()
         self.stop_all_recording()
         # Remove transient scratch WAVs so they don't litter the config dir

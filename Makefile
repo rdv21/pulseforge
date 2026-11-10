@@ -11,7 +11,23 @@ DESKTOP = pulseforge.desktop
 # Detect Python site-packages
 PYTHON_SITE = $(shell python3 -c "import site; print(site.getsitepackages()[0])")
 
-.PHONY: install uninstall
+.PHONY: install uninstall smoke smoke-static
+
+# API smoke guard (pf-redesign/compare/api_smoke.py).
+# WHY: a bulk edit once deleted a 2-line method (`is_recording_enabled`) while
+# inserting another, so GET /api/soundboard/recording 500'd (AttributeError)
+# under the generic "Unknown endpoint" shape. This guard GET-sweeps every read
+# route derived from web_server.py AND checks that every
+# `self._soundboard.<method>()` the bridge calls is defined in soundboard.py.
+# Read-only; needs the app running for the route sweep. Exit 1 on any FAIL.
+SMOKE = python3 ../pf-redesign/compare/api_smoke.py
+
+smoke:
+	$(SMOKE)
+
+# Static bridge-method check only — no running app required.
+smoke-static:
+	$(SMOKE) --static-only
 
 install:
 	# Install Python package

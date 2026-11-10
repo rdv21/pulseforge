@@ -1,0 +1,955 @@
+/* PulseForge editors/mic-settings.js — P4-EDITORS (SPEC §4.4 pop-outs, §6.3 Mic
+   Settings). The Mic Settings pop-out (`#popMic`) — the SINGLE place for real
+   mic adjustment (MIC-REDESIGN contract, 2026-10-17).
+
+   Owns the POP-OUT SURFACE (mount, hash route `index.html#mic`, the template's
+   `.pop` show/clamp + drag-by-header `.ph2`, close via `.x[data-close]`,
+   `openEditor()` for the palette/host, Simple/Advanced `.mtabs`), the
+   CONSOLIDATED PRESET control (`#eqPreset` + `#btnPresetSave`) and the EQ
+   DISPLAY host (`#micEqA`, consumed through the frozen `PF.mic.eqDisplay` API
+   provided by js/mic/eq-display.js).
+
+   NO AUTO-I/O (the P3 constraint, §11.6). init()/show() make ZERO network
+   calls: the resting view is byte-identical whether or not the backend answers
+   (the pixel gate serves no /api; any idle read would raise an err toast and
+   break it). Every read is on an explicit gesture — opening the real pop-out OS
+   window (hydrate(), gated on isPopout()), selecting/saving a preset, the
+   exported loadEq()/loadPresets() for callers, and the WS nudges.
+
+   SINGLE-FIRE WITH panels/mic.js (frozen sibling, not edited): P3 already took
+   over `#popMic` — switch clicks (the per-block enabled routes, monitor, gate
+   auto) and range changes (the value-hazard mapping). A second handler for the
+   same targets would double every POST, so when `PF.panels.mic` is present this
+   module DEFERS those to it and keeps only the surface + the tab + the preset
+   control + the EQ display. With the sibling absent the module MIRRORS P3's
+   mapping so the editor is standalone-correct (the path the pure-node test
+   exercises).
+
+   PARAM HAZARD (SPEC §11.3 / P5 §C.1–C.2): gate/{threshold,range,attack,hold,
+   offset}, hpf/freq, limiter/ceiling and comp/{threshold,ratio,makeup} read
+   `params.get("value")`. This file passes the SEMANTIC key `value`; PF.api.WIRE
+   owns the wire rename and `/api/mic/gate/auto_threshold` is sent as
+   `auto_threshold` (WIRE -> `auto`). The encoding lives once, in api.js.
+
+   Routes (§6.3):
+     Enable processing   POST /api/mic/processing                  {enabled}
+     Monitor to mix      POST /api/mic/monitor                     {enabled}
+     AI Denoise          POST /api/mic/deepvqe/{enabled,strength}
+     Ambient NR          POST /api/mic/ambient_nr/{enabled,level}
+     Noise Gate          POST /api/mic/gate/{enabled,threshold,range,attack,hold,offset}
+     Gate auto           POST /api/mic/gate/auto_threshold         {auto_threshold}
+     High-Pass           POST /api/mic/hpf/{enabled,freq}
+     Compressor          POST /api/mic/comp/{enabled,threshold,ratio,makeup}
+     Multiband           POST /api/mic/mbcomp/enabled              {enabled}
+     Limiter             POST /api/mic/limiter/{enabled,ceiling}
+     8-band EQ           POST /api/mic/eq/band {band,freq,gain,q} · GET /api/mic/eq/bands
+     EQ presets (LIVE)   GET  /api/mic/eq/preset/list -> {presets,current}
+                         POST /api/mic/eq/preset/save ?name=<n>
+                         POST /api/mic/eq/preset/load ?name=<n>
+   The old comment claiming the preset routes were "MISSING (P5 §B.6)" was STALE
+   (backend/web_server.py serves all three) — deleted.
+
+   SPEC §4.4 note: buildEQ is restyle-only — EVERY row is kept and the displayed
+   information is unchanged from the template; only the row->route mapping is new.
+
+   Registers:  PF.editors["mic-settings"] = { init, open, show, close,
+                 openEditor, setTab, routeFor, postSwitch, postRange, rangeRoute,
+                 setEqBand, setEqEnabled, loadEq, loadPresets, savePreset,
+                 onPresetChange, applyState, hydrate, refresh, mountEq,
+                 RANGE_MAP, RANGE_FMT, RANGE_INV, EQ_FREQS } */
+(function () {
+  "use strict";
+
+  var NAME = "mic-settings";
+  var HASH = "mic";
+
+  /* UI 0..100 abstract -> backend unit. Each mapping reproduces the template's
+     own resting label at the slider's resting value (identical to the frozen
+     panels/mic.js table — the documented contract for these rows). */
+  var RANGE_MAP = {
+    "/api/mic/deepvqe/strength": function (r) { return r / 100; },                 /* 70 -> 0.70 */
+    "/api/mic/gate/threshold":   function (r) { return 30 * -1 - r * 0.5; },        /* 40 -> -50 dB */
+    "/api/mic/gate/range":       function (r) { return -(15 + r / 3); },            /* 30 -> -25 dB */
+    "/api/mic/gate/attack":      function (r) { return 5 + r * 2; },                /* 10 -> 25 ms */
+    "/api/mic/gate/hold":        function (r) { return 30 + r * 18; },              /* 15 -> 300 ms */
+    "/api/mic/gate/offset":      function (r) { return r / 4; },                    /* 20 -> +5 dB */
+    "/api/mic/hpf/freq":         function (r) { return 30 + r * 2; },               /* 30 -> 90 Hz */
+    "/api/mic/comp/ratio":       function (r) { return 1 + r * 0.08; },             /* 25 -> 3.0:1 */
+    "/api/mic/comp/threshold":   function (r) { return -(2.5 + r * 0.5); },         /* 35 -> -20 dB */
+    "/api/mic/comp/makeup":      function (r) { return r / 12; },
+    "/api/mic/limiter/ceiling":  function (r) { var v = -6 + r * 0.2; return v > 0 ? 0 : v; }, /* 25 -> -1 dB */
+    "/api/mic/ambient_nr/level": function (r) { return r / 100; }                   /* 40 -> 0.40 */
+  };
+
+  /* 8-band centres — the backend's own band set (GET /api/mic/eq/bands). */
+  var EQ_FREQS = [60, 100, 200, 500, 1500, 3000, 6000, 10000];
+
+  /* The sentinel the preset dropdown shows when no stored preset matches. */
+  var PRESET_CUSTOM = "Custom";
+
+  /* ── row label formatting + inverse mapping (hydration) ──────────────────
+     RANGE_FMT renders a row's `.rv` chip from what was actually sent (raw UI
+     value + backend unit). RANGE_INV is the reverse of RANGE_MAP, used to paint
+     the sliders from the backend's saved settings. Both are keyed by ROUTE, so
+     the two mirrored modules (this one + panels/mic.js) share one contract. */
+  function fmtDb(v) { var n = Math.round(v); return (n < 0 ? "\u2212" : "") + Math.abs(n) + " dB"; }
+  function fmtSignedDb(v) { var n = Math.round(v * 10) / 10; return (n >= 0 ? "+" : "\u2212") + Math.abs(n) + " dB"; }
+  function fmtRatio(v) { return (Math.round(v * 10) / 10) + ":1"; }
+  var RANGE_FMT = {
+    "/api/mic/deepvqe/strength": function (raw) { return Math.round(raw) + "%"; },
+    "/api/mic/ambient_nr/level": function (raw) { return Math.round(raw) + "%"; },
+    "/api/mic/gate/threshold":   function (raw, w) { return fmtDb(w); },
+    "/api/mic/gate/range":       function (raw, w) { return fmtDb(w); },
+    "/api/mic/gate/attack":      function (raw, w) { return Math.round(w) + " ms"; },
+    "/api/mic/gate/hold":        function (raw, w) { return Math.round(w) + " ms"; },
+    "/api/mic/gate/offset":      function (raw, w) { return fmtSignedDb(w); },
+    "/api/mic/hpf/freq":         function (raw, w) { return Math.round(w) + " Hz"; },
+    "/api/mic/comp/ratio":       function (raw, w) { return fmtRatio(w); },
+    "/api/mic/comp/threshold":   function (raw, w) { return fmtDb(w); },
+    "/api/mic/comp/makeup":      function (raw, w) { return fmtSignedDb(w); },
+    "/api/mic/limiter/ceiling":  function (raw, w) { return fmtDb(w); }
+  };
+  var RANGE_INV = {
+    "/api/mic/deepvqe/strength": function (v) { return v * 100; },
+    "/api/mic/ambient_nr/level": function (v) { return v * 100; },
+    "/api/mic/gate/threshold":   function (v) { return (-30 - v) / 0.5; },
+    "/api/mic/gate/range":       function (v) { return (-v - 15) * 3; },
+    "/api/mic/gate/attack":      function (v) { return (v - 5) / 2; },
+    "/api/mic/gate/hold":        function (v) { return (v - 30) / 18; },
+    "/api/mic/gate/offset":      function (v) { return v * 4; },
+    "/api/mic/hpf/freq":         function (v) { return (v - 30) / 2; },
+    "/api/mic/comp/ratio":       function (v) { return (v - 1) / 0.08; },
+    "/api/mic/comp/threshold":   function (v) { return (-v - 2.5) / 0.5; },
+    "/api/mic/comp/makeup":      function (v) { return v * 12; },
+    "/api/mic/limiter/ceiling":  function (v) { return (v + 6) / 0.2; }
+  };
+  function clampUI(v) { return Math.max(0, Math.min(100, Math.round(v))); }
+  /* Routes whose `/api/mic/settings` value arrives in a DIFFERENT unit than the
+     route's OWN unit (so RANGE_INV must see the route unit, not the API unit).
+     deepvqe.strength and ambient_nr.level are served 0..100 (main.py getMicSettings
+     multiplies by 100) while their routes/UI are 0..1 — RANGE_MAP sends raw/100,
+     so the inverse for hydration is wire*0.01. Without this, denoise 0.78 was fed
+     to RANGE_INV as 78 -> raw 7800 -> clamped to 100 (the reported "AI Denoise
+     stuck at 100%") and ambient NR was pinned the same way. */
+  var SCALE_IN = {
+    "/api/mic/deepvqe/strength": 0.01,
+    "/api/mic/ambient_nr/level": 0.01
+  };
+  function wireToRouteUnit(route, wire) {
+    var f = SCALE_IN[route];
+    return f ? wire * f : wire;
+  }
+  /* `/api/mic/settings` field -> the row's backend unit (before RANGE_INV).
+     deepvqe.strength / ambient_nr.level arrive ALREADY scaled 0..100. */
+  function wireFromSettings(route, d) {
+    var g = d.gate || {}, dv = d.deepvqe || {}, hpf = d.hpf || {}, anr = d.ambient_nr || {};
+    var c = d.compressor || {}, lim = d.limiter || {};
+    switch (route) {
+      case "/api/mic/deepvqe/strength": return dv.strength;
+      case "/api/mic/ambient_nr/level": return anr.level;
+      case "/api/mic/gate/threshold":   return g.threshold;
+      case "/api/mic/gate/range":       return g.range;
+      case "/api/mic/gate/attack":      return g.attack;
+      case "/api/mic/gate/hold":        return g.hold;
+      case "/api/mic/gate/offset":      return g.offset;
+      case "/api/mic/hpf/freq":         return hpf.freq;
+      case "/api/mic/comp/ratio":       return c.ratio;
+      case "/api/mic/comp/makeup":      return c.makeup;
+      case "/api/mic/limiter/ceiling":  return lim.ceiling;
+    }
+    return null;
+  }
+
+  /* Editor Simple .g2 under "ESSENTIALS": denoise, gate, hpf, comp. */
+  var SIMPLE_ROWS = [
+    "/api/mic/deepvqe/strength",
+    "/api/mic/gate/threshold",
+    "/api/mic/hpf/freq",
+    "/api/mic/comp/ratio"
+  ];
+  /* Advanced top g2 (now under "DYNAMICS & REPAIR"): Ambient NR, Multiband,
+     Gate auto, Limiter. Multiband has no level route (only mbcomp/enabled), so
+     its slider stays unwired rather than inventing an endpoint. Ambient NR level
+     IS routed. */
+  var ADV_TOP_ROWS = ["/api/mic/ambient_nr/level", null, "/api/mic/gate/offset", "/api/mic/limiter/ceiling"];
+  var GATE_ROWS = [
+    "/api/mic/gate/threshold",
+    "/api/mic/gate/range",
+    "/api/mic/gate/attack",
+    "/api/mic/gate/hold"
+  ];
+  var COMP_ROWS = ["/api/mic/comp/threshold", "/api/mic/comp/makeup"];
+
+  var state = { bound: false, eq: [], eqInst: null, presetCurrent: PRESET_CUSTOM };
+
+  /* ── core accessors (tolerant) ─────────────────────────────────────────── */
+  function toasts() { return (window.PF && window.PF.shell && window.PF.shell.toasts) || (window.PF && window.PF.toasts) || null; }
+  function err(msg) { var t = toasts(); if (t && typeof t.err === "function") { try { t.err(msg); } catch (e) {} } }
+  function ok(msg) { var t = toasts(); if (t && typeof t.ok === "function") { try { t.ok(msg); } catch (e) {} } }
+  function api() { return window.PF && window.PF.api; }
+  function models() { return (window.PF && window.PF.models) || {}; }
+  function pop() { return document.getElementById("popMic"); }
+  function swallow(e) {
+    if (e && e.stopPropagation) e.stopPropagation();
+    if (e && e.preventDefault) e.preventDefault();
+  }
+  function panelOwns() {
+    var p = window.PF && window.PF.panels;
+    return !!(p && p.mic && typeof p.mic.postRange === "function");
+  }
+
+  /* ── tolerant transport (mirror of panels/mic.js) ──────────────────────── */
+  function fire(path, params, label, method) {
+    var a = api();
+    if (!a || typeof a[method] !== "function") { err(label + " unavailable"); return null; }
+    var r;
+    try { r = a[method](path, params); } catch (e) { err(label + " failed"); return null; }
+    if (!r || typeof r.then !== "function") { err(label + " unavailable"); return null; }
+    return r;
+  }
+
+  function post(path, params, label) {
+    var r = fire(path, params, label, "post");
+    if (!r) return null;
+    r.then(function (res) {
+      if (res && res.ok) ok(label);
+      else err(label + " failed (" + ((res && res.status) || "network") + ")");
+    }, function () { err(label + " failed"); });
+    return r;
+  }
+
+  function get(path, params, label, onOk) {
+    var r = fire(path, params, label, "get");
+    if (!r) return null;
+    r.then(function (res) {
+      if (!res || !res.ok) { err(label + " failed (" + ((res && res.status) || "network") + ")"); return; }
+      if (onOk) { try { onOk(res); } catch (e) { err(label + " render failed"); } }
+    }, function () { err(label + " failed"); });
+    return r;
+  }
+
+  /* QUIET background read (WS nudge / state sync): never toasts, never throws,
+     never disturbs the resting view when the route is absent. */
+  function quietGet(path, onOk) {
+    var a = api();
+    if (!a || typeof a.get !== "function") return null;
+    var r = null;
+    try { r = a.get(path, null, { quiet: true }); } catch (e) { return null; }
+    if (!r || typeof r.then !== "function") return null;
+    r.then(function (res) { if (res && res.ok) { try { onOk(res.data || {}); } catch (e) {} } }, function () {});
+    return r;
+  }
+
+  /* ── label -> route (switch controls) ──────────────────────────────────── */
+  function routeFor(label) {
+    var s = String(label == null ? "" : label);
+    if (s.indexOf("Ambient NR") >= 0) return { path: "/api/mic/ambient_nr/enabled" };
+    if (s.indexOf("Multiband") >= 0) return { path: "/api/mic/mbcomp/enabled" };
+    if (s.indexOf("Gate auto") >= 0) return { path: "/api/mic/gate/auto_threshold", key: "auto_threshold" };
+    if (s.indexOf("Noise Gate") >= 0) return { path: "/api/mic/gate/enabled" };
+    if (s.indexOf("AI Denoise") >= 0) return { path: "/api/mic/deepvqe/enabled" };
+    if (s.indexOf("High-Pass") >= 0) return { path: "/api/mic/hpf/enabled" };
+    if (s.indexOf("Compressor") >= 0) return { path: "/api/mic/comp/enabled" };
+    if (s.indexOf("Limiter") >= 0) return { path: "/api/mic/limiter/enabled" };
+    if (s.indexOf("Monitor to mix") >= 0) return { path: "/api/mic/monitor" };
+    /* "Enable processing" IS backed by /api/mic/processing (master bypass:
+       setMicProcessingEnabled flips every chain block + persists). The old
+       "MISSING route" comment (SPEC §6.3) was stale — the route is live. */
+    if (s.indexOf("Enable processing") >= 0) return { path: "/api/mic/processing" };
+    return null;
+  }
+
+  function switchLabel(sw) {
+    var block = sw.closest ? sw.closest(".block") : null;
+    if (block) { var bn = block.querySelector(".bn"); return bn ? bn.textContent : ""; }
+    var row = sw.closest ? (sw.closest(".swpill") || sw.closest(".row")) : null;
+    if (row) {
+      var rn = row.querySelector(".rn");
+      if (rn) return rn.textContent;
+      var all = row.querySelectorAll ? row.querySelectorAll("span") : [];
+      return all[0] ? all[0].textContent : "";
+    }
+    return "";
+  }
+
+  function postSwitch(sw, label) {
+    var route = routeFor(label);
+    if (!route) return null;                       /* visual-only (MISSING route) */
+    var on = sw.classList ? sw.classList.contains("on") : false;
+    var params = route.key === "auto_threshold" ? { auto_threshold: on } : { enabled: on };
+    return post(route.path, params, String(label).trim() + " " + (on ? "enabled" : "disabled"));
+  }
+
+  /* ── block -> range route (pop-out rows) ───────────────────────────────── */
+  function sectionLabel(block) {
+    var s = block.previousElementSibling;
+    while (s) {
+      if (s.classList && s.classList.contains("sec")) return (s.textContent || "").trim().toUpperCase();
+      s = s.previousElementSibling;
+    }
+    var p = block.parentNode;
+    while (p) {
+      var prev = p.previousElementSibling;
+      while (prev) {
+        if (prev.classList && prev.classList.contains("sec")) return (prev.textContent || "").trim().toUpperCase();
+        prev = prev.previousElementSibling;
+      }
+      p = p.parentNode;
+    }
+    return "";
+  }
+
+  function indexInG2(block) {
+    var p = block.parentNode;
+    if (!p || !p.children) return 0;
+    var done = 0;
+    for (var i = 0; i < p.children.length; i++) {
+      if (p.children[i] === block) return done;
+      if (p.children[i].classList && p.children[i].classList.contains("block")) done++;
+    }
+    return done;
+  }
+
+  /* Pop-out rows only: the wing (`[data-pane="mic"]`) is the frozen sibling's
+     scope, so a block outside `#popMic` is deliberately unrouted here. */
+  function rangeRoute(block) {
+    var popEl = block.closest ? block.closest("#popMic") : null;
+    if (!popEl) return null;
+    var host = block.closest('[data-mp]');
+    var mp = host ? host.dataset.mp : "";
+    var sec = sectionLabel(block);
+    var idx = indexInG2(block);
+    if (mp === "simple") return sec.indexOf("ESSENTIALS") >= 0 ? (SIMPLE_ROWS[idx] || null) : null;
+    if (sec.indexOf("GATE") >= 0) return GATE_ROWS[idx] || null;
+    if (sec.indexOf("COMPRESSOR") >= 0) return COMP_ROWS[idx] || null;
+    /* Advanced top grid (Ambient NR / Multiband / Gate auto / Limiter) sits
+       under "DYNAMICS & REPAIR" (was "PARAMETRIC EQ — 8 BAND" before the EQ
+       display moved to the Simple tab). */
+    return ADV_TOP_ROWS[idx] || null;
+  }
+
+  function postRange(block, raw) {
+    var route = rangeRoute(block);
+    if (!route) return null;
+    var toWire = RANGE_MAP[route];
+    var value = toWire ? toWire(raw) : raw;
+    value = Math.round(value * 1000) / 1000;
+    var rv = block.querySelector ? block.querySelector(".rv") : null;
+    if (rv) { var fmt = RANGE_FMT[route]; if (fmt) rv.textContent = fmt(raw, value); }
+    return post(route, { value: value }, route.replace("/api/mic/", ""));
+  }
+
+  /* ── hydration (pop-out OS window only) ──────────────────────────────────
+     Paints the controls from the backend's saved settings so the window opens
+     reflecting reality. Gated on isPopout() so the inline overlay — and the
+     pixel-gated main window, which loads the page WITHOUT ?popout=1 — stay
+     zero-I/O at rest (the frozen P3/P4 "no automatic I/O" contract). */
+  function isPopout() {
+    var w = window.PF && window.PF.shell && window.PF.shell.window;
+    return !!(w && typeof w.isPopout === "function" && w.isPopout());
+  }
+  /* Match by CONTAINMENT, not equality: several DOM labels carry an emoji
+     prefix ("\ud83c\udf2b Ambient NR", "\ud83c\udf9a Multiband", "\ud83d\udeaa Gate auto"), so an
+     exact `=== label` never found them and those switches never hydrated.
+     Mirrors the substring style `routeFor()` already uses on the same labels. */
+  function setSwitch(root, label, on) {
+    var p = root || pop();
+    if (!p) return;
+    var want = String(label).trim();
+    var switches = p.querySelectorAll(".sw[data-sw]");
+    for (var i = 0; i < switches.length; i++) {
+      var have = String(switchLabel(switches[i])).trim();
+      if (have === want || have.indexOf(want) >= 0) switches[i].classList.toggle("on", !!on);
+    }
+  }
+  function applySettings(d) {
+    var p = pop();
+    if (!p || !d) return;
+    var g = d.gate || {}, dv = d.deepvqe || {}, hpf = d.hpf || {}, anr = d.ambient_nr || {};
+    var mb = d.mbcomp || {}, lim = d.limiter || {}, c = d.compressor || {};
+    setSwitch(p, "Noise Gate", g.enabled);
+    setSwitch(p, "AI Denoise", dv.enabled);
+    setSwitch(p, "High-Pass", hpf.enabled);
+    setSwitch(p, "Ambient NR", anr.enabled);
+    setSwitch(p, "Multiband", mb.enabled);
+    setSwitch(p, "Limiter", lim.enabled);
+    setSwitch(p, "Compressor", c.enabled);
+    setSwitch(p, "Gate auto", g.auto_threshold);
+    if (typeof d.monitor === "boolean") setSwitch(p, "Monitor to mix", d.monitor);
+    /* sliders: read each row's route, derive the UI value, paint value + label */
+    var blocks = p.querySelectorAll(".block");
+    for (var i = 0; i < blocks.length; i++) {
+      var route = rangeRoute(blocks[i]);
+      if (!route) continue;
+      var wire = wireFromSettings(route, d);
+      if (wire === null || wire === undefined || !isFinite(wire)) continue;
+      var inv = RANGE_INV[route];
+      if (!inv) continue;
+      var routeVal = wireToRouteUnit(route, wire);
+      var raw = clampUI(inv(routeVal));
+      var sl = blocks[i].querySelector('input[type="range"]');
+      if (sl) sl.value = String(raw);
+      var rv = blocks[i].querySelector(".rv");
+      var fmt = RANGE_FMT[route];
+      if (rv && fmt) rv.textContent = fmt(raw, Math.round(routeVal * 1000) / 1000);
+    }
+  }
+  /* `/api/mic/state` -> the two top-level swset switches. Named distinctly from
+     the pre-existing `applyState(vm)` (which takes a PF.models.mic view-model) —
+     two same-named function declarations would hoist and the last would win,
+     silently dropping one of them. */
+  function applyMicState(d) {
+    var p = pop();
+    if (!p || !d) return;
+    if (typeof d.processing_enabled === "boolean") setSwitch(p, "Enable processing", d.processing_enabled);
+    if (typeof d.monitor === "boolean") setSwitch(p, "Monitor to mix", d.monitor);
+  }
+  /* ── cross-surface sync (Mic Settings window <-> wing) ───────────────────
+     The wing and this editor are SEPARATE DOM copies; in the desktop host they
+     are separate OS windows, so a write in one leaves the other stale. The
+     backend nudges every WS client on a mic write (web_server {"type":"mic"})
+     and on a preset change ({"type":"preset"}); this window repaints `#popMic`
+     from /api/mic/*. Mirrors panels/mic.js. NO POLLING — nudge-driven only. */
+  function refresh() {
+    var a = api();
+    if (!a || typeof a.get !== "function") return null;
+    quietGet("/api/mic/settings", applySettings);
+    quietGet("/api/mic/state", applyMicState);
+    refreshEq();                       /* re-read + repaint the EQ display */
+    return true;
+  }
+  /* This window owns `#popMic`. Sync it when that surface can be shown: always
+     inside a pop-out, and in a plain browser (where the inline overlay is the
+     fallback). In the desktop MAIN window the host raises the pop-out OS window
+     instead, so the wing module owns the repaint and this one stays out of it. */
+  function ownsSurface() {
+    if (isPopout()) return true;
+    var w = window.PF && window.PF.shell && window.PF.shell.window;
+    return !(w && typeof w.hasBridge === "function" && w.hasBridge());
+  }
+  function onWsMsg(msg) {
+    if (!msg) return;
+    if (msg.type === "mic") { try { refresh(); } catch (e) {} }
+    /* a preset changed anywhere (wing profile / another window): refresh the
+       dropdown so it reflects the new `current` without polling. */
+    else if (msg.type === "preset") { try { refreshPresets(); } catch (e) {} }
+  }
+
+  var hydrated = false;
+  function hydrate() {
+    if (hydrated || !isPopout()) return null;
+    hydrated = true;
+    var a = api();
+    if (!a || typeof a.get !== "function") return null;
+    get("/api/mic/settings", null, "Mic settings", function (res) { applySettings(res.data || {}); });
+    get("/api/mic/state", null, "Mic state", function (res) { applyMicState(res.data || {}); });
+    loadPresets();                    /* explicit open gesture: fill the dropdown */
+    loadEq();                         /* and paint the EQ display from the bands */
+    return true;
+  }
+
+  /* ── 8-band EQ display (frozen PF.mic.eqDisplay API; gestures are its own) ──
+     This module no longer draws the EQ. js/mic/eq-display.js owns the grid,
+     zones, curve, points and (feature D) the live spectrum, and commits a band
+     change through inst.onCommit(idx,freq,gain,q) -> POST /api/mic/eq/band.
+     Mount/consume defensively: if PF.mic.eqDisplay is absent (feature A not
+     landed) the window degrades to a no-op instance instead of throwing. */
+  function eqApi() {
+    return (window.PF && window.PF.mic && window.PF.mic.eqDisplay) || null;
+  }
+  function eqHost() { return document.getElementById("micEqA"); }
+  function noopInst() {
+    var inst = {};
+    var n = function () { return inst; };
+    inst.setBands = n; inst.setLevels = n; inst.setSpectrum = n;
+    inst.setSpectrumEnabled = n; inst.onCommit = n;
+    inst.destroy = function () {};
+    return inst;
+  }
+  function mountEq() {
+    if (state.eqInst) return state.eqInst;
+    var host = eqHost();
+    if (!host) return null;
+    var a = eqApi();
+    if (!a || typeof a.mount !== "function") { state.eqInst = noopInst(); return state.eqInst; }
+    var inst = null;
+    try {
+      inst = a.mount(host, {
+        id: "eqA", bands: 8, freqMin: 60, freqMax: 12000,
+        minDb: -12, maxDb: 12, a11yLabel: "8-band parametric EQ"
+      });
+    } catch (e) { inst = null; }
+    if (!inst) inst = noopInst();
+    if (typeof inst.onCommit === "function") {
+      try { inst.onCommit(function (idx, freq, gain, q) { setEqBand(idx, freq, gain, q); }); } catch (e) {}
+    }
+    state.eqInst = inst;
+    return inst;
+  }
+  /* Push a band set (from GET /api/mic/eq/bands) into the display. */
+  function applyBands(bands) {
+    state.eq = bands || [];
+    var inst = state.eqInst || mountEq();
+    if (inst && typeof inst.setBands === "function") { try { inst.setBands(state.eq); } catch (e) {} }
+    return state.eq;
+  }
+  /* Quiet re-read of the live bands (WS nudge). */
+  function refreshEq() {
+    return quietGet("/api/mic/eq/bands", function (d) {
+      var m = models();
+      var vm = (m && typeof m.mic === "function") ? m.mic(d) : { bands: [] };
+      applyBands(vm.bands || []);
+    });
+  }
+
+  /* Explicit gesture read (and the exported caller surface): GET the band set
+     and hand it to the display. Kept for callers that imported it. */
+  function loadEq() {
+    return get("/api/mic/eq/bands", null, "EQ bands", function (res) {
+      var m = models();
+      var vm = (m && typeof m.mic === "function") ? m.mic(res.data || {}) : { bands: [] };
+      applyBands(vm.bands || []);
+    });
+  }
+
+  function setEqBand(idx, freq, gain, q) {
+    return post("/api/mic/eq/band", { band: idx, freq: freq, gain: gain, q: q },
+      "EQ band " + (idx + 1));
+  }
+
+  function setEqEnabled(enabled) {
+    return post("/api/mic/eq/enabled", { enabled: !!enabled }, "EQ " + (enabled ? "enabled" : "disabled"));
+  }
+
+  /* ── PRESET control (consolidated: ONE dropdown + Save) ──────────────────
+     The old two-dropdown profile logic (#vprofA/#vprofNote + an unnamed
+     'Preset' select) is gone. Exactly one control, wired to the LIVE routes.
+
+     INTEGRATION FIX (2026-10-17): `#eqPreset` is authored as a native <select>
+     in the shared markup, but a native select popup CANNOT stay open in the live
+     host (frameless QQuick/WebEngine on Wayland destroys the popup surface in
+     one or two frames — the same defect already fixed for the route control and
+     the wing's profile control). So we keep the <select> in the DOM (resting
+     pixels unchanged) and open an in-page `.rtmenu` on its activation, exactly
+     like panels/mic.js (openProfileMenu) and panels/routing.js. */
+  function presetSelect() { return document.getElementById("eqPreset"); }
+
+  var presetMenu = null;
+  function closePresetMenu() {
+    if (presetMenu && presetMenu.parentNode) presetMenu.parentNode.removeChild(presetMenu);
+    presetMenu = null;
+  }
+  function placePresetMenu(el, sel) {
+    var r = (sel && sel.getBoundingClientRect) ? sel.getBoundingClientRect() : null;
+    if (!r || !el.style) return;
+    var w = Math.max(120, Math.round(r.width || 160));
+    var left = Math.max(6, Math.min(r.left || 6, (window.innerWidth || 1200) - w - 6));
+    el.style.width = w + "px";
+    el.style.left = left + "px";
+    var top = (r.bottom || 0) + 4;
+    if (top + 240 > (window.innerHeight || 800)) top = Math.max(6, (r.top || 0) - 244);
+    el.style.top = top + "px";
+  }
+  function openPresetMenu(sel) {
+    if (!sel) return null;
+    closePresetMenu();
+    var m = document.createElement("div");
+    m.className = "rtmenu";
+    m.setAttribute("role", "listbox");
+    m.setAttribute("aria-label", "EQ preset");
+    var kids = Array.prototype.slice.call(sel.children || []);
+    var cur = String(sel.value == null ? "" : sel.value);
+    for (var i = 0; i < kids.length; i++) {
+      var label = (kids[i].textContent != null && kids[i].textContent !== "")
+        ? String(kids[i].textContent) : String(kids[i].value || "");
+      var it = document.createElement("div");
+      it.className = "rtitem" + (label === cur ? " on" : "");
+      it.setAttribute("role", "option");
+      it.setAttribute("aria-selected", label === cur ? "true" : "false");
+      var nm = document.createElement("span"); nm.className = "rn"; nm.textContent = label;
+      it.appendChild(nm);
+      if (label === cur) { var ck = document.createElement("span"); ck.className = "rck"; ck.textContent = "\u2713"; it.appendChild(ck); }
+      (function (value) {
+        it.addEventListener("click", function (e) {
+          if (e.stopPropagation) e.stopPropagation();
+          if (e.preventDefault) e.preventDefault();
+          sel.value = value;
+          closePresetMenu();
+          onPresetChange(sel);
+        });
+      })(kids[i].value != null ? kids[i].value : label);
+      m.appendChild(it);
+    }
+    document.body.appendChild(m);
+    presetMenu = m;
+    placePresetMenu(m, sel);
+    return m;
+  }
+  /* Intercept the select's activation BEFORE the native popup spawns. */
+  function onPresetDown(e) {
+    var t = e.target;
+    if (!t || !t.closest) return;
+    if (!t.closest("#popMic")) return;
+    var sel = t.closest("#eqPreset");
+    if (!sel) return;
+    if (e.stopPropagation) e.stopPropagation();
+    if (e.preventDefault) e.preventDefault();
+    if (presetMenu) { closePresetMenu(); return; }
+    openPresetMenu(sel);
+  }
+  /* Click-away must not dismiss on the click that FOLLOWS the opening mousedown. */
+  function onPresetDocDown(e) {
+    if (!presetMenu) return;
+    var t = e.target;
+    if (t && t.closest && (t.closest(".rtmenu") || t.closest("#eqPreset"))) return;
+    closePresetMenu();
+  }
+  function onPresetKey(e) {
+    if (!presetMenu) return;
+    if (e.key === "Escape") {
+      if (e.preventDefault) e.preventDefault();
+      if (e.stopPropagation) e.stopPropagation();
+      closePresetMenu();
+    }
+  }
+  function clearChildren(el) {
+    if (!el) return;
+    var kids = Array.prototype.slice.call(el.children || []);
+    for (var i = 0; i < kids.length; i++) { try { el.removeChild(kids[i]); } catch (e) {} }
+  }
+  function addOption(sel, value, label) {
+    var opt = document.createElement("option");
+    opt.value = value;
+    opt.textContent = label;
+    sel.appendChild(opt);
+    return opt;
+  }
+  /* Rebuild the dropdown: a 'Custom' sentinel plus every stored preset, and
+     select `current` (falling back to 'Custom' when nothing matches). */
+  function setPresetOptions(names, current) {
+    var sel = presetSelect();
+    var list = (names && names.length) ? names.slice() : [];
+    var cur = (typeof current === "string") ? current : "";
+    var chosen = (cur && list.indexOf(cur) >= 0) ? cur : PRESET_CUSTOM;
+    state.presetCurrent = chosen;
+    if (!sel) return chosen;
+    clearChildren(sel);
+    var custom = addOption(sel, PRESET_CUSTOM, PRESET_CUSTOM);
+    if (chosen === PRESET_CUSTOM) custom.selected = true;
+    for (var i = 0; i < list.length; i++) {
+      var n = String(list[i]);
+      if (!n || n === PRESET_CUSTOM) continue;
+      var o = addOption(sel, n, n);
+      if (chosen === n) o.selected = true;
+    }
+    try { sel.value = chosen; } catch (e) {}
+    return chosen;
+  }
+  function applyPresetList(d) {
+    return setPresetOptions((d && d.presets) || [], d && d.current);
+  }
+  /* Explicit gesture read: fill the dropdown from the backend list. */
+  function loadPresets() {
+    return get("/api/mic/eq/preset/list", null, "Presets", function (res) { applyPresetList(res.data || {}); });
+  }
+  /* Quiet variant for the {"type":"preset"} WS nudge (no toast on failure). */
+  function refreshPresets() { return quietGet("/api/mic/eq/preset/list", applyPresetList); }
+  /* Selecting a preset applies it, then re-reads + repaints the bands. */
+  function onPresetChange(sel) {
+    var name = sel && sel.value;
+    if (!name || name === PRESET_CUSTOM) return null;   /* Custom: nothing to apply */
+    var r = post("/api/mic/eq/preset/load", { name: name }, "Preset \"" + name + "\"");
+    if (r) r.then(function (res) { if (res && res.ok) { state.presetCurrent = name; loadEq(); } }, function () {});
+    return r;
+  }
+  /* '+ Save' prompts for a name, snaps the current live bands, then refreshes
+     the dropdown so the new preset shows up selected. The name prompt is an
+     IN-UI dialog (native system popups are forbidden in the frameless
+     WebEngine host — the same class as the no-native-<select> rule; mirrors
+     editors/clip.js confirmDialog). window.prompt is only a browser fallback. */
+  function mk(tag) { return document.createElement(tag); }
+  function doSavePreset(name) {
+    name = String(name == null ? "" : name).trim();
+    if (!name) return null;                            /* cancelled / empty */
+    var r = post("/api/mic/eq/preset/save", { name: name }, "Preset \"" + name + "\" saved");
+    if (r) r.then(function (res) { if (res && res.ok) { state.presetCurrent = name; loadPresets(); } }, function () {});
+    return r;
+  }
+  /* Returns true when the dialog was built; false when the DOM cannot host it
+     (caller then falls back to window.prompt). No node exists at rest. */
+  function openNameDialog(initial, onAccept) {
+    var body = document.body;
+    if (!body || typeof body.appendChild !== "function" || typeof document.createElement !== "function") return false;
+    var ov = mk("div");
+    ov.className = "pf-confirm";
+    ov.style.cssText = "position:fixed;inset:0;z-index:60;display:flex;align-items:center;"
+      + "justify-content:center;background:rgba(0,0,0,.5)";
+    var card = mk("div");
+    card.className = "pop show pfc-card";
+    card.style.cssText = "position:relative;width:min(420px,92vw)";
+    ov.appendChild(card);
+    var head = mk("div"); head.className = "ph2";
+    var title = mk("span"); title.className = "t2"; title.textContent = "Save preset";
+    head.appendChild(title); card.appendChild(head);
+    var pb = mk("div"); pb.className = "pb"; card.appendChild(pb);
+    var row = mk("div"); row.className = "sl"; pb.appendChild(row);
+    var lab = mk("span"); lab.className = "sll"; lab.textContent = "Name"; row.appendChild(lab);
+    var input = mk("input"); input.className = "pfn-input"; input.type = "text";
+    input.value = initial || ""; row.appendChild(input);
+    var btns = mk("div"); btns.className = "btnrow"; pb.appendChild(btns);
+    var sp = mk("div"); sp.className = "sp"; btns.appendChild(sp);
+    var cancel = mk("button"); cancel.className = "btn pfn-cancel"; cancel.textContent = "Cancel";
+    var accept = mk("button"); accept.className = "btn pri pfn-accept"; accept.textContent = "Save";
+    btns.appendChild(cancel); btns.appendChild(accept);
+    function close() { if (ov.parentNode) ov.parentNode.removeChild(ov); }
+    function commit() { var v = input.value; close(); onAccept(v); }
+    cancel.addEventListener("click", function (e) { if (e && e.preventDefault) e.preventDefault(); close(); });
+    accept.addEventListener("click", function (e) { if (e && e.preventDefault) e.preventDefault(); commit(); });
+    ov.addEventListener("click", function (e) { if (e && e.target === ov) close(); });
+    body.appendChild(ov);
+    if (typeof input.focus === "function") { try { input.focus(); } catch (e) {} }
+    return true;
+  }
+  function savePreset() {
+    var sel = presetSelect();
+    var initial = (sel && sel.value && sel.value !== PRESET_CUSTOM) ? sel.value : "";
+    if (openNameDialog(initial, doSavePreset)) return true;
+    if (typeof window.prompt !== "function") { err("Preset name unavailable"); return null; }
+    var name;
+    try { name = window.prompt("Preset name", initial); } catch (e) { return null; }
+    if (name === null || name === undefined) return null;
+    return doSavePreset(name);
+  }
+
+  /* Apply a `PF.models.mic` view-model (monitor etc.) — no wire shapes. */
+  function applyState(vm) {
+    var popEl = pop();
+    if (popEl && typeof vm.monitor === "boolean") {
+      var pills = popEl.querySelectorAll(".swpill");
+      for (var i = 0; i < pills.length; i++) {
+        var label = pills[i].querySelector("span");
+        if (label && String(label.textContent).indexOf("Monitor") >= 0) {
+          var sw = pills[i].querySelector(".sw");
+          if (sw) sw.classList.toggle("on", vm.monitor);
+        }
+      }
+    }
+    return vm;
+  }
+
+  /* ── Simple / Advanced tabs (demo-owned interaction) ───────────────────── */
+  function setTab(which, btn) {
+    var p = pop();
+    if (!p) return null;
+    var tabs = p.querySelectorAll(".mtab");
+    for (var i = 0; i < tabs.length; i++) tabs[i].classList.remove("on");
+    var sel = btn || p.querySelector('.mtab[data-mt="' + which + '"]');
+    if (sel) sel.classList.add("on");
+    var panes = p.querySelectorAll("[data-mp]");
+    for (var j = 0; j < panes.length; j++) {
+      panes[j].style.display = (panes[j].dataset.mp === which) ? "" : "none";
+    }
+    return which;
+  }
+
+  /* ── pop-out surface (open / clamp / drag / close) ─────────────────────── */
+  function show() {
+    var p = pop();
+    if (!p) return null;
+    p.classList.add("show");
+    var r = (typeof p.getBoundingClientRect === "function") ? p.getBoundingClientRect() : null;
+    var iw = (window.innerWidth || 0), ih = (window.innerHeight || 0);
+    if (r && iw) {
+      if (r.right > iw - 8) p.style.left = Math.max(8, iw - r.width - 24) + "px";
+      if (r.left < 8) p.style.left = "24px";
+      if (ih && r.bottom > ih - 8) p.style.top = Math.max(8, ih - r.height - 24) + "px";
+    }
+    return p;
+  }
+
+  function close() {
+    /* In a pop-out OS window the ✕ dismisses that window; inline it hides. */
+    var w = window.PF && window.PF.shell && window.PF.shell.window;
+    if (w && typeof w.isPopout === "function" && w.isPopout() &&
+        typeof w.closeSelf === "function" && w.closeSelf()) {
+      return null;
+    }
+    var p = pop();
+    if (p) p.classList.remove("show");
+    return p;
+  }
+
+  function wireDrag(p) {
+    var head = p.querySelector(".ph2");
+    if (!head || head.__pfMicDrag) return;
+    head.__pfMicDrag = true;
+    var dragging = false, sx = 0, sy = 0, ox = 0, oy = 0;
+    head.addEventListener("pointerdown", function (e) {
+      if (e.target && e.target.closest && e.target.closest("[data-close]")) return;
+      dragging = true;
+      p.classList.add("dragging");
+      var r = p.getBoundingClientRect();
+      ox = r.left; oy = r.top; sx = e.clientX; sy = e.clientY;
+      try { head.setPointerCapture(e.pointerId); } catch (x) {}
+      if (e.preventDefault) e.preventDefault();
+    });
+    head.addEventListener("pointermove", function (e) {
+      if (!dragging) return;
+      p.style.left = Math.max(4, ox + (e.clientX - sx)) + "px";
+      p.style.top = Math.max(4, oy + (e.clientY - sy)) + "px";
+    });
+    head.addEventListener("pointerup", function () {
+      dragging = false;
+      p.classList.remove("dragging");
+    });
+  }
+
+  /* ── hash routing (#mic) ───────────────────────────────────────────────── */
+  function hashRoute() {
+    var loc = window.location || {};
+    var h = String(loc.hash == null ? "" : loc.hash);
+    return h.replace(/^#\/?/, "");
+  }
+
+  function applyHash() {
+    if (hashRoute() === HASH) show();
+  }
+
+  function openEditor() { open(); return NAME; }
+
+  /* Host-aware open: raise the REAL Mic Settings OS window in the desktop host;
+     fall back to the inline overlay in a browser / inside the pop-out itself. */
+  function open() {
+    if (requestHostWindow()) return null;
+    return show();
+  }
+  function requestHostWindow() {
+    var w = window.PF && window.PF.shell && window.PF.shell.window;
+    if (!w || typeof w.openPopout !== "function") return false;
+    if (typeof w.isPopout === "function" && w.isPopout()) return false;
+    return !!w.openPopout("mic");   /* host route for Mic Settings */
+  }
+
+  function installDispatcher() {
+    var E = window.PF && window.PF.editors;
+    if (!E || typeof E.openEditor === "function") return;
+    E.openEditor = function (name) {
+      var ed = E[String(name == null ? "" : name)];
+      if (!ed) return false;
+      if (typeof ed.open === "function") { ed.open(); return true; }
+      if (typeof ed.show === "function") { ed.show(); return true; }
+      return false;
+    };
+  }
+
+  /* ── the mirror of panels/mic.js's `#popMic` takeover ──────────────────── */
+  function onClick(e) {
+    var t = e.target;
+    if (!t || !t.closest) return;
+    if (!t.closest("#popMic")) return;
+    if (t.closest("[data-close]")) { swallow(e); close(); return; }
+    var tab = t.closest(".mtab");
+    if (tab && tab.dataset && tab.dataset.mt) { swallow(e); setTab(tab.dataset.mt, tab); return; }
+    /* the consolidated preset Save is OURS (the sibling ignores it) */
+    var save = t.closest("#btnPresetSave");
+    if (save) { swallow(e); savePreset(); return; }
+    if (panelOwns()) return;                     /* frozen sibling owns the rest */
+    var sw = t.closest(".sw[data-sw]");
+    if (!sw) return;
+    swallow(e);
+    sw.classList.toggle("on");
+    postSwitch(sw, switchLabel(sw));
+  }
+
+  /* Paint the row's `.rv` chip from the slider's LIVE value while it moves. No
+     write — the surface paints immediately and the release (onChange) commits,
+     so the number tracks the thumb in real time instead of only on release. */
+  function onInput(e) {
+    var t = e.target;
+    if (!t || !t.closest || !t.closest("#popMic")) return;
+    if (!t.tagName || String(t.tagName).toLowerCase() !== "input" || t.type !== "range") return;
+    var block = t.closest(".block");
+    if (!block) return;
+    var route = rangeRoute(block);
+    if (!route) return;
+    var v = parseFloat(t.value);
+    if (!isFinite(v)) return;
+    var rv = block.querySelector ? block.querySelector(".rv") : null;
+    var fmt = RANGE_FMT[route];
+    var toWire = RANGE_MAP[route];
+    if (rv && fmt) rv.textContent = fmt(v, toWire ? toWire(v) : v);
+  }
+
+  function onChange(e) {
+    var t = e.target;
+    if (!t || !t.closest || !t.closest("#popMic")) return;
+    if (!t.tagName) return;
+    var tag = String(t.tagName).toLowerCase();
+    if (tag === "select") {
+      /* the consolidated preset dropdown is OURS (the sibling ignores it) */
+      if (t.id === "eqPreset") { onPresetChange(t); return; }
+      return;
+    }
+    if (tag !== "input" || t.type !== "range") return;
+    if (panelOwns()) return;
+    var block = t.closest(".block");
+    if (!block) return;
+    var v = parseFloat(t.value);
+    if (!isFinite(v)) return;
+    postRange(block, v);
+  }
+
+  function init() {
+    installDispatcher();
+    applyHash();
+    if (state.bound) return;
+    state.bound = true;
+    var p = pop();
+    if (p) wireDrag(p);
+    mountEq();                                   /* initial build only; no I/O */
+    hydrate();                                   /* pop-out only; no-op elsewhere */
+    /* cross-surface sync: repaint `#popMic` when any mic/preset write lands */
+    if (ownsSurface()) {
+      var w = window.PF && window.PF.ws;
+      if (w && typeof w.subscribe === "function") { try { w.subscribe(onWsMsg); } catch (e) {} }
+    }
+    document.addEventListener("click", onClick, true);
+    document.addEventListener("change", onChange, true);
+    /* live label paint while dragging (no POST — the release commits). */
+    document.addEventListener("input", onInput, true);
+    /* the preset dropdown opens an in-page menu (see openPresetMenu) */
+    document.addEventListener("mousedown", onPresetDown, true);
+    document.addEventListener("mousedown", onPresetDocDown, false);
+    document.addEventListener("keydown", onPresetKey, true);
+  }
+
+  window.PF = window.PF || {};
+  window.PF.editors = window.PF.editors || {};
+  window.PF.editors[NAME] = {
+    init: init,
+    open: open,
+    show: show,
+    close: close,
+    openEditor: openEditor,
+    setTab: setTab,
+    routeFor: routeFor,
+    switchLabel: switchLabel,
+    postSwitch: postSwitch,
+    postRange: postRange,
+    rangeRoute: rangeRoute,
+    setEqBand: setEqBand,
+    setEqEnabled: setEqEnabled,
+    loadEq: loadEq,
+    loadPresets: loadPresets,
+    savePreset: savePreset,
+    onPresetChange: onPresetChange,
+    mountEq: mountEq,
+    applyState: applyState,
+    hydrate: hydrate,
+    refresh: refresh,
+    RANGE_MAP: RANGE_MAP,
+    RANGE_FMT: RANGE_FMT,
+    RANGE_INV: RANGE_INV,
+    EQ_FREQS: EQ_FREQS
+  };
+})();

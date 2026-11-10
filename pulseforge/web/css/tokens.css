@@ -1,0 +1,67 @@
+:root{
+  --bg:#0B0D11; --win:#12161d; --s1:#161a22; --s2:#1b2029; --s3:#232a35;
+  --line:rgba(255,255,255,.07); --line2:rgba(255,255,255,.13);
+  --tx:#D3DAE3; --txd:#8C94A3; --txf:#5f6774;
+  --ac:#9CD4F7; --acd:#3DAEE9;
+  --amber:#E3B261; --green:#6FD68A; --red:#FF6B7A; --violet:#B18CF7;
+  --railw:72px; --wingw:350px; --r:17px; --r2:12px;
+  --meter-h:128px;
+  /* transparent margin around #frame in the frameless host, carrying the drop
+     shadow (and the rounded-window shape). Only used when html[data-standalone]. */
+  --gutter:18px;
+  /* locked main-window geometry — the mixer never stretches or squashes.
+     864x486 derived from two constraints (values are post-scale, x1.2):
+       (1) the SOUNDBOARD WING must not scroll -> 467px of content, 486 gives slack;
+       (2) proportion -> the fader is the hero (148px) and the meter sits just
+           under it (~128px = 0.86 ratio). All six strips are now geometrically
+           identical (the mic gear row was removed), so nothing is the binding
+           constraint for the meter any more. */
+  --main-w:864px; --main-h:486px;
+  --shadow:0 20px 48px -22px rgba(0,0,0,.9);
+}
+html[data-accent="emerald"]{--ac:#7FE3B0;--acd:#2FB57C}
+html[data-accent="violet"]{--ac:#B9A2F7;--acd:#7C5CFC}
+html[data-accent="amber"]{--ac:#E3B261;--acd:#C08A2E}
+html[data-accent="blue"]{--ac:#8FB6F5;--acd:#3E7FD8}
+html[data-accent="indigo"]{--ac:#A99BF7;--acd:#6C5CE0}
+html[data-accent="magenta"]{--ac:#E79BF7;--acd:#B85CD8}
+html[data-accent="rose"]{--ac:#F79BC8;--acd:#D85C93}
+html[data-accent="lime"]{--ac:#B6E36F;--acd:#7FB53A}
+/* custom accent: the user's own colour. theme.js sets --ac/--acd INLINE from the
+   chosen hex (see settings/theme), so this rule only needs to exist for the
+   selector to parse; the inline values win. */
+html[data-accent="custom"]{--ac:#9CD4F7;--acd:#3DAEE9}
+html[data-theme="light"]{
+  --bg:#E9ECF2; --win:#F6F8FB; --s1:#FFFFFF; --s2:#EEF1F6; --s3:#E2E7EF;
+  --line:rgba(0,0,0,.08); --line2:rgba(0,0,0,.14);
+  --tx:#1B2028; --txd:#4E5765; --txf:#7B8492;
+  --shadow:0 18px 40px -20px rgba(20,30,50,.35);
+}
+*{box-sizing:border-box;margin:0;padding:0}
+body{
+  font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Inter,Roboto,sans-serif;
+  background:var(--bg); color:var(--tx); height:100vh; overflow:hidden;
+  -webkit-font-smoothing:antialiased; font-size:14px;
+  /* The UI is drag/grab-driven (mixer strips, sliders, panning, DnD), so stray
+     text selection fights every gesture. Disable selection everywhere; real
+     text fields opt back in below. */
+  -webkit-user-select:none; user-select:none;
+}
+/* Editable / selectable-in-signal fields keep normal selection. */
+input, textarea, [contenteditable], [contenteditable="true"]{
+  -webkit-user-select:text; user-select:text;
+}
+button{font:inherit;cursor:pointer;border:0;background:none;color:inherit}
+.mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-variant-numeric:tabular-nums}
+.sp{flex:1 1 auto}
+::-webkit-scrollbar{width:11px;height:11px}
+::-webkit-scrollbar-thumb{background:rgba(140,150,170,.28);border-radius:6px;border:2px solid transparent;background-clip:padding-box}
+
+/* ── aurora backdrop (showpiece 1) ── */
+#aurora{position:fixed;inset:0;z-index:0;overflow:hidden;pointer-events:none;opacity:.55}
+
+/* ── P6-B accessibility tokens (NET-NEW: SPEC §10 correction #7) ──
+   The template shipped ZERO focus/aria/motion affordances. These tokens keep
+   the keyboard ring on the same accent ramp as the rest of the skin. They are
+   declarations only — nothing here paints at rest. */
+:root{--focus-ring:var(--ac);--focus-w:2px;--focus-off:2px}

@@ -25,6 +25,123 @@
   var METER_MIN = 56;
   var METER_MAX = 158;
 
+  /* ── rendered structure (SPEC §4.1) ──────────────────────────────────────
+     The six channel strips are RENDERED here, not by a mock: the P1 demo
+     layer is retired and the shell owns the mixer DOM. The markup below is
+     byte-for-byte the template's own render (the demo's `col()`), so the
+     resting appearance is unchanged. `fitMeters` (view.js) supplies the
+     per-strip `--meter-h` at runtime; a11y.js supplies role/aria. */
+  var CH = [
+    { id: "master", name: "MASTER", master: true, apps: "Main + Stream" },
+    { id: "game",   name: "GAME",   apps: "cs2.exe" },
+    { id: "chat",   name: "CHAT",   apps: "Discord" },
+    { id: "media",  name: "MEDIA",  apps: "Spotify" },
+    { id: "aux",    name: "AUX",    apps: "Firefox" },
+    { id: "mic",    name: "MIC",    mic: true, apps: "" }
+  ];
+
+  function colHTML(label, cls, val, mx) {
+    return '<div class="fcol"><span class="fcLab ' + cls + '">' + label + '</span>'
+      + '<div class="vbar"><div class="vf' + (cls === "s" ? " st" : "") + '" data-vu data-max="' + mx + '"></div>'
+      + '<div class="peak" style="bottom:0"></div><div class="clipLed"></div></div>'
+      + '<div class="fader" data-fader data-val="' + val + '"><div class="ftrack"></div><div class="ffill"></div><div class="fhand"></div></div>'
+      + '<span class="pct mono">' + Math.round(val * 100) + '%</span></div>';
+  }
+
+  /* The resting `.apps` text is the template's own authored placeholder (the
+     per-strip app label shown before any backend read). `refreshApps()` replaces
+     it with the LIVE routed app names for each channel. Keeping the placeholder
+     in the markup is what holds the resting render byte-identical (the pixel
+     harness serves no /api). */
+  function renderStrips() {
+    var host = document.getElementById("strips");
+    if (!host) return;
+    if (host.querySelector(".strip")) return;   /* idempotent: never double-render */
+    host.innerHTML = "";
+    for (var i = 0; i < CH.length; i++) {
+      var c = CH[i];
+      var el = document.createElement("div");
+      el.className = "strip" + (c.master ? " master" : "") + (c.mic ? " mic" : "");
+      el.dataset.ch = c.id;
+      var apps = (c.apps && c.apps.join) ? c.apps.join(", ") : c.apps;
+      var cols = c.master
+        ? colHTML("M", "m", "0.90", "94") + colHTML("S", "s", "0.72", "72")
+        : (c.mic ? colHTML("VOL", "m", "0.88", "42")
+                 : colHTML("STR", "s", "0.60", "66") + colHTML("VOL", "m", "0.78", "82"));
+      /* The MIC strip carries a settings GEAR (owner: "add a gear to the top
+         right of the mic vu and slider panel"). Only MIC changes, so every
+         other strip's markup stays byte-identical. The gear opens the Mic
+         Settings window through the editors dispatcher (host OS window in the
+         desktop app, inline overlay in a browser) — the same route the old
+         "Open full mic editor" button used. */
+      var head = c.mic
+        ? '<div class="srow"><div class="sname">' + c.name + '</div>'
+          + '<button class="sgear" id="btnMicGear" title="Mic settings" aria-label="Open mic settings">\u2699</button></div>'
+        : '<div class="sname">' + c.name + '</div>';
+      el.innerHTML = head
+        + '<div class="apps" data-apps="">' + apps + '</div>'
+        + '<div class="fwrap">' + cols + '</div>'
+        + (c.master ? "" : '<div class="tg"><button class="tbtn on g">STR</button><button class="tbtn">MUTE</button></div>');
+      host.appendChild(el);
+      if (c.mic) wireMicGear(el);
+    }
+  }
+
+  /* Open Mic Settings from the strip gear. Reuses the editor dispatcher so the
+     desktop host raises the real OS window and a browser falls back inline. */
+  function wireMicGear(strip) {
+    var g = strip.querySelector("#btnMicGear");
+    if (!g) return;
+    g.addEventListener("click", function (e) {
+      if (e.stopPropagation) e.stopPropagation();
+      if (e.preventDefault) e.preventDefault();
+      var E = window.PF && window.PF.editors;
+      if (E && typeof E.openEditor === "function") { try { E.openEditor("mic-settings"); return; } catch (x) {} }
+      var ed = E && E["mic-settings"];
+      if (ed && typeof ed.open === "function") { try { ed.open(); } catch (x) {} }
+    });
+  }
+
+  /* ── channel display: live routed-app names ──────────────────────────────
+     Each strip's `.apps` line lists the apps currently routed to that channel.
+     Groups are deduped (a browser holds several sink-inputs; the label should
+     read "Zen", not "Zen, Zen, Zen"). MASTER has no app list (it is the summed
+     bus) and keeps its authored label; MIC likewise (it is an input, not a
+     routed group). Empty groups read "none" rather than blank so the row keeps
+     its height. NO AUTO-I/O: only refreshApps() reads, on an explicit call or
+     the WS apps nudge — never at rest. */
+  function setAppsLabel(strip, text) {
+    var el = strip.querySelector(".apps");
+    if (el) el.textContent = text;
+  }
+  function applyApps(byGroup) {
+    var strips = document.querySelectorAll(".strip[data-ch]");
+    for (var i = 0; i < strips.length; i++) {
+      var ch = strips[i].dataset.ch;
+      if (ch === "master") continue;            /* summed bus: keep authored label */
+      if (ch === "mic") { setAppsLabel(strips[i], ""); continue; }
+      var names = (byGroup && byGroup[ch]) || [];
+      setAppsLabel(strips[i], names.length ? names.join(", ") : "none");
+    }
+  }
+  function refreshApps() {
+    var api = window.PF && window.PF.api;
+    if (!api || typeof api.get !== "function") return null;
+    var r;
+    try { r = api.get("/api/apps", null, { quiet: true }); } catch (e) { return null; }
+    if (!r || typeof r.then !== "function") return null;
+    r.then(function (res) {
+      if (!res || !res.ok) return;
+      var m = window.PF.models;
+      var byGroup = (m && typeof m.appsByGroup === "function") ? m.appsByGroup(res.data || {}) : {};
+      try { applyApps(byGroup); } catch (e) {}
+    }, function () {});
+    return r;
+  }
+  function onWsMsg(msg) {
+    if (msg && msg.type === "apps") { try { refreshApps(); } catch (e) {} }
+  }
+
   var raf = (typeof window !== "undefined" && window.requestAnimationFrame)
     ? window.requestAnimationFrame
     : function (cb) { return setTimeout(function () { cb(Date.now()); }, 16); };
@@ -271,9 +388,23 @@
     });
   }
 
-  /* ── meters ── */
+  /* ── meters ──
+     The VU feed arrives at ~30fps and every sample used to be written STRAIGHT
+     into `height`, so the bar stepped between frames and read as jagged. We now
+     ease toward each sample with ASYMMETRIC ballistics (quick attack, slower
+     release — what a real meter does) on a self-terminating rAF loop: it runs
+     only while a meter is still converging and stops the instant it settles, so
+     there is no idle CPU cost. With NO VU feed (the static pixel harness) the
+     loop never starts and nothing is painted, leaving the resting render
+     exactly as it was. The peak-hold marker and clip LED follow the TRUE sample
+     rather than the eased display, so a real transient still registers at full
+     height even while the bar is still rising to meet it. */
   var lastVu = null;
   var vuScheduled = false;
+  var vuAnim = 0;                 /* rAF id while meters are converging */
+  var VU_RISE = 0.5;              /* fraction of the gap closed per frame (up) */
+  var VU_FALL = 0.16;             /* ...and per frame (down) — slower = smoother */
+  var VU_EPS = 0.1;               /* converge threshold, in percent */
 
   function num(v) { return (typeof v === "number" && isFinite(v)) ? v : 0; }
 
@@ -299,34 +430,55 @@
     return Array.prototype.slice.call(document.querySelectorAll(".strip .vf[data-vu]"));
   }
 
-  function paint(vu) {
+  function meterKind(m) {
+    var col = m.closest(".fcol");
+    var lab = col ? col.querySelector(".fcLab") : null;
+    var labText = lab ? lab.textContent.trim().toUpperCase() : "";
+    return (labText === "STR" || labText === "S") ? "str" : "vol";
+  }
+
+  /* where this meter WANTS to be, from the newest sample */
+  function targetPct(m) {
+    var strip = m.closest(".strip");
+    var peak = peakFor(strip ? strip.dataset.ch : null, meterKind(m), lastVu);
+    return Math.max(0, Math.min(100, peak * 100));
+  }
+
+  function step() {
+    vuAnim = 0;
     var bars = meterEls();
+    var moving = false;
     for (var i = 0; i < bars.length; i++) {
       var m = bars[i];
-      var strip = m.closest(".strip");
-      var col = m.closest(".fcol");
-      var lab = col ? col.querySelector(".fcLab") : null;
-      var labText = lab ? lab.textContent.trim().toUpperCase() : "";
-      var kind = (labText === "STR" || labText === "S") ? "str" : "vol";
-      var peak = peakFor(strip ? strip.dataset.ch : null, kind, vu);
-      var pct = Math.max(0, Math.min(100, peak * 100));
-      m.style.height = pct.toFixed(1) + "%";
+      var target = targetPct(m);
+      var shown = (typeof m._shown === "number") ? m._shown : 0;
+      var gap = target - shown;
+      if (Math.abs(gap) <= VU_EPS) {
+        shown = target;
+      } else {
+        shown += gap * (gap > 0 ? VU_RISE : VU_FALL);
+        moving = true;
+      }
+      m._shown = shown;
+      m.style.height = shown.toFixed(1) + "%";
+      /* peak-hold + clip LED ride the TRUE sample, not the eased display */
       var hold = parseFloat(m.dataset.hold) || 0;
-      if (pct > hold) hold = pct; else hold = Math.max(0, hold - 1.6);
+      if (target > hold) hold = target; else hold = Math.max(0, hold - 1.6);
       m.dataset.hold = String(hold);
       var pk = m.parentNode ? m.parentNode.querySelector(".peak") : null;
       if (pk) pk.style.bottom = hold + "%";
       var led = m.parentNode ? m.parentNode.querySelector(".clipLed") : null;
-      if (led) led.classList.toggle("on", pct >= 98);
+      if (led) led.classList.toggle("on", target >= 98);
     }
+    if (moving) vuAnim = raf(step);
   }
 
   function schedulePaint() {
-    if (vuScheduled) return;
+    if (vuAnim || vuScheduled) return;   /* a converging loop already reads lastVu */
     vuScheduled = true;
     raf(function () {
       vuScheduled = false;
-      paint(lastVu);
+      step();
     });
   }
 
@@ -404,6 +556,7 @@
 
   function init() {
     var i;
+    renderStrips();
     var faders = document.querySelectorAll(".strip .fader[data-fader]");
     for (i = 0; i < faders.length; i++) bindFader(faders[i]);
     var toggles = document.querySelectorAll(".strip .tbtn");
@@ -413,18 +566,36 @@
     /* reflect saved state (backend is truth); reads only, tolerant */
     loadState();
 
+    /* channel display: replace the authored placeholder app names with the LIVE
+       routed set. Skipped in a pop-out window (html[data-popout] hides #app, so
+       the strips are invisible there and the read would be pure waste). */
+    if (!isPopout()) refreshApps();
+
     if (!bound) {
       bound = true;
-      window.addEventListener("resize", fitMeters);
-      if (typeof ResizeObserver !== "undefined") {
-        var host = document.getElementById("strips");
-        if (host) { ro = new ResizeObserver(function () { fitMeters(); }); ro.observe(host); }
+      /* NOTE: FITMTERS WIRING LIVES IN core/view.js ONLY. This module used to add
+         its OWN `window.resize` listener AND a second ResizeObserver, so every
+         resize ran fitMeters 2-3x (measured: 15 resize events -> 45 runs), each
+         forcing a synchronous layout — which is what made the UI jitter while the
+         window animated. `PF.view.fitMeters()` (called just above) already wires
+         a coalesced listener + observer, so doing it again here was pure
+         duplicate work. Kept `ro` declared for API stability. */
+      /* apps appear/exit -> the backend signposts {"type":"apps"}; repaint the
+         per-channel app labels. (Only in a window that can show them.) */
+      var ws0 = window.PF && window.PF.ws;
+      if (ws0 && typeof ws0.subscribe === "function" && !isPopout()) {
+        try { ws0.subscribe(onWsMsg); } catch (e) {}
       }
     }
 
     /* subscribe to the VU push (push-only; never poll levels) */
     var w = window.PF && window.PF.ws;
     if (w && typeof w.start === "function") { try { w.start(onVu); } catch (e) {} }
+  }
+
+  function isPopout() {
+    var w = window.PF && window.PF.shell && window.PF.shell.window;
+    return !!(w && typeof w.isPopout === "function" && w.isPopout());
   }
 
   window.PF = window.PF || {};
@@ -435,6 +606,8 @@
     applyVu: applyVu,
     setAllMuted: setAllMuted,
     fitMeters: fitMeters,
+    refreshApps: refreshApps,
+    applyApps: applyApps,
     THROTTLE_MS: THROTTLE_MS
   };
 })();

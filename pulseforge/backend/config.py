@@ -41,6 +41,34 @@ DEFAULT_CONFIG = {
         "muted": False,
         "mono_check": False,
     },
+    # Window behaviour (Settings > Window). `remember` restores the last
+    # user-resized geometry (the launch size is otherwise the fixed wing-closed
+    # content size); `ontop` keeps the window above others; `start_minimized`
+    # launches to the tray. `geometry` is written by the host when remember is on.
+    "window": {
+        "remember": False,
+        "ontop": True,
+        "start_minimized": False,
+        "geometry": None,
+        # UI scale percent (Settings > Window). Scales the WHOLE UI: QML
+        # WebEngineView.zoomFactor = scale/100 on all four views, and every OS
+        # window size is multiplied by the same factor (the host is the ONE
+        # place that multiplies; the page stays scale-agnostic).
+        "scale": 100,
+    },
+    # Appearance / UI preferences (accent, finish, theme, wing width, tab).
+    # These used to live ONLY in WebEngine localStorage, which the WebEngine
+    # profile never flushed to disk on the app's os._exit(0) shutdown path, so
+    # the accent colour reset to cyan on every restart. The durable copy lives
+    # here (config.json) and is mirrored to/from localStorage by the UI.
+    "ui": {
+        "accent": "cyan",
+        "accentCustom": "",
+        "finish": "flat",
+        "theme": "dark",
+        "wing": 292,
+        "tab": None,
+    },
     "sample_rate": 48000,
 }
 

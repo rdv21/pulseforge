@@ -12,6 +12,8 @@ import sys
 import os
 import math
 import time
+import queue
+import threading
 import struct
 import subprocess
 import re
@@ -71,10 +73,27 @@ class PulseForgeBridge(QObject):
         self._vu_timer.setInterval(33)
         self._vu_timer.timeout.connect(self._push_vu)
 
-        # App refresh timer
+        # App refresh: EVENT-DRIVEN (pactl subscribe) with a slow safety net.
+        # The old 10 s blind poll emitted appsChanged whether or not anything
+        # changed. Now `pactl subscribe` reports sink-input appear/disappear, the
+        # watcher thread queues a token, and a short Qt-thread drain (below) runs
+        # the (fingerprint-deduped) refresh — so a new/exited app pushes within
+        # ~250 ms instead of up to 10 s. The 30 s timer is a fallback for the
+        # case where `pactl subscribe` dies; it is deduped so it stays silent
+        # when nothing changed (e.g. a group change made outside the app).
+        self._app_events: "queue.Queue[str]" = queue.Queue()
+        self._apps_fingerprint = None
+        self._app_watch_stop = threading.Event()
+        self._app_watch_thread: Optional[threading.Thread] = None
+        self._timers_started = False
+
         self._app_timer = QTimer(self)
-        self._app_timer.setInterval(10000)
+        self._app_timer.setInterval(30000)
         self._app_timer.timeout.connect(self._refresh_apps)
+
+        self._app_event_timer = QTimer(self)
+        self._app_event_timer.setInterval(250)
+        self._app_event_timer.timeout.connect(self._drain_app_events)
 
         # Routing check timer
         self._route_timer = QTimer(self)
@@ -114,14 +133,16 @@ class PulseForgeBridge(QObject):
         self._restore_mic_stream()
         self._setup_vu_meters()
         self._refresh_devices()
-        self._refresh_apps()
+        self._refresh_apps(force=True)      # first publish, always emit
         self._start_soundboard_recording()
 
-        self._vu_timer.start()
-        self._app_timer.start()
-        self._route_timer.start()
-        self._fader_sync_timer.start()
-        self._device_timer.start()
+        self._start_app_watcher()
+        # Timers can only arm once a QApplication exists. The QML entry point
+        # creates the app before start(); the QtWebEngine host creates it AFTER,
+        # so there it must arm them via start_timers() (called by ui_host once
+        # the app is up).
+        if self._qt_app_ready():
+            self.start_timers()
 
         self.statusMessage.emit("PulseForge ready")
 
@@ -136,10 +157,41 @@ class PulseForgeBridge(QObject):
         monitor_map["mic"] = ("pulseforge.mic.processed", 1)
         self._soundboard.start_all_recording(monitor_map)
 
+    def _qt_app_ready(self) -> bool:
+        try:
+            return QApplication.instance() is not None
+        except Exception:
+            return False
+
+    def start_timers(self) -> bool:
+        """Arm the bridge's six Qt timers. Idempotent.
+
+        MUST be called with a live QApplication: a `QTimer.start()` that runs
+        before any QApplication exists looks fine but NEVER arms — not even once
+        the app is later created (verified in isolation: 0 fires where a control
+        timer fired 9). `launch.py` builds the bridge and calls `start()` before
+        `ui_host` creates the QApplication, so every bridge timer was silently
+        dead in the desktop app: app auto-routing (`_route_timer`), fader sync
+        and device/hotplug detection all never ran. The QML path was unaffected
+        because it creates the app first.
+        """
+        if self._timers_started:
+            return False
+        self._timers_started = True
+        self._vu_timer.start()
+        self._app_timer.start()
+        self._app_event_timer.start()
+        self._route_timer.start()
+        self._fader_sync_timer.start()
+        self._device_timer.start()
+        return True
+
     def stop(self):
         """Clean shutdown — stop everything and remove PipeWire objects."""
         self._vu_timer.stop()
         self._app_timer.stop()
+        self._app_event_timer.stop()
+        self._stop_app_watcher()
         self._route_timer.stop()
         self._fader_sync_timer.stop()
         self._device_timer.stop()
@@ -747,12 +799,104 @@ class PulseForgeBridge(QObject):
         self._refresh_devices()
         self.statusMessage.emit(msg or "Audio graph re-synced")
 
-    def _refresh_apps(self):
+    def _refresh_apps(self, force: bool = False):
+        """Recompute the app list and emit appsChanged ONLY when it changed.
+
+        `force=True` emits regardless (used for the initial publish). The
+        fingerprint covers what a client renders: each stream's routing key, its
+        sink-input id and its group. Ordering is normalised, so a mere reorder of
+        `pactl` output cannot masquerade as a change. Deduping is what turns the
+        fallback timer and `change`-heavy event storms into a no-op.
+        """
         try:
             apps = app_router.list_all_apps()
+            fp = tuple(sorted(
+                (str(getattr(a, "name", "") or getattr(a, "description", "") or ""),
+                 int(getattr(a, "id", -1)), str(g))
+                for a, g in apps
+            ))
+            if not force and fp == self._apps_fingerprint:
+                return
+            self._apps_fingerprint = fp
             self.appsChanged.emit()
         except Exception as e:
             print(f"Error refreshing apps: {e}")
+
+    # ─── App appear/disappear watcher (event-driven, no polling) ───
+    def _start_app_watcher(self):
+        """Start the `pactl subscribe` reader thread (idempotent)."""
+        if self._app_watch_thread is not None and self._app_watch_thread.is_alive():
+            return
+        self._app_watch_stop.clear()
+        self._app_watch_thread = threading.Thread(
+            target=self._app_watch_loop, name="pf-app-watch", daemon=True
+        )
+        self._app_watch_thread.start()
+        print("  AppWatcher: watching pactl subscribe for sink-input changes")
+
+    def _stop_app_watcher(self):
+        self._app_watch_stop.set()
+        t = self._app_watch_thread
+        if t is not None and t.is_alive():
+            t.join(timeout=2.0)
+        self._app_watch_thread = None
+
+    def _app_watch_loop(self):
+        """Read `pactl subscribe`; queue a refresh on sink-input new/remove.
+
+        Runs OFF the Qt thread — it only writes to a thread-safe queue; the
+        Qt-thread drain timer does the work. Restarts the stream if pactl exits.
+        A sink-input `new`/`remove` is a real app appearing/disappearing.
+        (`change` is deliberately ignored: it fires on every volume tick —
+        including PulseForge's own loopback ramps — which would churn the
+        subprocess for nothing. Group moves the app performs emit explicitly;
+        external moves are caught by the 30 s fallback.)
+        """
+        while not self._app_watch_stop.is_set():
+            proc = None
+            try:
+                proc = subprocess.Popen(
+                    ["pactl", "subscribe"],
+                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                    text=True, bufsize=1,
+                )
+                # readline(), NOT `for line in proc.stdout`: the iterator form
+                # read-aheads into an internal buffer and can sit on a small
+                # burst of events until more data arrives. readline() returns
+                # each line as soon as pactl writes it.
+                while not self._app_watch_stop.is_set():
+                    line = proc.stdout.readline()
+                    if not line:
+                        break
+                    if "sink-input" not in line:
+                        continue
+                    if ("'new'" in line) or ("'remove'" in line):
+                        try:
+                            self._app_events.put(line.strip())
+                        except Exception:
+                            pass
+            except Exception as e:
+                print(f"  AppWatcher: {e}")
+            finally:
+                if proc is not None:
+                    try:
+                        proc.terminate()
+                    except Exception:
+                        pass
+            if not self._app_watch_stop.is_set():
+                time.sleep(1.0)      # backoff before restarting the stream
+
+    def _drain_app_events(self):
+        """Qt-thread: coalesce queued pactl events into ONE (deduped) refresh."""
+        got = False
+        while True:
+            try:
+                self._app_events.get_nowait()
+                got = True
+            except queue.Empty:
+                break
+        if got:
+            self._refresh_apps()
 
     def _refresh_routing(self):
         try:
@@ -800,11 +944,13 @@ class PulseForgeBridge(QObject):
     @Slot(result='QVariant')
     def getAuxInputDevices(self):
         """Sources selectable for the Aux external-input route (none → "None")."""
-        saved = self._config.get("devices", {}).get("aux_input", "")
+        saved = self._config.get("devices", {}).get("aux_input", "") or ""
         result = [{"name": "None", "id": -1, "internal": "", "is_default": not saved}]
-        for s in self._input_source_list(saved):
-            s["is_default"] = False
-            result.append(s)
+        # Keep the per-source is_default that _input_source_list already computed
+        # (s.name == saved) so the currently-routed aux source shows as selected.
+        # Overwriting it to False left NOTHING marked whenever an aux source was
+        # set, so the dropdown could not show which source was active.
+        result.extend(self._input_source_list(saved))
         return result
 
     @Slot(result='QVariant')
@@ -1494,13 +1640,36 @@ class PulseForgeBridge(QObject):
             group: target group (game/chat/media/aux)
             sink_input_id: pactl sink-input index
         """
-        sink_name = pw._VIRTUAL_SINK_INTERNAL.get(group, group)
-        sink_index = pw.get_sink_index_by_name(sink_name)
-        if sink_index is not None:
-            pw.move_stream_to_sink(sink_input_id, sink_index)
-            print(f"  Route: {app_name} → {group} (sink-input #{sink_input_id} → sink #{sink_index})")
-        else:
+        group = str(group or "")
+        target_sink = None
+        if group:
+            sink_name = pw._VIRTUAL_SINK_INTERNAL.get(group, group)
+            target_sink = pw.get_sink_index_by_name(sink_name)
+
+        # Routing is stored PER APP KEY, so move EVERY stream of this app, not
+        # just the single id handed in. A browser holds several sink-inputs;
+        # moving only the first left the others on their old sink while the UI
+        # reported the whole app as moved (the reported "routes wrong" bug).
+        stream_ids = []
+        try:
+            for stream in pw.list_sink_inputs():
+                key = stream.name or stream.description
+                if key == app_name:
+                    stream_ids.append(stream.id)
+        except Exception as e:
+            print(f"  Route: stream enumeration failed: {e}")
+
+        if target_sink is not None:
+            if not stream_ids and isinstance(sink_input_id, int) and sink_input_id >= 0:
+                stream_ids = [sink_input_id]
+            for sid in stream_ids:
+                pw.move_stream_to_sink(sid, target_sink)
+            print(f"  Route: {app_name} → {group} ({len(stream_ids)} stream(s) "
+                  f"{stream_ids} → sink #{target_sink})")
+        elif group:
             print(f"  Route: failed to find sink for group '{group}'")
+        else:
+            print(f"  Route: {app_name} → Unrouted (persisted only)")
         
         # Persist the routing using binary name as key
         routing = config.load_routing()
@@ -1747,13 +1916,39 @@ class PulseForgeBridge(QObject):
 
     @Slot(str)
     def setSoundboardOutput(self, target: str):
-        """Set the soundboard output target (PipeWire sink name).
+        """Set the soundboard output bus: pulseforge_aux or pulseforge_stream.
 
-        Options: pulseforge_gaming (main mix), pulseforge_game, pulseforge_chat,
-                pulseforge_media, pulseforge_aux, pulseforge_stream
+        Only those two are valid (SPEC §2.16); the backend falls back to
+        Stream for anything else. Main mix is an independent toggle below.
         """
         self._soundboard.set_output_target(target)
-        self.statusMessage.emit(f"Soundboard output: {target}")
+        self.statusMessage.emit(
+            f"Soundboard output: {self._soundboard.get_output_target()}"
+        )
+
+    @Slot(result=bool)
+    def getSoundboardMainMix(self):
+        """Return the persisted Main-mix toggle (default true)."""
+        return self._soundboard.get_main_mix()
+
+    @Slot(bool)
+    def setSoundboardMainMix(self, enabled: bool):
+        """Persist the Main-mix toggle; bites on the Stream target."""
+        self._soundboard.set_main_mix(enabled)
+        self.statusMessage.emit(
+            f"Soundboard main mix: {'on' if enabled else 'off'}"
+        )
+
+    @Slot(result=str)
+    def getSoundFolder(self):
+        """Return the sound folder path, creating it if missing."""
+        return self._soundboard.get_sound_folder()
+
+    @Slot(str)
+    def setSoundFolder(self, path: str):
+        """Set + create the sound folder; returns the resolved path."""
+        resolved = self._soundboard.set_sound_folder(path)
+        self.statusMessage.emit(f"Sound folder: {resolved}")
 
     @Slot(result=bool)
     def isRecordingEnabled(self):
@@ -1786,16 +1981,21 @@ class PulseForgeBridge(QObject):
 
     @Slot(str)
     def startChannelRecording(self, channel: str):
-        """Start recording a channel into a 15s ring buffer."""
-        from .backend import pipewire_ctl as pw
-        internal = pw._VIRTUAL_SINK_INTERNAL.get(channel, f"pulseforge_{channel}")
-        monitor = f"{internal}.monitor"
-        self._soundboard.start_recording(channel, monitor)
+        """Start recording a channel into a 15s ring buffer.
+
+        Uses SoundboardBackend.start_channel_recording(), which builds the
+        recorder from the source map registered at startup — so the capture-wing
+        chip path and the always-on startup path create identical recorders.
+        (The old body called a `start_recording` method that never existed on the
+        backend, so every channel/start POST raised AttributeError and the
+        capture-wing chips could not actually start a recorder.)
+        """
+        return self._soundboard.start_channel_recording(channel)
 
     @Slot(str)
     def stopChannelRecording(self, channel: str):
         """Stop recording a channel."""
-        self._soundboard.stop_recording(channel)
+        return self._soundboard.stop_channel_recording(channel)
 
     @Slot(str, result=bool)
     def isChannelRecording(self, channel: str):
@@ -1833,6 +2033,15 @@ class PulseForgeBridge(QObject):
     def setClipTrim(self, trim_start: float, trim_end: float):
         """Set the trim region on the current clip (seconds)."""
         self._soundboard.set_clip_trim(trim_start, trim_end)
+
+    @Slot(float)
+    def playClipPreviewAt(self, offset: float):
+        """Play the current trimmed clip starting at ``offset`` seconds into it.
+
+        Used by the editor's seek bar: Preview resumes from where the user
+        scrubbed instead of always restarting at the trim start.
+        """
+        self._soundboard.play_clip_preview(offset)
 
     @Slot()
     def playClipPreview(self):

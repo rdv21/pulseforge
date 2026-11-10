@@ -105,22 +105,92 @@ def _pop_web_port(argv):
     return port
 
 
+def _pop_control_port(argv):
+    """Peek ``--control-port`` (default 8790) WITHOUT consuming it.
+
+    ``ui_host`` parses its own ``--control-port``, so leave the tokens in
+    ``argv`` for it; we only need the value here to probe the live instance's
+    control socket before starting a second backend.
+    """
+    default = 8790
+    for i, arg in enumerate(argv):
+        if arg.startswith("--control-port="):
+            try:
+                return int(arg.split("=", 1)[1])
+            except ValueError:
+                return default
+        if arg == "--control-port" and i + 1 < len(argv):
+            try:
+                return int(argv[i + 1])
+            except ValueError:
+                return default
+    return default
+
+
 def _run_qml():
     from pulseforge.main import main as qml_main
     qml_main()
 
 
 def _run_host(argv):
-    """Bring the backend up, then run the QtWebEngine host against it."""
+    """Bring the backend up, then run the QtWebEngine host against it.
+
+    **Single-instance guard.** PulseForge minimizes to the tray (it does not
+    quit on window close), so clicking the pinned taskbar/launcher entry while
+    it is already running used to start a WHOLE second backend: a fresh set of
+    virtual channels/recorders was spun up, then ``WebServer.start`` failed to
+    bind 0.0.0.0:8765 ("Address already in use") and the second process died —
+    leaving the owner a "channels started again" notification and no window.
+    We now probe the running host's control socket first; if it answers, we ask
+    it to show/raise the existing window and exit without touching PipeWire.
+    """
     from pulseforge.main import PulseForgeBridge
     from pulseforge.backend.web_server import WebServer
-    from pulseforge.ui_host import main as host_main
+    from pulseforge.ui_host import main as host_main, _http_get_json
+    import fcntl
 
     web_port = _pop_web_port(argv)
+    control_port = _pop_control_port(argv)
+
+    # Race-safe single-instance guard. The control-socket probe below handles
+    # the ordinary "already running" case; the flock closes the narrow window
+    # where two launches start at once and BOTH would bring up a backend
+    # (touching PipeWire) before one fails on the :8765 bind. Take an exclusive
+    # lock keyed on the control port; if it is already held, another instance is
+    # starting or live, so raise it and exit rather than duplicate the graph.
+    lock_path = os.path.join(
+        os.environ.get("XDG_RUNTIME_DIR", "/tmp"),
+        f"pulseforge-host-{control_port}.lock",
+    )
+    lock_fh = open(lock_path, "w")
+    try:
+        fcntl.flock(lock_fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        # Someone holds it: ask that instance to show its window, then leave.
+        _http_get_json("127.0.0.1", control_port, "/show")
+        print("[pulseforge] already running (lock held); raised existing window.", flush=True)
+        return 0
+
+    # Is another PulseForge host already live on the control port?
+    status = _http_get_json("127.0.0.1", control_port, "/status")
+    if isinstance(status, dict) and status.get("ready"):
+        _http_get_json("127.0.0.1", control_port, "/show")
+        print("[pulseforge] already running; raised existing window.", flush=True)
+        return 0
+
     bridge = PulseForgeBridge()
     bridge.start()
     web_server = WebServer(bridge, port=web_port)
     web_server.start()
+
+    # App routing changes when apps launch/exit. The bridge computes the list on
+    # its own timer and emits appsChanged; signpost every WS client so the App
+    # Routing pane repaints without polling. Guarded: a missing signal must not
+    # take the host down.
+    try:
+        bridge.appsChanged.connect(lambda: web_server.broadcast_type("apps"))
+    except Exception:
+        pass
 
     done = [False]
 
@@ -147,7 +217,10 @@ def _run_host(argv):
     signal.signal(signal.SIGINT, _sig)
 
     try:
-        return host_main(argv)
+        # The bridge was started before any QApplication existed, so its Qt
+        # timers could not arm; hand it a callback that runs once ui_host has
+        # created the app and an event dispatcher is live.
+        return host_main(argv, on_app_ready=bridge.start_timers)
     finally:
         cleanup()
 
