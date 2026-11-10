@@ -7,12 +7,19 @@
      visible again (was a Δ2/channel collapse); --txd now 8.8:1 on --bg,
      6.5:1 on --s3, still > --txf. */
   --ac:#9CD4F7; --acd:#3DAEE9;
+  /* Text painted ON the accent (the primary CTA gradient --ac→--acd). Dark
+     accents are pastel, so the on-accent ink is near-black; in light the accents
+     invert to dark blue, so it flips to white (PF-visual polish pass 2). */
+  --ac-contrast:#06121c;
   --amber:#E3B261; --green:#6FD68A; --red:#FF6B7A; --violet:#B18CF7;
   /* Semantic *ink* tokens: the colour a semantic hue is painted with when it is
      used as TEXT/label on a surface or on its own tinted fill. Equal to the base
      palette in dark; darkened in light so each clears WCAG AA there. This is the
      "label-on-fill" ink the strip/clip labels need (PF-followup-6 a/b); the base
-     --amber/--green/... stay free for fills, borders, glows and dots. */
+     --amber/--green/... stay free for fills, borders, glows and explicit dots.
+     Marks painted `background:currentColor` (.chchip i, .chc .d, .sbmix .mixled)
+     do adopt the ink in light — intended (a pastel dot on a light strip is
+     near-invisible); byte-identical in dark. */
   --amber-ink:var(--amber); --green-ink:var(--green);
   --violet-ink:var(--violet); --red-ink:var(--red);
   --railw:72px; --wingw:350px; --r:17px; --r2:12px;
@@ -55,6 +62,10 @@ html[data-theme="light"]{
      #155F93 = 5.7:1 on --bg, 5.5:1 worst-case --s3, 5.4:1 on the strip
      (PF-followup-6 d: headroom). Per-accent ramps follow below. */
   --ac:#155F93; --acd:#0E4C77;
+  /* On-accent ink flips to white: #FFFFFF clears >=5.85:1 on every light accent
+     ramp (worst lime --ac #47700F; default accent is 6.8:1 top / 9.1:1 bottom),
+     where the dark #06121c collapsed to 2.1-2.8:1 (the pass-2 regression). */
+  --ac-contrast:#FFFFFF;
   /* Semantic inks: darkened so each clears >=4.5:1 on the light strip AND on its
      own tinted fill. green #166B2E 5.2:1 strip / 4.9:1 on the green fill;
      amber #7A4E0E 5.7:1 strip / 5.2:1 on the amber fill; violet #6B3FBF 5.4:1;

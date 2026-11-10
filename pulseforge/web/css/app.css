@@ -1047,7 +1047,7 @@ html[data-popout][data-pfview] .pop.show{top:calc(var(--gutter) + 44px) !importa
 #popClip .chip.src{color:var(--amber-ink);border-color:color-mix(in srgb,var(--amber) 35%,transparent)}
 #popClip .btn{font-size:11px;padding:6px 12px;border-radius:9px;background:var(--s2);border:1px solid var(--line);color:var(--txd);cursor:pointer;transition:.12s}
 #popClip .btn:hover{border-color:var(--line2);color:var(--tx)}
-#popClip .btn.pri{background:linear-gradient(145deg,var(--ac),var(--acd));color:#06121c;border:0;font-weight:700}
+#popClip .btn.pri{background:linear-gradient(145deg,var(--ac),var(--acd));color:var(--ac-contrast);border:0;font-weight:700}
 #popClip .btn.dng{color:var(--red-ink);border-color:rgba(255,107,122,.35)}
 #popClip .btn.ghost{background:transparent}
 #popClip .btn.sm{padding:4px 9px;font-size:10px}
