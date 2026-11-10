@@ -457,12 +457,23 @@ class BiquadPeak:
         x1, x2, y1, y2 = state
         blen = len(block)
 
-        # PF-perf-1: identity band (gain_db == 0 dB). Skipping the recursion is
-        # exact here: with b == a the transfer function is H(z) == 1, so the
-        # output IS the input. We still advance the delay-line state to match
-        # what a real pass would have stored (x and y both track the signal), so
-        # a later gain change resumes from a valid state instead of a stale one.
-        if self._unity:
+        # PF-perf-1: identity band (gain_db == 0 dB). When the float32 numerator
+        # bit-equals the denominator, H(z) == 1 mathematically, so returning the
+        # block is the correct pass-through. The LEGACY recursion is not bit-exact
+        # identity, though: its two near-cancelling terms leave a small,
+        # non-accumulating float32 residual. Worse, after a non-unity -> unity
+        # gain change the delay line still holds the previous boosted filter's
+        # output (x1 != y1), which the legacy recursion rings out over a block or
+        # two — bypassing then would DROP that ring-out (an audible click).
+        #
+        # So bypass ONLY while the delay line is already consistent
+        # (x1 == y1 and x2 == y2): then y[n] tracks x[n] and the state stays
+        # consistent, so the skip differs from the legacy recursion only by the
+        # removed residual it also has in steady state. When the state is
+        # inconsistent we fall through and run the legacy recursion for this
+        # block, reproducing its ring-out bit-for-bit. Net effect: 0 recursive
+        # loops for the steady flat-EQ default, and no gain-change click.
+        if self._unity and x1 == y1 and x2 == y2:
             if blen > 0:
                 x1n = block[-1]
                 y1n = float(block[-1])
@@ -735,8 +746,10 @@ class AmbientNoiseReduction:
         # thread. Every buffer below is written with ``out=``/in-place ops that
         # reproduce the ORIGINAL operand order and dtypes bit-for-bit (see
         # tests/test_perf_optimizations.py). Dtypes match what numpy promotes to
-        # here: rfft(float32) -> complex64, so the whole magnitude/subtraction
-        # chain is float32, while the OLA accumulators stay float64.
+        # here: rfft(float32) -> complex64 (numpy's single-precision FFT on
+        # 2.5.x), so the whole magnitude/subtraction chain is float32, while the
+        # OLA accumulators stay float64. If a future numpy returned complex128
+        # for a float32 input these scratch dtypes would need widening too.
         self._winbuf = np.empty(self.N, dtype=np.float32)       # inwin * win
         self._mag = np.empty(self.BINS, dtype=np.float32)
         self._sub = np.empty(self.BINS, dtype=np.float32)

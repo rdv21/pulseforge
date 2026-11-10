@@ -264,18 +264,27 @@ def _ref_eq(bands, block):
 
 _DEFAULT_FREQS = [60, 120, 250, 500, 1000, 2000, 4000, 8000]
 
-# Documented tolerance for the unity-band skip.
+# Documented bound for the unity-band skip.
 #
-# Skipping an all-unity band is the analytically EXACT identity: when the
-# float32 numerator and denominator are bit-equal, H(z) == 1, so the output IS
-# the input (see test_eq_all_unity_bands_are_exact_identity). The reference does
-# NOT short-circuit, so its two near-cancelling recursive terms leave float32
-# rounding in the output — the skip removes that rounding rather than adding
-# error. For the default 8-band config the K=500 adversarial-stream worst case
-# measured 1.45e-4 (relative to the stream peak, i.e. ~ -76 dBFS) and does not
-# accumulate across blocks; the bound below leaves ~7x headroom. The worst case
-# over swept low-freq/high-Q configs was 9.3e-4, still inside this bound.
-_UNITY_SKIP_REL_TOL = 1e-3
+# A unity band is mathematically the identity (H(z) == 1 when the float32
+# numerator bit-equals the denominator), but the LEGACY recursion is not: its
+# two near-cancelling terms leave float32 rounding, so the legacy output differs
+# from the input even in steady state. The skip removes exactly that rounding; it
+# never adds error of its own.
+#
+# Measured worst steady-state deviation vs the verbatim legacy recursion,
+# relative to the stream peak and non-accumulating:
+#   default 8-band production EQ (Q=1), 0 dB ........ 2.8e-4
+#   60 Hz / Q=10, 0 dB (worst swept case) ........... 1.11e-3
+#   worst of 4000 random freq/Q/0 dB configs ........ 1.4e-3
+# The bound below leaves ~2x headroom over the worst measured case.
+#
+# This bound is NOT the gain-change regime. On a non-unity -> unity transition
+# the band's delay line still holds the previous boosted filter's output
+# (x1 != y1), so the skip is disabled and the legacy recursion is run verbatim
+# until the line is consistent again — the legacy ring-out is reproduced
+# BIT-FOR-BIT (see test_eq_unity_skip_bit_identical_across_gain_transition).
+_UNITY_SKIP_REL_TOL = 3e-3
 
 
 def _adversarial_stream(rng, blocks=30, scale=1.0):
@@ -304,6 +313,13 @@ def _adversarial_stream(rng, blocks=30, scale=1.0):
     return parts
 
 
+def _resonant_stream(freq, blocks, amp=0.9, sr=48000):
+    """A continuous sine sitting exactly on the band centre (max resonance)."""
+    t = np.arange(480 * blocks) / sr
+    xx = (np.sin(2.0 * np.pi * freq * t) * amp).astype(np.float32)
+    return [xx[i * 480:(i + 1) * 480].copy() for i in range(blocks)]
+
+
 def test_eq_all_unity_bands_are_exact_identity():
     """PF-perf-1: a 0 dB peaking band skipped is a bit-exact pass-through."""
     eq = dsp.EQProcessor()  # default: all eight bands at 0 dB
@@ -324,57 +340,112 @@ def test_eq_all_unity_bands_are_exact_identity():
         assert np.array_equal(out, x)  # exactly the input, every block
 
 
-def test_eq_unity_skip_within_documented_tolerance():
-    """PF-perf-1: skipping unity bands tracks the old recursion to < 1e-3.
+def test_eq_unity_skip_bit_identical_across_gain_transition():
+    """PF-perf-1 verifier bug: a non-unity -> unity toggle must not bypass.
 
-    Covers: all-unity bands, a single zero-gain band beside a boosted one, and
-    a mid-stream gain toggle (state continuity of the skipped bands).
+    The band is driven into resonance at a boosted gain (so the skip is never
+    taken before the toggle, and the optimised and legacy states are identical),
+    then set to exactly 0 dB. The optimised path MUST reproduce the legacy
+    recursion's ring-out bit-for-bit over the whole transition — before the fix
+    it returned the raw input immediately, producing a multi-block click.
     """
+    for freq, q, boost in ((1000.0, 10.0, 12.0), (60.0, 10.0, 12.0),
+                           (250.0, 4.0, -12.0), (1000.0, 1.0, 6.0)):
+        stream = _resonant_stream(freq, 12)
+        gains = [boost] * 3 + [0.0] * 9  # boosted first, THEN exactly unity
+        opt = dsp.BiquadPeak(freq, 0.0, q)
+        ref = _RefBiquadPeak(freq, 0.0, q)
+        o, r = [], []
+        for x, g in zip(stream, gains):
+            opt.set_params(freq, g, q)
+            ref.set_params(freq, g, q)
+            # copy() a retained output: a non-unity band returns a view into its
+            # reused _out_buf.
+            o.append(np.array(opt.process(x.copy()), dtype=np.float64))
+            r.append(np.array(ref.process(x.copy()), dtype=np.float64))
+        o = np.concatenate(o)
+        r = np.concatenate(r)
+        assert np.array_equal(o, r)                    # whole run, bit-for-bit
+        tb = 3 * 480                                   # first block after the toggle
+        assert np.array_equal(o[tb:tb + 480], r[tb:tb + 480])
+
+
+def test_eq_processor_transition_bit_identical():
+    """PF-perf-1 verifier bug, through the reachable EQProcessor path.
+
+    All eight bands are boosted (so no skip is taken and the optimised cascade
+    state equals the legacy cascade state), then every band is set to exactly
+    0 dB via set_eq_bands-style updates. The full cascade must stay
+    bit-identical across the toggle — the exact path a user hits when resetting
+    the EQ to flat while audio is playing."""
+    freqs = _DEFAULT_FREQS
+    stream = _resonant_stream(1000.0, 12)
+    gains = [12.0] * 3 + [0.0] * 9
+    opt = dsp.EQProcessor(bands=[{"freq": f, "gain": 12.0, "q": 1.0} for f in freqs])
+    ref = [_RefBiquadPeak(f, 12.0, 1.0) for f in freqs]
+    o, r = [], []
+    for x, g in zip(stream, gains):
+        for i, f in enumerate(freqs):
+            opt.set_band(i, f, g, 1.0)
+            ref[i].set_params(f, g, 1.0)
+        o.append(opt.process(x.copy()).copy())  # copy: bands return reused views
+        r.append(_ref_eq(ref, x.copy()))
+    assert np.array_equal(np.concatenate(o), np.concatenate(r))
+
+
+def test_eq_unity_skip_static_deviation_is_bounded():
+    """PF-perf-1: in steady unity the skip differs from legacy only by the
+    legacy recursion's own removed float32 rounding, within the documented bound.
+
+    Covers the production default bands, the worst swept low-freq/high-Q case,
+    a single zero-gain band beside boosted ones, and a unity-start resonant
+    toggle (the skip IS taken before the toggle here, so the toggle must not add
+    a spike beyond the steady-state rounding)."""
     rng = np.random.default_rng(11)
+    cases = [
+        [(f, 0.0, 1.0) for f in _DEFAULT_FREQS],
+        [(60.0, 0.0, 10.0)] + [(f, 0.0, 1.0) for f in _DEFAULT_FREQS[1:]],
+        [(f, g, 1.0) for f, g in zip(_DEFAULT_FREQS, [0, 0, 6, 0, -4, 0, 0, 0])],
+    ]
 
-    for config in ([0.0] * 8, [0.0, 0.0, 6.0, 0.0, -4.0, 0.0, 0.0, 0.0]):
+    for bands in cases:
         opt = dsp.EQProcessor(
-            bands=[{"freq": _DEFAULT_FREQS[i], "gain": config[i], "q": 1.0}
-                   for i in range(8)])
-        ref = [_RefBiquadPeak(_DEFAULT_FREQS[i], config[i], 1.0) for i in range(8)]
-
+            bands=[{"freq": f, "gain": g, "q": q} for f, g, q in bands])
+        ref = [_RefBiquadPeak(f, g, q) for f, g, q in bands]
         stream = _adversarial_stream(rng)
         opt_out, ref_out, all_in = [], [], []
         for x in stream:
-            # .copy(): a non-unity EQ band returns a view into its reused
-            # _out_buf, so a retained result must be copied.
             opt_out.append(opt.process(x.copy()).copy())
             ref_out.append(_ref_eq(ref, x.copy()))
             all_in.append(x)
 
-        # Toggle band 3 from its config to +5 dB mid-stream, then back, and keep
-        # going: the skipped bands must resume without a state discontinuity.
-        for _ in range(2):
-            for blk in _adversarial_stream(rng, blocks=10):
-                opt.set_band(3, _DEFAULT_FREQS[3], 5.0, 1.0)
-                ref[3].set_params(_DEFAULT_FREQS[3], 5.0, 1.0)
-                opt_out.append(opt.process(blk.copy()).copy())
-                ref_out.append(_ref_eq(ref, blk.copy()))
-                all_in.append(blk)
-            for blk in _adversarial_stream(rng, blocks=10):
-                opt.set_band(3, _DEFAULT_FREQS[3], config[3], 1.0)
-                ref[3].set_params(_DEFAULT_FREQS[3], config[3], 1.0)
-                opt_out.append(opt.process(blk.copy()).copy())
-                ref_out.append(_ref_eq(ref, blk.copy()))
-                all_in.append(blk)
+        # Unity-start resonant toggle: skip is taken while flat, +6 dB builds
+        # resonance, then back to unity. No spike is allowed beyond the bound.
+        t = np.arange(480 * 20) / 48000.0
+        sine = (np.sin(2 * np.pi * 1000 * t) * 0.9).astype(np.float32)
+        for blk_i in range(20):
+            blk = sine[blk_i * 480:(blk_i + 1) * 480].copy()
+            g = 6.0 if 6 <= blk_i < 12 else 0.0
+            opt.set_band(4, _DEFAULT_FREQS[4], g, 1.0)
+            ref[4].set_params(_DEFAULT_FREQS[4], g, 1.0)
+            opt_out.append(opt.process(blk.copy()).copy())
+            ref_out.append(_ref_eq(ref, blk.copy()))
+            all_in.append(blk)
 
         got = np.concatenate(opt_out)
         exp = np.concatenate(ref_out)
         peak = float(np.max(np.abs(np.concatenate(all_in))))
-        assert np.max(np.abs(got - exp)) <= _UNITY_SKIP_REL_TOL * max(peak, 1.0)
+        assert np.max(np.abs(got - exp)) <= _UNITY_SKIP_REL_TOL * max(peak, 1.0), bands
 
 
-def test_eq_disabled_and_all_bands_disabled_are_passthrough():
-    """All-bands-disabled (processor off) is an untouched, identical pass-through."""
+def test_eq_disabled_is_passthrough():
+    """Processor-off is an untouched, identical pass-through (per-band zero-gain
+    but enabled is covered by test_eq_all_unity_bands_are_exact_identity)."""
     rng = np.random.default_rng(3)
     x = (rng.standard_normal(480) * 0.3).astype(np.float32)
     eq = dsp.EQProcessor(enabled=False)
     assert eq.process(x) is x  # no copy, no work at all
+
 
 
 def test_multiband_disabled_is_passthrough():
