@@ -40,12 +40,14 @@
     if (t && typeof t[kind] === "function"){ try { t[kind](msg); } catch (e) {} }
   }
 
-  function setDown(down){
+  function setDown(down, reconnecting){
     var e = dotEl();
     if (!e) return;
     /* PF-ux-5: the dot is role=status; keep its accessible name + tooltip in
-       step with its colour so the state is not conveyed by colour alone. */
-    var label = down ? "Disconnected \u2014 reconnecting" : "Connected";
+       step with its colour so the state is not conveyed by colour alone. A
+       deliberate stop() is "Disconnected", not "reconnecting" (nit #4). */
+    var label = down ? (reconnecting ? "Disconnected \u2014 reconnecting" : "Disconnected")
+                     : "Connected";
     if (down){
       e.classList.add("down", "off");
       e.style.background = "var(--red)";
@@ -91,7 +93,7 @@
     };
     sock.onclose = function(){
       sock = null;
-      setDown(true);
+      setDown(true, running);   /* nit #4: a stop() is not "reconnecting" */
       /* PF-ux-5: one text signal per drop (not per reconnect attempt); a
          deliberate stop() sets running=false and must stay silent. */
       if (running && !wasDown) notify("err", "Connection lost \u2014 reconnecting\u2026");

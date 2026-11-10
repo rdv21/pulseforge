@@ -299,6 +299,31 @@
     });
   }
 
+  /* PF-ux-4: a focusable `role="button"` span/div does NOT synthesise a click
+     on Enter/Space, so every such affordance (close ✕, pad ✎/✕, etc.) must be
+     activated explicitly. Delegated ONCE at the WINDOW bubble phase — after any
+     owner's own document-level keydown — so an element whose owner already
+     handles the key (and calls preventDefault/stopPropagation) is never
+     double-fired. This also covers spans that land in the DOM later, so future
+     affordances cannot be left inert. Native controls are skipped: the browser
+     already activates <button>/<a>/<input>/<select>/<textarea>. */
+  function onButtonActivate(e) {
+    safe(function () {
+      if (!e || e.defaultPrevented) return;
+      var k = e.key;
+      if (k !== "Enter" && k !== " " && k !== "Spacebar") return;
+      var t = e.target;
+      if (!t || !t.closest) return;
+      var b = t.closest('[role="button"][tabindex="0"]');
+      if (!b) return;
+      var tag = b.tagName ? String(b.tagName).toUpperCase() : "";
+      if (tag === "BUTTON" || tag === "A" || tag === "INPUT" ||
+          tag === "SELECT" || tag === "TEXTAREA") return;   /* native: built-in */
+      if (e.preventDefault) e.preventDefault();
+      if (typeof b.click === "function") b.click();
+    });
+  }
+
   function init() {
     if (bound) return;
     bound = true;
@@ -306,6 +331,7 @@
     safe(wireFaders);
     safe(watch);
     safe(function () { document.addEventListener("keydown", onKeydown, false); });
+    safe(function () { window.addEventListener("keydown", onButtonActivate, false); });
     /* one late pass: the shell modules (rail/theme/palette) settle their state
        during their own init()s, which run before this one in EXPECT order. */
     safe(schedule);

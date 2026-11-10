@@ -393,7 +393,9 @@
      exists at rest. */
   /* PF-ux-3: shared modal behaviour (the sound-browser modal is the reference
      pattern) — role=dialog/aria-modal, focus the first control, trap Tab,
-     close on Escape via the cancel path, restore focus on close. */
+     close on Escape via the cancel path, restore focus on close. The keydown
+     handler SELF-DETACHES once its overlay leaves the document so a caller
+     that removes the node early cannot leak a global Tab trap. */
   var modalSeq = 0;
   function wireModal(ov, card, onCancel) {
     modalSeq++;
@@ -407,13 +409,24 @@
     var prevFocus = null;
     try { prevFocus = document.activeElement; } catch (e) {}
 
+    function attached() {
+      try {
+        if (ov && typeof ov.isConnected === "boolean") return ov.isConnected;
+        return !!(document.documentElement && document.documentElement.contains(ov));
+      } catch (e) { return false; }
+    }
     function focusables() {
       var list = card.querySelectorAll('button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])');
       var out = [];
       for (var i = 0; i < list.length; i++) if (!list[i].disabled) out.push(list[i]);
       return out;
     }
+    function teardown() {
+      try { document.removeEventListener("keydown", onKey, true); } catch (e) {}
+      if (prevFocus && prevFocus.focus) { try { prevFocus.focus(); } catch (e) {} }
+    }
     function onKey(e) {
+      if (!attached()) { teardown(); return; }   /* overlay gone: stop trapping */
       var k = e && e.key;
       if (k === "Escape" || k === "Esc") {
         if (e.preventDefault) e.preventDefault();
@@ -435,12 +448,7 @@
     }
     document.addEventListener("keydown", onKey, true);
     try { var f0 = focusables(); if (f0.length) f0[0].focus(); } catch (e) {}
-    return {
-      teardown: function () {
-        try { document.removeEventListener("keydown", onKey, true); } catch (e) {}
-        if (prevFocus && prevFocus.focus) { try { prevFocus.focus(); } catch (e) {} }
-      }
-    };
+    return { teardown: teardown };
   }
 
   function confirmDialog(opts) {
@@ -2296,17 +2304,8 @@
   function onKeyDown(e) {
     if (!e || !e.key) return;
     var k = String(e.key).toLowerCase();
-    /* PF-ux-4: a <span role="button"> (the ✕ close, etc.) is focusable but does
-       NOT synthesise a click on Enter/Space — do it explicitly. */
-    if (k === "enter" || k === " " || k === "spacebar") {
-      var t0 = e.target;
-      var b0 = (t0 && t0.closest) ? t0.closest('#popClip [role="button"][tabindex="0"]') : null;
-      if (b0) {
-        swallow(e);
-        if (typeof b0.click === "function") b0.click();
-      }
-      return;
-    }
+    /* PF-ux-4: role=button spans (the ✕ close, etc.) are activated centrally by
+       shell/a11y.js `onButtonActivate`, so this handler only owns Ctrl+Z. */
     if (k !== "z") return;
     if (!(e.ctrlKey || e.metaKey)) return;
     var p = pop();

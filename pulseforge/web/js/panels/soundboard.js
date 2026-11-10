@@ -475,10 +475,42 @@
     return host;
   }
 
+  /* PF-ux-2: renderSlots() rebuilds every grid with innerHTML="", which drops
+     any focused pad/affordance. Remember where focus was and put it back on the
+     equivalent node so a keyboard user is not dumped onto <body> after an async
+     slot read (play/clear/place round-trips all land here). */
+  function focusDescriptor() {
+    var a = null;
+    try { a = document.activeElement; } catch (e) {}
+    if (!a || !a.closest) return null;
+    var pad = a.closest("#sbSlides .pad");
+    if (!pad) return null;
+    var sub = null;
+    var sp = a.closest(".ph span");
+    if (sp) sub = isClearSpan(sp) ? "clear" : "edit";
+    return {
+      page: intOf(pad.getAttribute("data-page"), -1),
+      index: intOf(pad.getAttribute("data-index"), -1),
+      sub: sub
+    };
+  }
+  function restoreFocus(d) {
+    if (!d || d.page < 0 || d.index < 0) return;
+    var np = padAt(d.page, d.index);
+    if (!np) return;
+    var target = np;
+    if (d.sub) {
+      var spans = np.querySelectorAll(".ph span");
+      target = (d.sub === "clear") ? (spans[1] || spans[0] || np) : (spans[0] || np);
+    }
+    if (target && target.focus) { try { target.focus(); } catch (e) {} }
+  }
+
   function renderSlots() {
     var n = pageCount();
     var host = ensureTrack(n);
     if (!host) return;
+    var keep = focusDescriptor();
     for (var p = 0; p < n; p++) {
       var slide = host.children[p];
       var grid = slide && slide.firstChild;
@@ -489,6 +521,7 @@
     }
     if (state.place) paintPlace();   /* a repaint while armed re-lights the targets */
     syncBar();
+    restoreFocus(keep);              /* PF-ux-2: keep the keyboard's place */
   }
 
   /* ══ EXPORT AFFORDANCES (CLIP-EDITOR-SPEC §2.20–2.23, §4.4) ═══════════════
@@ -729,7 +762,10 @@
       var save = el("button", "btn", "Save to folder");
       save.addEventListener("click", function (e) {
         if (e && e.preventDefault) e.preventDefault();
-        if (ov && ov.parentNode) ov.parentNode.removeChild(ov);
+        /* PF-ux-3: dismiss through close() (not a raw removeChild) so the
+           wireModal focus trap + listeners are torn down, not leaked. */
+        if (ov && typeof ov.__pfClose === "function") ov.__pfClose();
+        else if (ov && ov.parentNode) ov.parentNode.removeChild(ov);
         saveToFolder(clip);
       });
       cancel.parentNode.insertBefore(save, cancel);
@@ -1270,7 +1306,10 @@
   /* PF-ux-3: dialog semantics + focus management for the in-UI confirms
      (sound-browser's modal is the reference pattern). Sets role=dialog /
      aria-modal, moves focus to the first control, traps Tab inside the card,
-     closes on Escape (the cancel path), and restores focus on close. */
+     closes on Escape (the cancel path), and restores focus on close.
+     The keydown handler SELF-DETACHES the moment its overlay leaves the
+     document, so any caller that removes the node without calling teardown()
+     cannot leak a global Tab trap. */
   var modalSeq = 0;
   function wireModal(ov, card, onCancel) {
     modalSeq++;
@@ -1284,13 +1323,26 @@
     var prevFocus = null;
     try { prevFocus = document.activeElement; } catch (e) {}
 
+    function attached() {
+      try {
+        if (ov && typeof ov.isConnected === "boolean") return ov.isConnected;
+        return !!(document.documentElement && document.documentElement.contains(ov));
+      } catch (e) { return false; }
+    }
     function focusables() {
       var list = card.querySelectorAll('button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])');
       var out = [];
       for (var i = 0; i < list.length; i++) if (!list[i].disabled) out.push(list[i]);
       return out;
     }
+    function teardown() {
+      try { document.removeEventListener("keydown", onKey, true); } catch (e) {}
+      if (prevFocus && prevFocus.focus) { try { prevFocus.focus(); } catch (e) {} }
+    }
     function onKey(e) {
+      /* the overlay was torn out by a caller that bypassed close(): stop
+         trapping Tab (and drop the listener) immediately. */
+      if (!attached()) { teardown(); return; }
       var k = e && e.key;
       if (k === "Escape" || k === "Esc") {
         if (e.preventDefault) e.preventDefault();
@@ -1312,12 +1364,7 @@
     }
     document.addEventListener("keydown", onKey, true);
     try { var f0 = focusables(); if (f0.length) f0[0].focus(); } catch (e) {}
-    return {
-      teardown: function () {
-        try { document.removeEventListener("keydown", onKey, true); } catch (e) {}
-        if (prevFocus && prevFocus.focus) { try { prevFocus.focus(); } catch (e) {} }
-      }
-    };
+    return { teardown: teardown };
   }
 
   function showDialog(opts) {
@@ -1390,6 +1437,9 @@
       close();
       if (opts.onCancel) { try { opts.onCancel(); } catch (x) {} }
     });
+    /* PF-ux-3: a caller may add its own controls and dismiss the overlay itself
+       (see offerExportChoice) — exposing close() lets it tear the trap down. */
+    ov.__pfClose = close;
     return ov;
   }
 
