@@ -8,6 +8,8 @@ PF-hardening-13).
 from __future__ import annotations
 
 import json
+import os
+import stat
 import threading
 
 import pytest
@@ -22,6 +24,9 @@ def cfg_paths(tmp_path, monkeypatch):
     monkeypatch.setattr(cfgmod, "CONFIG_FILE", tmp_path / "config.json")
     monkeypatch.setattr(cfgmod, "ROUTING_FILE", tmp_path / "app-routing.json")
     monkeypatch.setattr(cfgmod, "EQ_PRESETS_DIR", tmp_path / "eq-presets")
+    # The module caches the shared config/routing objects; reset per test.
+    monkeypatch.setattr(cfgmod, "_CONFIG_CACHE", None)
+    monkeypatch.setattr(cfgmod, "_ROUTING_CACHE", None)
     return tmp_path
 
 
@@ -148,3 +153,121 @@ def test_first_run_config_does_not_alias_defaults(cfg_paths, monkeypatch):
 
     assert cfgmod.DEFAULT_CONFIG["groups"]["master"]["output_volume"] == 1.0
     assert cfgmod.DEFAULT_CONFIG["stream"]["muted"] is False
+
+
+# ─── PF-architecture-7 — lost updates on interleaved read-modify-write ──
+
+def test_concurrent_pull_then_save_does_not_lose_update(cfg_paths, monkeypatch):
+    """Two threads: one pull->mutate->save (the old ui_host shape), one
+    updating an unrelated key. BOTH keys must survive on disk.
+
+    This is the actual race the verifier reduced: the loader must hand back the
+    shared owner object (not a private copy), else the second save reverts the
+    first writer's key.
+    """
+    monkeypatch.setattr(cfgmod, "_auto_detect_devices", lambda cfg: None)
+
+    cfg = cfgmod.load_config()
+    cfg["ui"]["accent"] = "cyan"
+    cfg["window"]["geometry"] = None
+    cfgmod.save_config(cfg)
+
+    both_loaded = threading.Barrier(2)
+    accent_saved = threading.Event()
+    errors: list[BaseException] = []
+
+    def geometry_thread():
+        try:
+            c = cfgmod.load_config()          # pull an object
+            both_loaded.wait()                # ...while the other pulls too
+            accent_saved.wait()               # accent save lands first
+            # Simulate the host's geometry save via a private-looking RMW.
+            c.setdefault("window", {})["geometry"] = {"x": 1, "y": 2, "w": 3, "h": 4}
+            cfgmod.save_config(c)
+        except BaseException as exc:  # pragma: no cover - failure path
+            errors.append(exc)
+
+    def accent_thread():
+        try:
+            both_loaded.wait()
+
+            def _mutate(c):
+                c["ui"]["accent"] = "magenta"
+
+            cfgmod.update_config(_mutate)
+            accent_saved.set()
+        except BaseException as exc:  # pragma: no cover - failure path
+            errors.append(exc)
+
+    g = threading.Thread(target=geometry_thread)
+    a = threading.Thread(target=accent_thread)
+    g.start()
+    a.start()
+    g.join()
+    a.join()
+
+    assert not errors, errors
+    final = json.loads(cfgmod.CONFIG_FILE.read_text())
+    assert final["ui"]["accent"] == "magenta", "concurrent accent update was lost"
+    assert final["window"]["geometry"] == {"x": 1, "y": 2, "w": 3, "h": 4}
+    # The in-memory shared object reflects both writes too.
+    assert cfgmod.load_config()["ui"]["accent"] == "magenta"
+
+
+def test_update_config_holds_lock_across_read_modify_write(cfg_paths, monkeypatch):
+    """update_config must serialise a full load->mutate->save against another
+    update_config, so neither key is lost."""
+    monkeypatch.setattr(cfgmod, "_auto_detect_devices", lambda cfg: None)
+    cfgmod.save_config(cfgmod.load_config())
+
+    def set_volume(c):
+        c["groups"]["master"]["output_volume"] = 0.25
+
+    def set_accent(c):
+        c["ui"]["accent"] = "magenta"
+
+    cfgmod.update_config(set_volume)
+    cfgmod.update_config(set_accent)
+
+    final = json.loads(cfgmod.CONFIG_FILE.read_text())
+    assert final["groups"]["master"]["output_volume"] == 0.25
+    assert final["ui"]["accent"] == "magenta"
+
+
+def test_routing_writes_share_one_object(cfg_paths):
+    """load_routing() returns the shared object, so two independent
+    load->mutate->save cycles do not clobber each other."""
+    first = cfgmod.load_routing()
+    second = cfgmod.load_routing()
+    assert first is second
+
+    first["app-a"] = "game"
+    cfgmod.save_routing(first)
+
+    second = cfgmod.load_routing()
+    second["app-b"] = "chat"
+    cfgmod.save_routing(second)
+
+    final = json.loads(cfgmod.ROUTING_FILE.read_text())
+    assert final == {"app-a": "game", "app-b": "chat"}
+
+
+# ─── PF-hardening-3 nit — preserve file mode ───────────────────────
+
+def test_save_preserves_existing_file_mode(cfg_paths):
+    cfgmod.CONFIG_FILE.write_text("{}")
+    os.chmod(cfgmod.CONFIG_FILE, 0o644)
+
+    cfgmod.save_config({"hello": "world"})
+
+    assert stat.S_IMODE(os.stat(cfgmod.CONFIG_FILE).st_mode) == 0o644
+
+
+def test_new_file_mode_uses_umask_default(cfg_paths):
+    umask = os.umask(0)
+    os.umask(umask)
+
+    cfgmod.save_config({"hello": "world"})
+
+    assert stat.S_IMODE(os.stat(cfgmod.CONFIG_FILE).st_mode) == 0o666 & ~umask
+
