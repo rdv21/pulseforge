@@ -36,14 +36,22 @@ def _peak_from_bytes(data: bytes) -> float:
     """Linear peak of raw interleaved float32 bytes (0.0 when empty).
 
     Zero-copy numpy reduction (PF-perf-3) — the old path unpacked up to 1024
-    boxed floats and walked them in a generator. Bit-identical to
-    ``max(abs(s) for s in struct.unpack(...))`` for finite samples.
+    boxed floats and walked them in a generator.
+
+    Non-finite policy (PF-perf-3 verify nit): a raw ``.monitor`` chunk is not
+    sanitized anywhere, so a stray NaN/Inf must not blank the meter. The peak is
+    the maximum magnitude over the FINITE samples; 0.0 when none are finite.
+    This matches the old ``max()`` intent (a later NaN never displaced the
+    running max) and fails safe.
     """
     count = len(data) // 4
     if count == 0:
         return 0.0
     arr = np.frombuffer(data, dtype=np.float32, count=count)
-    return float(np.abs(arr).max())
+    finite = np.isfinite(arr)
+    if not finite.any():
+        return 0.0
+    return float(np.abs(arr[finite]).max())
 
 
 class MonitorProcess:
