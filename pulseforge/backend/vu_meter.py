@@ -6,7 +6,6 @@ pactl move-source-output to redirect to the correct monitor source.
 Processes are tracked by the ProcessManager under category "vu:<sink>".
 """
 import subprocess
-import struct
 import threading
 import time
 import math
@@ -14,6 +13,8 @@ import os
 import signal
 from collections import defaultdict
 from typing import Callable
+
+import numpy as np
 
 from . import pipewire_ctl as pw
 from .process_manager import get_manager
@@ -29,6 +30,20 @@ def _linear_to_vu(peak: float) -> float:
     db = 20.0 * math.log10(min(peak, 1.0))
     vu = (db + 72.0) / 72.0
     return max(0.0, min(1.0, vu))
+
+
+def _peak_from_bytes(data: bytes) -> float:
+    """Linear peak of raw interleaved float32 bytes (0.0 when empty).
+
+    Zero-copy numpy reduction (PF-perf-3) — the old path unpacked up to 1024
+    boxed floats and walked them in a generator. Bit-identical to
+    ``max(abs(s) for s in struct.unpack(...))`` for finite samples.
+    """
+    count = len(data) // 4
+    if count == 0:
+        return 0.0
+    arr = np.frombuffer(data, dtype=np.float32, count=count)
+    return float(np.abs(arr).max())
 
 
 class MonitorProcess:
@@ -147,9 +162,11 @@ class MonitorProcess:
                     break
                 count = len(data) // 4
                 if count > 0:
-                    samples = struct.unpack(f"{count}f", data[:count * 4])
-                    peak = max(abs(s) for s in samples) if samples else 0.0
-                    self._peak = _linear_to_vu(peak)
+                    # Zero-copy numpy reduction (PF-perf-3): the old path
+                    # unpacked up to 1024 boxed floats and walked them in a
+                    # generator, competing with the real-time mic thread for the
+                    # GIL. See _peak_from_bytes.
+                    self._peak = _linear_to_vu(_peak_from_bytes(data))
             except Exception:
                 break
 
