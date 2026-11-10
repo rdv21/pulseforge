@@ -34,6 +34,24 @@ def test_peak_from_bytes_empty_and_partial():
     assert vu_meter._peak_from_bytes(body + b"\x00\x01") == 0.5
 
 
+def test_peak_from_bytes_ignores_non_finite_samples():
+    """PF-perf-3 verify nit: a stray NaN/Inf must not blank the meter."""
+    # NaN not first: old Python max() ignored it; the finite peak must survive.
+    mixed = np.array([0.9, np.nan, 0.2], dtype=np.float32)
+    assert vu_meter._peak_from_bytes(mixed.tobytes()) == float(np.float32(0.9))
+    assert vu_meter._linear_to_vu(
+        vu_meter._peak_from_bytes(mixed.tobytes())) > 0.0
+
+    # Leading NaN and infinities are all ignored too.
+    assert vu_meter._peak_from_bytes(
+        np.array([np.nan, 0.5, -np.inf], dtype=np.float32).tobytes()) == 0.5
+    # A chunk with no finite sample at all falls back to 0.0 (still blank).
+    assert vu_meter._peak_from_bytes(
+        np.array([np.nan, np.inf, -np.inf], dtype=np.float32).tobytes()) == 0.0
+    assert vu_meter._peak_from_bytes(
+        np.array([np.nan, -np.inf], dtype=np.float32).tobytes()) == 0.0
+
+
 # ─── PF-perf-4 — soundboard waveform ───────────────────────────────
 
 def _reference_waveform(samples, channels, num_peaks):
@@ -163,3 +181,18 @@ def test_multiband_accumulator_matches_out_of_place_sum():
         got = new.process(block.copy())
         expected = _reference_mb_process(ref, block.copy())
         assert np.array_equal(got, expected)
+
+
+def test_multiband_result_survives_next_process():
+    """PF-perf-14 verify nit: the returned array must not alias the scratch."""
+    rng = np.random.default_rng(21)
+    mb = dsp.MultibandCompressor(enabled=True)
+    block_a = (rng.standard_normal(480) * 0.3).astype(np.float32)
+    block_b = (rng.standard_normal(480) * 0.3).astype(np.float32)
+
+    a = mb.process(block_a)
+    snapshot = a.copy()
+    b = mb.process(block_b)
+
+    assert b is not a
+    assert np.array_equal(a, snapshot)  # a retained result is not corrupted
