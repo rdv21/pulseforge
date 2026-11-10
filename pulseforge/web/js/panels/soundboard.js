@@ -1061,7 +1061,11 @@
   function setOutput(targetOrLabel) {
     var sink = sinkOf(targetOrLabel);
     var tag = tagOf(sink);
-    if (tag === state.output) return null;          /* XOR: already active ⇒ no-op */
+    /* PF-bug-1: NO speculative `tag === state.output` no-op. state.output used to
+       never be hydrated from the server, so that early return silently swallowed
+       the first switch after a restart (the server stayed on Aux while the pill
+       flipped back on the next pane open). The POST is idempotent; read back the
+       server's truth instead. */
     var prev = state.output;
     state.output = tag;
     paintOutput();                                  /* optimistic XOR flip */
@@ -1770,13 +1774,30 @@
   }
 
   /* ── hydrate + live state ───────────────────────────────────────────────── */
-  /* The output/main-mix state is now Agent D's (the controls moved to Settings);
-     this module no longer reads /api/soundboard/output. */
+  /* PF-bug-1/PF-bug-6: the output target + main-mix live on the server. The GET
+     route is `GET /api/soundboard/output` (web_server.py) and returns
+     {"target": "pulseforge_aux|pulseforge_stream", "main_mix": bool} — one read
+     yields both writes. This module keeps its own copy because setOutput's
+     optimistic XOR paint and the pills depend on it, so it MUST be hydrated
+     from that endpoint on load and re-read when the server nudges a changed
+     surface. Quiet: a missing route (the pixel harness 404s every /api path)
+     must never toast or blank the pane. */
+  function loadOutputState() {
+    return read(getR("/api/soundboard/output"), function (res) {
+      var d = res.data || {};
+      if (d.target !== undefined && d.target !== null) state.output = tagOf(sinkOf(d.target));
+      if (typeof d.main_mix === "boolean") state.mix = d.main_mix;
+      paintOutput();
+      paintMix();
+    });
+  }
+
   function hydrate() {
     state.hydrated = true;
     hookPlaced();
     loadTabs();
     loadSlots(state.page);
+    loadOutputState();          /* PF-bug-1: hydrate the real output/main-mix (was never read) */
   }
 
   var hydratedOnce = false;
@@ -1841,6 +1862,15 @@
       /* a slot changed on ANOTHER surface (assign / clear): re-read this page's
          slots so a bind made in the pop-out appears here without a reopen. */
       return loadSlots(state.page);
+    }
+    /* PF-bug-6: the output bus / main mix changed on ANOTHER surface — re-read
+       server truth so this surface's pills never go stale. The server-side
+       broadcast that fires this is a REQUIRED PAIRED CHANGE (web_server.py POST
+       /api/soundboard/output + /api/soundboard/main-mix must call broadcast_type
+       ("soundboard-out")); until it lands the client is unaffected because it
+       also hydrates on hydrate()/pane open. Accept "mix" as a tolerant alias. */
+    if (msg.type === "soundboard-out" || msg.type === "mix") {
+      return loadOutputState();
     }
     if (msg.type !== "soundboard") return;
     var d = msg.data || {};

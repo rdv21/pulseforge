@@ -518,6 +518,20 @@
     }, function () { applyOutState(fallback); });
   }
 
+  /* PF-bug-6: the output bus / main mix is also owned by the soundboard panel.
+     When another surface changes it, the server nudges us to re-read server
+     truth so these pills never go stale. This is the CLIENT half only — the
+     server-side broadcast (web_server.py POST /api/soundboard/output and
+     /api/soundboard/main-mix → broadcast_type("soundboard-out")) is a REQUIRED
+     PAIRED CHANGE for the backend owner. A missing nudge is harmless: the pane
+     still hydrates on OPEN (scheduleLoad → loadOutput). Accept "mix" as a
+     tolerant alias. */
+  function onWsNudge(msg) {
+    if (!msg) return;
+    if (msg.type !== "soundboard-out" && msg.type !== "mix") return;
+    loadOutput();
+  }
+
   /* Write the output target. Prefer the panel's export (it owns the optimistic
      XOR paint, the read-back and the toast); otherwise POST + read back here.
      The semantic key is `output` — PF.api.WIRE rewrites it to `target`. */
@@ -976,6 +990,14 @@
       if (host && typeof host.addEventListener === "function" && !state.onOut) {
         state.onOut = onOutControlClick;
         host.addEventListener("click", state.onOut, true);
+      }
+
+      /* PF-bug-6: subscribe to the cross-surface nudge so these pills follow a
+         change made in the soundboard panel (see onWsNudge). Push-only and
+         fully guarded — a missing PF.ws or nudge changes nothing at rest. */
+      var ws = window.PF && window.PF.ws;
+      if (ws && typeof ws.subscribe === "function") {
+        try { ws.subscribe(onWsNudge); } catch (e) { /* never throw */ }
       }
 
       /* Boot-time edge: if the Settings pane already reads as open, settle with a
