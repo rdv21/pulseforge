@@ -166,6 +166,26 @@ next wave.
 
 ---
 
+### PF-followup-10 — Remaining unguarded soundboard mutators (non-blocking)
+- **severity**: low
+- **concern**: hardening
+- **location**: pulseforge/backend/soundboard.py (`retarget_slots_for_file` ~3020-3036, `cleanup`), `get_multi_clip_info`
+- **evidence**: Verifier final verdict (`findings/verify/soundboard-lock.md`):
+  `retarget_slots_for_file` iterates `pages`, mutates `slot.name`, and calls
+  `_save_config` with no lock (reachable via the Qt slot `main.py:2146`) —
+  missed by all lock passes; it's a stale-rename/torn-save risk, not a crash
+  (CPython list iteration tolerates appends). `cleanup()` reads `len(pages)`
+  unguarded (shutdown-only). `get_multi_clip_info` now does a
+  `ClipSessionStore.load_session` manifest read (disk I/O) under `_lock`.
+- **why**: Low-severity consistency risk; no reachable deadlock/corruption.
+- **fix**: Take `self._lock` in `retarget_slots_for_file` and `cleanup`; snapshot
+  under the lock and do the session-store read outside it.
+- **gate_risk**: low
+- **needs_runtime**: no
+- **status**: open
+
+---
+
 ### PF-followup-2 — Scalar-param validation must be exhaustive, not per-route
 - **severity**: low
 - **concern**: hardening
