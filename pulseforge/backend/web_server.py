@@ -43,6 +43,20 @@ class _MethodNotAllowed(Exception):
     """
 
 
+class _BadRequest(Exception):
+    """A client-supplied parameter failed validation (HTTP 400).
+
+    Raised by the ``_int_param``/``_float_param`` helpers when a query value
+    cannot be coerced. The handler answers 400 with a fixed, non-leaking
+    message naming only the parameter — never the raw ``str(e)`` of a parse
+    failure (PF-hardening-15, PF-bug-9).
+    """
+
+    def __init__(self, param: str):
+        super().__init__("invalid parameter: %s" % param)
+        self.param = str(param)
+
+
 # ─── WebSocket protocol constants ─────────────────────────────────
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 WS_OPCODE_TEXT = 0x1
@@ -242,7 +256,11 @@ class WebServer:
         # Full-state editor document (EDITOR-CONTRACTS.md §1): a monotonic rev
         # PER SUBJECT and a small LRU of op_id -> response for idempotent retry.
         self._edit_lock = threading.Lock()
-        self._edit_revs: dict = {}              # "kind:id" -> int
+        # Bounded LRU like _edit_ops (PF-hardening-5): subject ids come from the
+        # client, so an unbounded dict would leak memory under a loop of fresh
+        # ids. Least-recently-written subjects are evicted first.
+        self._edit_revs = collections.OrderedDict()  # "kind:id" -> int
+        self._edit_revs_max = 256
         self._edit_ops = collections.OrderedDict()
         self._edit_ops_max = 256
 
@@ -619,6 +637,10 @@ class WebServer:
                                           "applied": e.applied})
                 except _MethodNotAllowed:
                     self._send_json(405, {"ok": False, "error": "method not allowed"})
+                except _BadRequest as e:
+                    # Malformed scalar query value: a clean 400 naming only the
+                    # parameter. Never a 500 echoing the parse exception.
+                    self._send_json(400, {"error": "invalid parameter: %s" % e.param})
                 except Exception as e:
                     self._send_json(500, {"error": str(e)})
 
@@ -704,6 +726,38 @@ class WebServer:
         if isinstance(v, bool):
             return v
         return str(v).strip().lower() in ("1", "true", "on", "yes")
+
+    @staticmethod
+    def _int_param(params, key, default=0, *aliases):
+        """Parse an integer query param, or raise ``_BadRequest``.
+
+        ``aliases`` are tried in order after ``key`` (first present, non-empty
+        wins) so a route that accepts an alias — e.g. ``node_id`` or ``id`` —
+        stays a single call. A missing/blank value yields ``default``; a value
+        that cannot be coerced to ``int`` is a 400, never a leaking 500.
+        """
+        for k in (key,) + aliases:
+            raw = params.get(k)
+            if raw is None or raw == "":
+                continue
+            try:
+                return int(raw)
+            except (TypeError, ValueError):
+                raise _BadRequest(k)
+        return default
+
+    @staticmethod
+    def _float_param(params, key, default=0.0, *aliases):
+        """Parse a float query param, or raise ``_BadRequest`` (see ``_int_param``)."""
+        for k in (key,) + aliases:
+            raw = params.get(k)
+            if raw is None or raw == "":
+                continue
+            try:
+                return float(raw)
+            except (TypeError, ValueError):
+                raise _BadRequest(k)
+        return default
 
     # Allowed UI scale percents (Settings > Window). The nearest allowed value
     # wins so an arbitrary query value can never drive the host out of range.
@@ -1020,6 +1074,9 @@ class WebServer:
             changed = self._apply_edit_doc(sb, kind, sid, doc)
             new_rev = current + 1
             self._edit_revs[key] = new_rev
+            self._edit_revs.move_to_end(key)
+            while len(self._edit_revs) > self._edit_revs_max:
+                self._edit_revs.popitem(last=False)
             applied = self._subject_of(sb, bridge, kind, sid)
             result = {"ok": True, "rev": new_rev, "applied": applied,
                       "warnings": []}
@@ -1117,23 +1174,23 @@ class WebServer:
 
         # ─── Soundboard ───
         if path == "/api/soundboard/slots" and method == "GET":
-            page = int(params.get("page", 0))
+            page = self._int_param(params, "page", 0)
             return {"slots": bridge.getSoundboardSlots(page)}
 
         if path == "/api/soundboard/play" and method == "POST":
-            page = int(params.get("page", 0))
-            index = int(params.get("index", 0))
+            page = self._int_param(params, "page", 0)
+            index = self._int_param(params, "index", 0)
             bridge.playSound(page, index)
             return {"status": "ok"}
 
         if path == "/api/soundboard/playing" and method == "GET":
-            page = int(params.get("page", 0))
-            index = int(params.get("index", 0))
+            page = self._int_param(params, "page", 0)
+            index = self._int_param(params, "index", 0)
             return {"playing": bridge.isSoundPlaying(page, index)}
 
         if path == "/api/soundboard/clear" and method == "POST":
-            page = int(params.get("page", 0))
-            index = int(params.get("index", 0))
+            page = self._int_param(params, "page", 0)
+            index = self._int_param(params, "index", 0)
             bridge.clearSoundSlot(page, index)
             self._nudge_soundboard_slots()
             return {"status": "ok"}
@@ -1222,8 +1279,8 @@ class WebServer:
             return {"channels": getter(160) if callable(getter) else {}}
 
         if path == "/api/soundboard/clip/trim" and method == "POST":
-            start = float(params.get("start", 0))
-            end = float(params.get("end", 0))
+            start = self._float_param(params, "start", 0)
+            end = self._float_param(params, "end", 0)
             bridge.setClipTrim(start, end)
             # Echo the APPLIED values (read back from the model, post-clamp) so
             # a client can reconcile instead of guessing. Mirrors mix/channel
@@ -1323,8 +1380,8 @@ class WebServer:
             return result
 
         if path == "/api/soundboard/clip/assign" and method == "POST":
-            page = int(params.get("page", 0))
-            index = int(params.get("index", 0))
+            page = self._int_param(params, "page", 0)
+            index = self._int_param(params, "index", 0)
             ok = bridge.assignPublishedClip(page, index)
             return {"assigned": ok}
 
@@ -1378,8 +1435,8 @@ class WebServer:
             sb = self._soundboard_backend(bridge)
             if sb is None:
                 raise Exception("Soundboard backend unavailable")
-            page = int(params.get("page", 0))
-            index = int(params.get("index", 0))
+            page = self._int_param(params, "page", 0)
+            index = self._int_param(params, "index", 0)
             file = params.get("file", "")
             name = Path(file).stem
             sb.assign_sound(page, index, file, name)
@@ -1574,7 +1631,7 @@ class WebServer:
                     "tabs": bridge.getSoundboardTabNames()}
 
         if path == "/api/soundboard/tab/delete" and method == "POST":
-            index = int(params.get("index", 0))
+            index = self._int_param(params, "index", 0)
             sb = self._soundboard_backend(bridge)
             # A user-facing delete of the page currently being VIEWED must
             # succeed: delete_tab() refuses the active tab and no route otherwise
@@ -1598,7 +1655,7 @@ class WebServer:
                     "tabs": bridge.getSoundboardTabNames()}
 
         if path == "/api/soundboard/tab/rename" and method == "POST":
-            index = int(params.get("index", 0))
+            index = self._int_param(params, "index", 0)
             name = params.get("name", "")
             final = bridge.renameSoundboardTab(index, name)
             if final:
@@ -1611,8 +1668,8 @@ class WebServer:
             # no QML-slot equivalent yet — so it goes through the same
             # _soundboard_backend() helper the mix/output routes use. No main.py
             # slot is needed (or wanted) for this route.
-            from_i = int(params.get("from", 0))
-            to_i = int(params.get("to", 0))
+            from_i = self._int_param(params, "from", 0)
+            to_i = self._int_param(params, "to", 0)
             sb = self._soundboard_backend(bridge)
             ok = sb.move_tab(from_i, to_i) if sb is not None else False
             if ok:
@@ -1632,8 +1689,7 @@ class WebServer:
 
         if path == "/api/soundboard/master-volume" and method == "POST":
             # UI sends 0–100 (percent); the backend stores 0.0–1.0.
-            raw = params.get("volume", params.get("value", "100"))
-            value = float(raw)
+            value = self._float_param(params, "volume", 100.0, "value")
             volume = value / 100.0 if value > 1.0 else value
             bridge.setSoundboardMasterVolume(max(0.0, min(1.0, volume)))
             return {"status": "ok", "volume": bridge.getSoundboardMasterVolume()}
@@ -1791,7 +1847,7 @@ class WebServer:
         # AttributeError traceback.
         if path == "/api/clip/sessions" and method == "GET":
             sb = self._soundboard_backend(bridge)
-            limit = int(params.get("limit", 10))
+            limit = self._int_param(params, "limit", 10)
             fn = getattr(sb, "list_sessions", None) if sb is not None else None
             if callable(fn):
                 return {"sessions": fn(limit)}
@@ -1811,6 +1867,13 @@ class WebServer:
             raw_path = params.get("path")
             if raw_path:
                 abspath = os.path.expanduser(raw_path)
+                # PF-hardening-2: the unauthenticated API may only load audio
+                # from inside the configured sound/publish folder. Resolved
+                # containment rejects traversal, symlink escapes and absolute
+                # paths elsewhere.
+                allowed = getattr(sb, "is_allowed_source_path", None)
+                if not callable(allowed) or not allowed(abspath):
+                    return {"available": False}
                 exts = getattr(sb, "SUPPORTED_FILE_EXTS", ())
                 if (not os.path.isfile(abspath)
                         or (exts and os.path.splitext(abspath)[1].lower() not in exts)):
@@ -1955,8 +2018,8 @@ class WebServer:
                 raise Exception("Soundboard backend unavailable")
             mode = (params.get("mode", "save") or "save").strip().lower()
             name = params.get("name", "")
-            page = int(params.get("page", 0))
-            index = int(params.get("index", 0))
+            page = self._int_param(params, "page", 0)
+            index = self._int_param(params, "index", 0)
             clip_id = params.get("id", "")
             # SPEC §7 — the editor's ACTUAL trim window is what export must
             # honour. These keys live on the QUERY STRING (params), never the
@@ -2005,7 +2068,13 @@ class WebServer:
                     if callable(getter):
                         src = getter() or ""
                     ow = getattr(sb, "overwrite_source_file", None)
-                    if src and callable(ow) and ow():
+                    allowed = getattr(sb, "is_allowed_source_path", None)
+                    # PF-hardening-2: an HTTP caller must never overwrite a file
+                    # outside the sound/publish folder — in-place overwrite is a
+                    # write to an attacker-named path otherwise. A disallowed
+                    # source falls through to a normal publish into the folder.
+                    if (src and callable(ow) and callable(allowed)
+                            and allowed(src) and ow()):
                         out_path = src
                     else:
                         out_path = bridge.publishClip(name, True) or ""
@@ -2072,8 +2141,8 @@ class WebServer:
             sb = self._soundboard_backend(bridge)
             if sb is None:
                 raise Exception("Soundboard backend unavailable")
-            start = float(params.get("start", 0))
-            end = float(params.get("end", 0))
+            start = self._float_param(params, "start", 0)
+            end = self._float_param(params, "end", 0)
             channel = params.get("channel")
             kind = (params.get("kind") or "").strip().lower()
             applied = None
@@ -2139,7 +2208,7 @@ class WebServer:
 
         if path == "/api/devices/output" and method == "POST":
             name = params.get("name", "")
-            node_id = int(params.get("node_id", params.get("id", -1)))
+            node_id = self._int_param(params, "node_id", -1, "id")
             bridge.setOutputDevice(node_id, name)
             return {"status": "ok", "name": name, "node_id": node_id}
 
@@ -2148,7 +2217,7 @@ class WebServer:
 
         if path == "/api/devices/input" and method == "POST":
             name = params.get("name", "")
-            node_id = int(params.get("node_id", params.get("id", -1)))
+            node_id = self._int_param(params, "node_id", -1, "id")
             bridge.setInputDevice(node_id, name)
             return {"status": "ok", "name": name, "node_id": node_id}
 
@@ -2157,7 +2226,7 @@ class WebServer:
 
         if path == "/api/devices/stream" and method == "POST":
             name = params.get("name", "")
-            node_id = int(params.get("node_id", params.get("id", -1)))
+            node_id = self._int_param(params, "node_id", -1, "id")
             bridge.setStreamDevice(node_id, name)
             return {"status": "ok", "name": name, "node_id": node_id}
 
@@ -2176,7 +2245,7 @@ class WebServer:
         if path == "/api/mixer/route" and method == "POST":
             app_name = params.get("app", "")
             group = params.get("group", "")
-            sink_input_id = int(params.get("sinkInputId", params.get("sink_input_id", -1)))
+            sink_input_id = self._int_param(params, "sinkInputId", -1, "sink_input_id")
             bridge.moveAppToGroup(app_name, group, sink_input_id)
             return {"status": "ok", "app": app_name, "group": group}
 
@@ -2185,7 +2254,7 @@ class WebServer:
 
         # ─── Master layer (gaming bus → hardware) ───
         if path == "/api/mixer/master/volume" and method == "POST":
-            volume = float(params.get("volume", params.get("value", 1.0)))
+            volume = self._float_param(params, "volume", 1.0, "value")
             bridge.setMasterVolume(max(0.0, min(1.0, volume)))
             return {"status": "ok"}
 
@@ -2205,13 +2274,13 @@ class WebServer:
 
         if path == "/api/mixer/volume" and method == "POST":
             channel = params.get("channel", "")
-            volume = float(params.get("volume", 1.0))
+            volume = self._float_param(params, "volume", 1.0)
             bridge.setChannelVolume(channel, volume)
             return {"status": "ok"}
 
         if path == "/api/mixer/stream-volume" and method == "POST":
             channel = params.get("channel", "")
-            volume = float(params.get("volume", 1.0))
+            volume = self._float_param(params, "volume", 1.0)
             bridge.setChannelStreamVolume(channel, volume)
             return {"status": "ok"}
 
@@ -2240,7 +2309,7 @@ class WebServer:
             return bridge.getMicSettings()
 
         if path == "/api/mic/volume" and method == "POST":
-            volume = float(params.get("volume", 1.0))
+            volume = self._float_param(params, "volume", 1.0)
             bridge.setMicVolume(volume)
             return {"status": "ok"}
 
@@ -2269,7 +2338,7 @@ class WebServer:
             return {"status": "ok"}
 
         if path == "/api/mic/deepvqe/strength" and method == "POST":
-            strength = float(params.get("strength", 0.7))
+            strength = self._float_param(params, "strength", 0.7)
             bridge.setDeepvqeStrength(strength)
             return {"status": "ok"}
 
@@ -2280,12 +2349,12 @@ class WebServer:
             return {"status": "ok"}
 
         if path == "/api/mic/gate/threshold" and method == "POST":
-            value = float(params.get("value", -50))
+            value = self._float_param(params, "value", -50)
             bridge.setGateThreshold(value)
             return {"status": "ok"}
 
         if path == "/api/mic/gate/range" and method == "POST":
-            value = float(params.get("value", -25))
+            value = self._float_param(params, "value", -25)
             bridge.setGateRange(value)
             return {"status": "ok"}
 
@@ -2295,7 +2364,7 @@ class WebServer:
             return {"status": "ok"}
 
         if path == "/api/mic/gate/offset" and method == "POST":
-            value = float(params.get("value", 12))
+            value = self._float_param(params, "value", 12)
             bridge.setGateOffset(value)
             return {"status": "ok"}
 
@@ -2306,7 +2375,7 @@ class WebServer:
             return {"status": "ok"}
 
         if path == "/api/mic/hpf/freq" and method == "POST":
-            value = float(params.get("value", 90))
+            value = self._float_param(params, "value", 90)
             bridge.setHpfFreq(value)
             return {"status": "ok"}
 
@@ -2317,7 +2386,7 @@ class WebServer:
             return {"status": "ok"}
 
         if path == "/api/mic/ambient_nr/level" and method == "POST":
-            value = float(params.get("level", 0.4))
+            value = self._float_param(params, "level", 0.4)
             bridge.setAmbientNrLevel(value)
             return {"status": "ok"}
 
@@ -2334,22 +2403,22 @@ class WebServer:
             return {"status": "ok"}
 
         if path == "/api/mic/limiter/ceiling" and method == "POST":
-            value = float(params.get("value", -1.0))
+            value = self._float_param(params, "value", -1.0)
             bridge.setLimiterCeiling(value)
             return {"status": "ok"}
 
         if path == "/api/mic/gate/attack" and method == "POST":
-            value = float(params.get("value", 25))
+            value = self._float_param(params, "value", 25)
             bridge.setGateAttack(value)
             return {"status": "ok"}
 
         if path == "/api/mic/gate/hold" and method == "POST":
-            value = float(params.get("value", 300))
+            value = self._float_param(params, "value", 300)
             bridge.setGateHold(value)
             return {"status": "ok"}
 
         if path == "/api/mic/gate/release" and method == "POST":
-            value = float(params.get("value", 200))
+            value = self._float_param(params, "value", 200)
             bridge.setGateRelease(value)
             return {"status": "ok"}
 
@@ -2360,17 +2429,17 @@ class WebServer:
             return {"status": "ok"}
 
         if path == "/api/mic/comp/threshold" and method == "POST":
-            value = float(params.get("value", -20))
+            value = self._float_param(params, "value", -20)
             bridge.setCompThreshold(value)
             return {"status": "ok"}
 
         if path == "/api/mic/comp/ratio" and method == "POST":
-            value = float(params.get("value", 3))
+            value = self._float_param(params, "value", 3)
             bridge.setCompRatio(value)
             return {"status": "ok"}
 
         if path == "/api/mic/comp/makeup" and method == "POST":
-            value = float(params.get("value", 0))
+            value = self._float_param(params, "value", 0)
             bridge.setCompMakeup(value)
             return {"status": "ok"}
 
@@ -2381,10 +2450,10 @@ class WebServer:
             return {"status": "ok"}
 
         if path == "/api/mic/eq/band" and method == "POST":
-            idx = int(params.get("idx", 0))
-            freq = float(params.get("freq", 1000))
-            gain = float(params.get("gain", 0))
-            q = float(params.get("q", 1.0))
+            idx = self._int_param(params, "idx", 0)
+            freq = self._float_param(params, "freq", 1000)
+            gain = self._float_param(params, "gain", 0)
+            q = self._float_param(params, "q", 1.0)
             bridge.setEqBand(idx, freq, gain, q)
             return {"status": "ok"}
 

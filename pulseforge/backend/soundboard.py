@@ -2781,6 +2781,46 @@ class SoundboardBackend:
         """
         return Path(self.get_sound_folder())
 
+    # ─── Web-API source containment (PF-hardening-2) ───
+    #
+    # The HTTP surface is unauthenticated (PF-hardening-1 is a separate design
+    # decision), so a client-supplied path must not be allowed to READ or
+    # OVERWRITE arbitrary files. These helpers define the one intended
+    # directory (the configured sound folder, which is also the publish dir);
+    # local, trusted callers — the QML "edit a file" dialog and session
+    # restore — are not routed through them.
+
+    def allowed_source_roots(self) -> list:
+        """Resolved directories the web API may load/overwrite audio inside."""
+        roots: list = []
+        for get in (self.get_sound_folder, self._publish_dir):
+            try:
+                r = Path(get()).resolve()
+            except Exception:
+                continue
+            if r not in roots:
+                roots.append(r)
+        return roots
+
+    def is_allowed_source_path(self, path: str) -> bool:
+        """True when ``path`` resolves inside an allowed source root.
+
+        Resolution follows symlinks and normalizes ``..``, so ``../`` traversal,
+        a symlink that escapes the folder, and an absolute path outside the
+        roots are all rejected.
+        """
+        raw = str(path or "").strip()
+        if not raw:
+            return False
+        try:
+            target = Path(os.path.expanduser(raw)).resolve()
+        except Exception:
+            return False
+        for root in self.allowed_source_roots():
+            if target == root or root in target.parents:
+                return True
+        return False
+
     @staticmethod
     def _sanitize_name(name: str) -> str:
         """Make a user-supplied name filesystem-safe (no extension handling)."""
