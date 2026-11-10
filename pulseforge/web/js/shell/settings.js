@@ -61,6 +61,12 @@
 
   var SINKS = { aux: "pulseforge_aux", stream: "pulseforge_stream" };
 
+  /* PF-bug-6: monotonic generation for the output/main-mix pills. A user toggle
+     bumps it and captures the new value; a stale in-flight `GET` (hydrate or
+     read-back) only applies when its captured generation is still current, so it
+     can never overwrite a newer paint with an out-of-date bus/mix. */
+  var outGen = 0;
+
   var state = {
     bound: false,
     ovl: null,
@@ -501,7 +507,9 @@
   function loadOutput() {
     var a = api();
     if (!a || typeof a.get !== "function") return;
+    var gen = ++outGen;                    /* newest read wins; stale ones are dropped */
     a.get(R_OUT, null, { quiet: true }).then(function (r) {
+      if (gen !== outGen) return;          /* a newer toggle/hydrate already repainted */
       if (!r || !r.ok || !r.data) return;
       applyOutState(r.data);
     }, function () { /* api.js never rejects; belt and braces */ });
@@ -512,10 +520,12 @@
   function outReadBack(fallback) {
     var a = api();
     if (!a || typeof a.get !== "function") { applyOutState(fallback); return; }
+    var gen = ++outGen;
     a.get(R_OUT, null, { quiet: true }).then(function (g) {
+      if (gen !== outGen) return;          /* a newer action owns the paint */
       if (g && g.ok && g.data) applyOutState(g.data);
       else applyOutState(fallback);
-    }, function () { applyOutState(fallback); });
+    }, function () { if (gen === outGen) applyOutState(fallback); });
   }
 
   /* PF-bug-6: the output bus / main mix is also owned by the soundboard panel.
@@ -537,6 +547,7 @@
      The semantic key is `output` — PF.api.WIRE rewrites it to `target`. */
   function writeOutput(tag) {
     var want = (tag === "aux") ? "aux" : "stream";
+    outGen++;                       /* invalidate any in-flight hydrate/read-back */
     var s = soundboardPanel();
     if (s && typeof s.setOutput === "function") {
       try { s.setOutput(want); state.out = want; return; } catch (e) { /* fall back */ }
@@ -554,6 +565,7 @@
   /* Toggle the main mix. Same two-tier strategy. */
   function writeMix(on) {
     var want = !!on;
+    outGen++;                       /* invalidate any in-flight hydrate/read-back */
     var s = soundboardPanel();
     if (s && typeof s.setMainMix === "function") {
       try { s.setMainMix(want); state.mix = want; return; } catch (e) { /* fall back */ }

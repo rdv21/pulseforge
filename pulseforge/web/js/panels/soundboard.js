@@ -148,6 +148,13 @@
 
   var hooks = { act: [], del: [], ren: [], add: [] };
 
+  /* PF-bug-1: monotonic generation for the output/main-mix state. Every user
+     toggle bumps it and captures the new value; an in-flight hydrate (or a
+     slower POST read-back) only applies if its captured generation is still
+     current, so a stale `GET /api/soundboard/output` can never overwrite a
+     newer local paint. */
+  var outGen = 0;
+
   /* ── shared, defensive access ───────────────────────────────────────────── */
   function toasts() {
     return (window.PF && window.PF.shell && window.PF.shell.toasts) ||
@@ -1066,15 +1073,18 @@
        the first switch after a restart (the server stayed on Aux while the pill
        flipped back on the next pane open). The POST is idempotent; read back the
        server's truth instead. */
+    var gen = ++outGen;             /* PF-bug-1: newer action ⇒ drop any in-flight hydrate/POST paint */
     var prev = state.output;
     state.output = tag;
     paintOutput();                                  /* optimistic XOR flip */
     return write(postR("/api/soundboard/output", { output: sink }), function (res) {
+      if (gen !== outGen) return;                   /* a newer toggle already repainted */
       var d = res.data || {};
       if (d.target) state.output = tagOf(sinkOf(d.target));   /* read back (§7.4) */
       paintOutput();
       ok("Output: " + (state.output === "aux" ? "Aux" : "Stream"));
     }, function () {
+      if (gen !== outGen) return;                   /* a newer toggle owns the paint */
       state.output = prev;
       paintOutput();
     }, "Soundboard output");
@@ -1095,15 +1105,18 @@
 
   function setMainMix(enabled) {
     var want = !!enabled;
+    var gen = ++outGen;             /* PF-bug-6: invalidate any in-flight hydrate paint */
     var prev = state.mix;
     state.mix = want;
     paintMix();
     return write(postR("/api/soundboard/main-mix", { enabled: want ? "true" : "false" }), function (res) {
+      if (gen !== outGen) return;                 /* a newer toggle already repainted */
       var d = res.data || {};
       if (typeof d.enabled === "boolean") state.mix = d.enabled;   /* read back */
       paintMix();
       ok("Main mix " + (state.mix ? "on" : "off"));
     }, function () {
+      if (gen !== outGen) return;
       state.mix = prev;
       paintMix();
     }, "Main mix");
@@ -1783,7 +1796,9 @@
      surface. Quiet: a missing route (the pixel harness 404s every /api path)
      must never toast or blank the pane. */
   function loadOutputState() {
+    var gen = ++outGen;         /* PF-bug-1: newest hydrate wins; older responses are dropped */
     return read(getR("/api/soundboard/output"), function (res) {
+      if (gen !== outGen) return;    /* a newer toggle/hydrate already repainted */
       var d = res.data || {};
       if (d.target !== undefined && d.target !== null) state.output = tagOf(sinkOf(d.target));
       if (typeof d.main_mix === "boolean") state.mix = d.main_mix;
