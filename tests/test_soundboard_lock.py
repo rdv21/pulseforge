@@ -15,6 +15,7 @@ Headless: no PipeWire, no app, no ffmpeg.
 """
 from __future__ import annotations
 
+import json
 import threading
 
 import pytest
@@ -233,3 +234,69 @@ def test_master_volume_default_is_full(tmp_path):
         "POST", "/api/soundboard/master-volume", {}, None, bridge)
 
     assert abs(bridge.master_volume - 1.0) < 1e-9
+
+
+# ── PF-bug-6 / paired change: output + main-mix broadcasts ──────────────────
+
+class _FakeClient:
+    """Minimal WebSocket client stub capturing broadcast frames."""
+
+    def __init__(self):
+        self.messages: list = []
+
+    def send_text(self, message):
+        self.messages.append(message)
+        return True  # alive
+
+
+def _nudges(client):
+    return [json.loads(m) for m in client.messages
+            if json.loads(m).get("type") == "soundboard-out"]
+
+
+def test_output_write_broadcasts_soundboard_out(tmp_path):
+    sb = _backend(tmp_path)
+    bridge = _Bridge(sb)
+    server = WebServer(bridge)
+    client = _FakeClient()
+    server._ws_clients.add(client)
+
+    result = server._route_api(
+        "POST", "/api/soundboard/output",
+        {"target": "pulseforge_aux"}, None, bridge)
+
+    assert result["status"] == "ok"
+    nudges = _nudges(client)
+    assert len(nudges) == 1
+    assert nudges[0]["target"] == "pulseforge_aux"
+    assert nudges[0]["main_mix"] is True
+
+
+def test_main_mix_write_broadcasts_soundboard_out(tmp_path):
+    sb = _backend(tmp_path)
+    bridge = _Bridge(sb)
+    server = WebServer(bridge)
+    client = _FakeClient()
+    server._ws_clients.add(client)
+
+    result = server._route_api(
+        "POST", "/api/soundboard/main-mix",
+        {"enabled": "false"}, None, bridge)
+
+    assert result["status"] == "ok"
+    nudges = _nudges(client)
+    assert len(nudges) == 1
+    assert nudges[0]["main_mix"] is False
+    assert nudges[0]["target"] == "pulseforge_stream"
+
+
+def test_output_write_no_clients_does_not_crash(tmp_path):
+    sb = _backend(tmp_path)
+    bridge = _Bridge(sb)
+    server = WebServer(bridge)  # no clients registered
+
+    result = server._route_api(
+        "POST", "/api/soundboard/output",
+        {"target": "pulseforge_aux"}, None, bridge)
+
+    assert result["status"] == "ok"
