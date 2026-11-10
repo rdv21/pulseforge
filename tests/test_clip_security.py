@@ -120,7 +120,104 @@ def test_export_overwrite_refuses_source_outside_sound_folder(tmp_path):
     assert bridge.published == [("", True)]
 
 
+def test_clip_load_route_rejects_id_path_outside_sound_folder(tmp_path):
+    # Breach A: `?id=<abs path>` reaches load_sound_file via
+    # _resolve_clip_ref -> open_session. It must be contained too.
+    sb = _backend(tmp_path)
+    outside = tmp_path / "outside.wav"
+    outside.write_bytes(b"RIFF")
+    loaded = []
+    sb.load_sound_file = lambda p: loaded.append(p) or True
+    bridge = _Bridge(sb)
+    server = WebServer(bridge)
+
+    result = server._route_api(
+        "POST", "/api/clip/load", {"id": str(outside)}, None, bridge)
+
+    assert result == {"available": False}
+    assert loaded == []  # never registered/decoded an outside path
+
+
+def test_open_session_refuses_source_outside_sound_folder(tmp_path):
+    # Session restore (open_session) is the other path into load_sound_file.
+    sb = _backend(tmp_path)
+    outside = tmp_path / "outside.wav"
+    outside.write_bytes(b"RIFF")
+    entry = sb.session_store.save_user_single(str(outside), "outside")
+    assert entry and entry.get("id")
+
+    loaded = []
+    sb.load_sound_file = lambda p: loaded.append(p) or True
+    sb.open_session(entry["id"])
+
+    assert loaded == []
+
+
+def test_set_sound_folder_refuses_root_missing_and_non_dir(tmp_path):
+    # Breach B: the containment anchor must not be repointed at a root, a
+    # missing path, or a non-directory.
+    sb = _backend(tmp_path)
+    current = sb.get_sound_folder()
+
+    assert sb.set_sound_folder("/") == current
+    assert sb.set_sound_folder(str(tmp_path / "does-not-exist")) == current
+    a_file = tmp_path / "a-file.txt"
+    a_file.write_text("x")
+    assert sb.set_sound_folder(str(a_file)) == current
+    assert sb.get_sound_folder() == current
+
+    # Anchor intact: an outside audio file is still rejected.
+    outside = tmp_path / "outside.wav"
+    outside.write_bytes(b"RIFF")
+    assert sb.is_allowed_source_path(str(outside)) is False
+
+
+def test_settings_sound_folder_route_refuses_root(tmp_path):
+    sb = _backend(tmp_path)
+    current = sb.get_sound_folder()
+    bridge = _Bridge(sb)
+    server = WebServer(bridge)
+
+    server._route_api(
+        "POST", "/api/settings/sound-folder", {"path": "/"}, None, bridge)
+
+    assert sb.get_sound_folder() == current
+
+
 # ── PF-hardening-15 / PF-bug-9: numeric param validation ────────────────────
+
+def test_converted_routes_return_400_not_500(tmp_path):
+    """The real handler wrapper maps _BadRequest to 400 (not a 500 str(e))."""
+    sb = _backend(tmp_path)
+    bridge = _Bridge(sb)
+    server = WebServer(bridge)
+    Handler = server._make_handler()
+
+    class _Fake:
+        def __init__(self):
+            self.sent = []
+
+        def _send_json(self, status, data):
+            self.sent.append((status, data))
+
+    def response(path, params):
+        fake = _Fake()
+        Handler._handle_api(fake, "POST", path, params, None)
+        return fake.sent
+
+    # mix/trim: start was a leftover raw float() before this pass.
+    assert response("/api/soundboard/mix/trim", {"start": "abc"}) == [
+        (400, {"error": "invalid parameter: start"})]
+
+    # clip/gain: gain was a leftover raw float().
+    assert response("/api/clip/gain", {"kind": "clip", "gain": "abc"}) == [
+        (400, {"error": "invalid parameter: gain"})]
+
+    # mix/channel: level was a leftover raw float().
+    assert response("/api/soundboard/mix/channel",
+                    {"channel": "game", "level": "abc"}) == [
+        (400, {"error": "invalid parameter: level"})]
+
 
 def test_int_param_parses_and_defaults():
     assert WebServer._int_param({"page": "5"}, "page", 0) == 5

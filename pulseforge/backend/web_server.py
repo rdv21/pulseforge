@@ -728,6 +728,22 @@ class WebServer:
         return str(v).strip().lower() in ("1", "true", "on", "yes")
 
     @staticmethod
+    def _coerce_int(raw, key):
+        """Coerce a scalar to int or raise ``_BadRequest`` naming ``key``."""
+        try:
+            return int(raw)
+        except (TypeError, ValueError):
+            raise _BadRequest(key)
+
+    @staticmethod
+    def _coerce_float(raw, key):
+        """Coerce a scalar to float or raise ``_BadRequest`` naming ``key``."""
+        try:
+            return float(raw)
+        except (TypeError, ValueError):
+            raise _BadRequest(key)
+
+    @staticmethod
     def _int_param(params, key, default=0, *aliases):
         """Parse an integer query param, or raise ``_BadRequest``.
 
@@ -740,10 +756,7 @@ class WebServer:
             raw = params.get(k)
             if raw is None or raw == "":
                 continue
-            try:
-                return int(raw)
-            except (TypeError, ValueError):
-                raise _BadRequest(k)
+            return WebServer._coerce_int(raw, k)
         return default
 
     @staticmethod
@@ -753,10 +766,7 @@ class WebServer:
             raw = params.get(k)
             if raw is None or raw == "":
                 continue
-            try:
-                return float(raw)
-            except (TypeError, ValueError):
-                raise _BadRequest(k)
+            return WebServer._coerce_float(raw, k)
         return default
 
     # Allowed UI scale percents (Settings > Window). The nearest allowed value
@@ -886,6 +896,13 @@ class WebServer:
         p = Path(raw).expanduser()
         if not p.is_file() or p.suffix.lower() not in (".wav", ".mp3", ".ogg", ".flac", ".opus"):
             return raw
+        # PF-hardening-2: the HTTP surface may only open files inside the
+        # configured sound/publish folder. A bare path elsewhere is NOT a
+        # session: return it unchanged so the caller answers available:false
+        # instead of registering and decoding an arbitrary file.
+        allowed = getattr(sb, "is_allowed_source_path", None)
+        if not callable(allowed) or not allowed(str(p)):
+            return raw
         try:
             entry = store.save_user_single(str(p), p.stem)
         except Exception:
@@ -944,6 +961,11 @@ class WebServer:
             if callable(clr):
                 clr()
             src = entry.get("path") or entry.get("source_path") or ""
+            # PF-hardening-2: never load a session's source from outside the
+            # sound/publish folder on the HTTP surface.
+            allowed = getattr(sb, "is_allowed_source_path", None)
+            if src and not (callable(allowed) and allowed(src)):
+                src = ""
             loader = getattr(bridge, "loadSoundFileIntoEditor", None)
             if callable(loader) and src:
                 loader(src)
@@ -1105,11 +1127,12 @@ class WebServer:
             if isinstance(trim, dict) and ("start" in trim or "end" in trim):
                 start = trim.get("start", clip.trim_start)
                 end = trim.get("end", clip.trim_end)
-                sb.set_clip_trim(float(start), float(end))
+                sb.set_clip_trim(self._coerce_float(start, "trim.start"),
+                                 self._coerce_float(end, "trim.end"))
                 wrote = True
             gain = doc.get("gain")
             if gain is not None:
-                sb.set_clip_gain(float(gain))
+                sb.set_clip_gain(self._coerce_float(gain, "gain"))
                 wrote = True
             # A clip has no channels / solo bank / adjustable ceiling; those
             # keys are mix concepts and are ignored here rather than applied to
@@ -1124,17 +1147,18 @@ class WebServer:
             cur = sb.get_multi_clip()
             start = trim.get("start", cur.trim_start)
             end = trim.get("end", cur.trim_end)
-            sb.set_multi_clip_trim(float(start), float(end))
+            sb.set_multi_clip_trim(self._coerce_float(start, "trim.start"),
+                                   self._coerce_float(end, "trim.end"))
             wrote = True
         gain = doc.get("gain")
         if gain is not None:
-            sb.set_multi_clip_gain(float(gain))
+            sb.set_multi_clip_gain(self._coerce_float(gain, "gain"))
             wrote = True
         ceiling = doc.get("ceiling_db")
         if ceiling is not None:
             setter = getattr(sb, "set_mix_ceiling", None)
             if callable(setter):
-                setter(float(ceiling))
+                setter(self._coerce_float(ceiling, "ceiling_db"))
                 wrote = True
         channels = doc.get("channels")
         if isinstance(channels, dict):
@@ -1145,7 +1169,7 @@ class WebServer:
                 if not isinstance(spec, dict):
                     continue
                 if "level" in spec and callable(set_level):
-                    set_level(ch, float(spec["level"])); wrote = True
+                    set_level(ch, self._coerce_float(spec["level"], "channels.level")); wrote = True
                 if "excluded" in spec and callable(set_excluded):
                     set_excluded(ch, bool(spec["excluded"])); wrote = True
                 if "soloed" in spec and callable(set_soloed):
@@ -1730,13 +1754,13 @@ class WebServer:
                 cur_start = float(cur.trim_start) if cur is not None else 0.0
                 cur_end = float(cur.trim_end) if cur is not None else 0.0
                 sb.set_multi_clip_trim(
-                    cur_start if start is None else float(start),
-                    cur_end if end is None else float(end),
+                    cur_start if start is None else self._coerce_float(start, "start"),
+                    cur_end if end is None else self._coerce_float(end, "end"),
                 )
             # Optional mix gain (SPEC §6.5 lists it under mix/trim params).
             gain = params.get("gain")
             if gain is not None:
-                sb.set_multi_clip_gain(float(gain))
+                sb.set_multi_clip_gain(self._coerce_float(gain, "gain"))
             # Optional mix ceiling (SPEC §2.26 — the editor's Limiter slider).
             # Accepted-but-ignored before (MINOR-6): `set_mix_ceiling()` existed
             # with ZERO callers, so `mix/info.ceiling_db` never moved. Only the
@@ -1781,11 +1805,11 @@ class WebServer:
                     "Soundboard backend lacks per-channel mix controls "
                     "(set_multi_clip_channel_level/_excluded/_soloed)")
             if level is not None:
-                set_level(channel, float(level))
+                set_level(channel, self._coerce_float(level, "level"))
             if excluded is not None:
-                set_excluded(channel, bool(int(excluded)))
+                set_excluded(channel, bool(self._coerce_int(excluded, "excluded")))
             if soloed is not None:
-                set_soloed(channel, bool(int(soloed)))
+                set_soloed(channel, bool(self._coerce_int(soloed, "soloed")))
             # READ-BACK from the model, never the echoed request: the backend
             # clamps level 0..2 and IGNORES unknown channels, so the truth is
             # what the clip now reports (level_of / is_excluded / is_soloed).
@@ -1817,9 +1841,9 @@ class WebServer:
             path_result = sb.publish_mix(
                 channels,
                 name,
-                None if trim_start is None else float(trim_start),
-                None if trim_end is None else float(trim_end),
-                None if gain is None else float(gain),
+                None if trim_start is None else self._coerce_float(trim_start, "trim_start"),
+                None if trim_end is None else self._coerce_float(trim_end, "trim_end"),
+                None if gain is None else self._coerce_float(gain, "gain"),
                 overwrite,
             )
             result = {"path": path_result}
@@ -1949,7 +1973,7 @@ class WebServer:
             gain = params.get("gain")
             if gain is None:
                 return {"ok": False, "error": "missing gain"}
-            gain = float(gain)
+            gain = self._coerce_float(gain, "gain")
             if kind == "clip":
                 setter = getattr(sb, "set_clip_gain", None)
                 getter = getattr(sb, "get_clip_gain", None)
@@ -2027,8 +2051,8 @@ class WebServer:
             # snapshot-trim default (None), exactly like /soundboard/mix/publish.
             _ts = params.get("trim_start")
             _te = params.get("trim_end")
-            trim_start = None if _ts in (None, "") else float(_ts)
-            trim_end = None if _te in (None, "") else float(_te)
+            trim_start = None if _ts in (None, "") else self._coerce_float(_ts, "trim_start")
+            trim_end = None if _te in (None, "") else self._coerce_float(_te, "trim_end")
 
             # Optional: open the named session first, so export acts on the
             # clip the caller identified rather than on stale editor state.
