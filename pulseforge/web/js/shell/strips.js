@@ -460,7 +460,11 @@
 
   function step() {
     vuAnim = 0;
-    var bars = vuEls || buildVuEls();
+    /* Rebuild if the cache was never built, is empty, or its sentinel node has
+       been detached by a re-render that did not go through fitMeters — so any
+       structural change self-heals instead of leaving meters frozen. */
+    var bars = (vuEls && vuEls.length > 0 && vuEls[0].m.isConnected !== false)
+      ? vuEls : buildVuEls();
     var moving = false;
     for (var i = 0; i < bars.length; i++) {
       var e = bars[i];
