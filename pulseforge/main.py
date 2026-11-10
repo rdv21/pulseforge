@@ -1299,7 +1299,10 @@ class PulseForgeBridge(QObject):
     @Slot(float)
     def setDeepvqeStrength(self, strength: float):
         """Set DeepVQE-S strength (0.0-1.0 from QML slider)."""
-        self._mic_chain.set_deepvqe(strength=max(0.0, min(1.0, strength)))
+        # PF-bug-2: clamp ONCE and persist the clamped value, so the write and the
+        # GET read-back (int(strength*100), main.py getMicSettings) never disagree.
+        strength = max(0.0, min(1.0, strength))
+        self._mic_chain.set_deepvqe(strength=strength)
         self._config.setdefault("mic", {}).setdefault("deepvqe", {})["strength"] = strength
         config.save_config(self._config)
 
@@ -1345,7 +1348,9 @@ class PulseForgeBridge(QObject):
 
     @Slot(float)
     def setAmbientNrLevel(self, level: float):
-        self._mic_chain.set_ambient_nr(level=max(0.0, min(1.0, level)))
+        # PF-bug-2: clamp ONCE and persist the clamped value (see setDeepvqeStrength).
+        level = max(0.0, min(1.0, level))
+        self._mic_chain.set_ambient_nr(level=level)
         self._config.setdefault("mic", {}).setdefault("ambient_nr", {})["level"] = level
         config.save_config(self._config)
 
