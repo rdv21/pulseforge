@@ -391,6 +391,27 @@ class WebServer:
         if self._has_clients():
             self.broadcast_type("tabs")
 
+    def _nudge_soundboard_out(self, target=None, main_mix=None):
+        """Tell every surface the OUTPUT bus / main-mix changed (PF-bug-6).
+
+        Type ``"soundboard-out"`` (the client also tolerates the ``"mix"``
+        alias). The inline ``{target, main_mix}`` is a convenience so a client
+        can paint immediately; it may equally re-read GET
+        /api/soundboard/output. Fired ONLY after a successful write, guarded on
+        a connected client like the other soundboard nudges.
+        """
+        if not self._has_clients():
+            return
+        msg = {"type": "soundboard-out"}
+        if target is not None:
+            msg["target"] = str(target)
+        if main_mix is not None:
+            msg["main_mix"] = bool(main_mix)
+        try:
+            self._broadcast(json.dumps(msg))
+        except Exception:
+            pass
+
     def _nudge_editor(self, mode=None):
         """Tell every surface the EDITOR's current clip changed.
 
@@ -1315,18 +1336,23 @@ class WebServer:
         if path == "/api/soundboard/clip/trim" and method == "POST":
             start = self._float_param(params, "start", 0)
             end = self._float_param(params, "end", 0)
-            bridge.setClipTrim(start, end)
             # Echo the APPLIED values (read back from the model, post-clamp) so
-            # a client can reconcile instead of guessing. Mirrors mix/channel
-            # (web_server.py:1423-1425). Legacy fields stay: `status` only was
-            # the old shape, so old callers ignore the extra keys. Subject-scoped
-            # via SoundboardBackend (P3): a `clip` subject is the single clip,
-            # `mix` the shared mix, `channel` an in-mix channel; absent kind keeps
-            # the legacy bridge path untouched.
-            applied = None
+            # a client can reconcile instead of guessing. Legacy fields stay:
+            # `status` only was the old shape, so old callers ignore the extra
+            # keys. Subject-scoped via SoundboardBackend (P3): a `clip` subject
+            # is the single clip, `mix` the shared mix; absent kind keeps the
+            # legacy single-clip path untouched.
+            #
+            # PF-bug-3: a missing backend must be a truthful failure, never a
+            # `{"status":"ok"}` faked success with no write.
             sb = self._soundboard_backend(bridge)
+            if sb is None:
+                raise Exception("Soundboard backend unavailable")
+            applied = None
             kind = (params.get("kind") or "").strip().lower()
-            if sb is not None and kind == "clip":
+            if kind == "clip":
+                # PF-bug-4: the single-clip write lives ONLY in the explicit
+                # `clip` branch, never before subject dispatch.
                 sb.set_clip_trim(start, end)
                 clip = sb.get_current_clip()
                 if clip is not None:
@@ -1334,18 +1360,27 @@ class WebServer:
                                "end": float(clip.trim_end),
                                "trimmed_duration": float(clip.trimmed_duration)}
                     self._nudge_editor()
-            elif sb is not None and kind == "mix":
+            elif kind == "mix":
                 sb.set_multi_clip_trim(start, end)
                 info = sb.get_multi_clip_info()
                 applied = {"start": float(info.get("trim_start", start)),
                            "end": float(info.get("trim_end", end)),
                            "trimmed_duration": float(info.get("trimmed_duration", 0.0))}
                 self._nudge_editor()
-            elif sb is not None:
-                info = sb.get_multi_clip_info()
-                applied = {"start": float(info.get("trim_start", start)),
-                           "end": float(info.get("trim_end", end)),
-                           "trimmed_duration": float(info.get("trimmed_duration", 0.0))}
+            elif kind:
+                # Unknown explicit subject: truthful failure, never a silent
+                # cross-subject write.
+                return {"ok": False, "error": "unknown subject"}
+            else:
+                # Legacy callers send no subject: single-clip trim via the
+                # bridge (QML slot parity). Never reached when `kind` names a
+                # different subject, so a mix gesture cannot touch the clip.
+                bridge.setClipTrim(start, end)
+                clip = sb.get_current_clip()
+                if clip is not None:
+                    applied = {"start": float(clip.trim_start),
+                               "end": float(clip.trim_end),
+                               "trimmed_duration": float(clip.trimmed_duration)}
             result = {"status": "ok"}
             if applied is not None:
                 result.update(applied)
@@ -1441,8 +1476,12 @@ class WebServer:
             if sb is None:
                 raise Exception("Soundboard backend unavailable")
             sb.set_output_target(params.get("target", "pulseforge_stream"))
-            return {"status": "ok", "target": sb.get_output_target(),
-                    "main_mix": sb.get_main_mix()}
+            target = sb.get_output_target()
+            main_mix = sb.get_main_mix()
+            # PF-bug-6: nudge both web surfaces so an output change made in one
+            # window repaints the other instead of going stale (after the write).
+            self._nudge_soundboard_out(target=target, main_mix=main_mix)
+            return {"status": "ok", "target": target, "main_mix": main_mix}
 
         if path == "/api/soundboard/main-mix" and method == "GET":
             sb = self._soundboard_backend(bridge)
@@ -1456,7 +1495,12 @@ class WebServer:
                 raise Exception("Soundboard backend unavailable")
             enabled = params.get("enabled", "true").lower() == "true"
             sb.set_main_mix(enabled)
-            return {"status": "ok", "enabled": sb.get_main_mix()}
+            main_mix = sb.get_main_mix()
+            # PF-bug-6: nudge both web surfaces (after the write) so the output
+            # bus painted elsewhere does not drift until the pane is reopened.
+            self._nudge_soundboard_out(target=sb.get_output_target(),
+                                       main_mix=main_mix)
+            return {"status": "ok", "enabled": main_mix}
 
         # ─── Sound browser: scan · assign · preview (SPEC §2.1–8, §3.1) ───
         if path == "/api/soundboard/browser/sounds" and method == "GET":
@@ -1723,9 +1767,12 @@ class WebServer:
 
         if path == "/api/soundboard/master-volume" and method == "POST":
             # UI sends 0–100 (percent); the backend stores 0.0–1.0.
+            # PF-bug-8: the wire unit is ALWAYS percent, so `1` means 1% (0.01),
+            # not a fraction of 1.0 (100%). The old `value > 1.0` guess made the
+            # lowest non-zero slider position read back as full volume.
             value = self._float_param(params, "volume", 100.0, "value")
-            volume = value / 100.0 if value > 1.0 else value
-            bridge.setSoundboardMasterVolume(max(0.0, min(1.0, volume)))
+            volume = max(0.0, min(1.0, value / 100.0))
+            bridge.setSoundboardMasterVolume(volume)
             return {"status": "ok", "volume": bridge.getSoundboardMasterVolume()}
 
         # ─── Multi-channel mix capture (WP-J) ───
