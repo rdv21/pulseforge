@@ -2017,6 +2017,14 @@ class SoundboardBackend:
 
         result = self.load_session(session_id)
         source = entry.get("source_path", "")
+        # PF-hardening-2: a user_single session is decoded from its stored
+        # path. The web surface must not load a file outside the sound/publish
+        # folder through this route either, so a source that escapes the anchor
+        # is treated as missing (never decoded).
+        if source and not self.is_allowed_source_path(source):
+            print(f"  Soundboard: session '{session_id}' source is outside the "
+                  f"sound folder — not loading")
+            source = ""
         loaded = bool(source) and self.load_sound_file(source)
         if loaded:
             clip = self.get_current_clip()
@@ -2781,6 +2789,46 @@ class SoundboardBackend:
         """
         return Path(self.get_sound_folder())
 
+    # ─── Web-API source containment (PF-hardening-2) ───
+    #
+    # The HTTP surface is unauthenticated (PF-hardening-1 is a separate design
+    # decision), so a client-supplied path must not be allowed to READ or
+    # OVERWRITE arbitrary files. These helpers define the one intended
+    # directory (the configured sound folder, which is also the publish dir);
+    # local, trusted callers — the QML "edit a file" dialog and session
+    # restore — are not routed through them.
+
+    def allowed_source_roots(self) -> list:
+        """Resolved directories the web API may load/overwrite audio inside."""
+        roots: list = []
+        for get in (self.get_sound_folder, self._publish_dir):
+            try:
+                r = Path(get()).resolve()
+            except Exception:
+                continue
+            if r not in roots:
+                roots.append(r)
+        return roots
+
+    def is_allowed_source_path(self, path: str) -> bool:
+        """True when ``path`` resolves inside an allowed source root.
+
+        Resolution follows symlinks and normalizes ``..``, so ``../`` traversal,
+        a symlink that escapes the folder, and an absolute path outside the
+        roots are all rejected.
+        """
+        raw = str(path or "").strip()
+        if not raw:
+            return False
+        try:
+            target = Path(os.path.expanduser(raw)).resolve()
+        except Exception:
+            return False
+        for root in self.allowed_source_roots():
+            if target == root or root in target.parents:
+                return True
+        return False
+
     @staticmethod
     def _sanitize_name(name: str) -> str:
         """Make a user-supplied name filesystem-safe (no extension handling)."""
@@ -2964,7 +3012,19 @@ class SoundboardBackend:
         return self.sound_folder
 
     def set_sound_folder(self, path: str) -> str:
-        """Set + create the sound folder. Returns the resolved absolute path."""
+        """Set the sound folder. Returns the resolved absolute path.
+
+        PF-hardening-2: this folder is the containment ANCHOR for the web API
+        (``is_allowed_source_path``), so it must not be repointed at a
+        filesystem root or a non-directory, and a missing target is refused
+        rather than silently created. A refused write leaves the folder
+        unchanged.
+
+        NOTE: a running LAN caller can still choose any *existing* directory
+        until PF-hardening-1 lands (localhost-by-default + LAN auth). That
+        auth decision is what ultimately makes the anchor trustworthy; this
+        guard only removes the root/missing/non-directory footguns.
+        """
         raw = str(path or "").strip()
         if not raw:
             return self.get_sound_folder()
@@ -2972,10 +3032,13 @@ class SoundboardBackend:
         if not target.is_absolute():
             target = Path.home() / target
         target = target.resolve()
-        try:
-            target.mkdir(parents=True, exist_ok=True)
-        except Exception as e:
-            print(f"  Soundboard: could not create sound folder '{target}': {e}")
+        current = self.get_sound_folder()
+        # Reject: a filesystem root (parent == self), a path that is not a
+        # directory, or a path that does not exist.
+        if target.parent == target or not target.is_dir():
+            print(f"  Soundboard: refusing sound folder '{target}' "
+                  "(root, missing, or not a directory)")
+            return current
         self.sound_folder = str(target)
         self._save_config()
         return self.sound_folder
