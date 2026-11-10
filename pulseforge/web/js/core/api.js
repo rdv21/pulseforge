@@ -10,6 +10,29 @@
 
   var TIMEOUT = 5000;
 
+  /* ── LAN auth token (PF-hardening-1 / DECISIONS D-1) ──────────────────────
+     The default loopback panel has NO token and behaves exactly as before.
+     When the server is exposed on the LAN it requires a bearer token on every
+     route; the host passes it as `?token=` on the initial page URL and we keep
+     it in sessionStorage so reloads and pop-outs reuse it. No token -> no
+     header (default UX unchanged). */
+  var TOKEN = (function(){
+    var t = "";
+    try {
+      var m = /[?&]token=([^&#]+)/.exec(window.location.search || "");
+      if (m) t = decodeURIComponent(m[1]);
+    } catch (e) { t = ""; }
+    try {
+      if (t) sessionStorage.setItem("pf-token", t);
+      else t = sessionStorage.getItem("pf-token") || "";
+    } catch (e) { /* storage unavailable: the in-URL token still works */ }
+    return t || "";
+  })();
+
+  function authHeaders(){
+    return TOKEN ? { "Authorization": "Bearer " + TOKEN } : null;
+  }
+
   /* ── Param-NAME hazard map ────────────────────────────────────────────────
      path -> {semanticKey: wireKey}. A call site passes the SEMANTIC key; this
      layer rewrites it to the real wire key before building the query string.
@@ -102,6 +125,8 @@
     var timer = null;
     if (ctrl) timer = setTimeout(function(){ try { ctrl.abort(); } catch(e){} }, TIMEOUT);
     var opts = { method: method };
+    var headers = authHeaders();
+    if (headers) opts.headers = headers;
     if (ctrl) opts.signal = ctrl.signal;   // POST: params in query only — no body
 
     var end = function(){ if (timer) { clearTimeout(timer); timer = null; } };
@@ -140,6 +165,10 @@
        render harness (no backend) the route 404s, which would paint a toast
        into every pane capture. */
     post: function(path, params, opts){ return call("POST", path, params, 0, opts && opts.quiet); },
+    /* token() / authHeaders() — exposed so core/ws.js can carry the same LAN
+       credential. Empty/absent in the default loopback mode. */
+    token: function(){ return TOKEN; },
+    authHeaders: authHeaders,
     WIRE: WIRE
   };
 })();
