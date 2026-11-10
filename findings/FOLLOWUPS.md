@@ -206,6 +206,24 @@ next wave.
 
 ---
 
+### PF-followup-12 — LAN mode is plaintext HTTP (caveat, documented)
+- **severity**: low
+- **concern**: hardening
+- **location**: pulseforge/backend/web_server.py (LAN mode), README
+- **evidence**: Auth re-verification (`findings/verify/auth.md`): in LAN mode the
+  token rides in `?token=` and the session cookie is not `Secure` (no TLS in
+  LAN mode). `Referrer-Policy: no-referrer` mitigates leakage, but the token is
+  cleartext on the wire.
+- **why**: Acceptable for a trusted LAN + token, but worth stating and
+  optionally addressing (TLS reverse proxy / short-lived tokens).
+- **fix**: Document in README (done) and optionally recommend a TLS proxy for
+  untrusted networks; consider `Secure`-only cookie when served via HTTPS.
+- **gate_risk**: low
+- **needs_runtime**: no
+- **status**: open
+
+---
+
 ### PF-followup-2 — Scalar-param validation must be exhaustive, not per-route
 - **severity**: low
 - **concern**: hardening
