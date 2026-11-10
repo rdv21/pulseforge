@@ -423,11 +423,32 @@
     return kind === "str" ? num(c.stream) : num(c.main);
   }
 
-  function meterEls() {
+  /* Cached meter DOM nodes (PF-perf-11): built once per render/layout change
+     and reused every rAF frame, so `step()` never re-queries the tree. Each
+     entry carries the resolved strip channel, meter kind, fill, peak marker
+     and clip LED. `fitMeters` (which runs after a re-render or resize)
+     invalidates it; `step()` lazily rebuilds if it is ever null. */
+  var vuEls = null;
+
+  function buildVuEls() {
     /* `data-vu` lives on the inner fill `.vf` (the element whose height
        animates), NOT on the `.vbar` track — matching the real markup produced
        by demo.js: '<div class="vbar"><div class="vf" data-vu ...>'. */
-    return Array.prototype.slice.call(document.querySelectorAll(".strip .vf[data-vu]"));
+    var bars = Array.prototype.slice.call(document.querySelectorAll(".strip .vf[data-vu]"));
+    var out = [];
+    for (var i = 0; i < bars.length; i++) {
+      var m = bars[i];
+      var strip = m.closest(".strip");
+      out.push({
+        m: m,
+        peak: m.parentNode ? m.parentNode.querySelector(".peak") : null,
+        led: m.parentNode ? m.parentNode.querySelector(".clipLed") : null,
+        ch: strip ? strip.dataset.ch : null,
+        kind: meterKind(m)
+      });
+    }
+    vuEls = out;
+    return out;
   }
 
   function meterKind(m) {
@@ -437,20 +458,15 @@
     return (labText === "STR" || labText === "S") ? "str" : "vol";
   }
 
-  /* where this meter WANTS to be, from the newest sample */
-  function targetPct(m) {
-    var strip = m.closest(".strip");
-    var peak = peakFor(strip ? strip.dataset.ch : null, meterKind(m), lastVu);
-    return Math.max(0, Math.min(100, peak * 100));
-  }
-
   function step() {
     vuAnim = 0;
-    var bars = meterEls();
+    var bars = vuEls || buildVuEls();
     var moving = false;
     for (var i = 0; i < bars.length; i++) {
-      var m = bars[i];
-      var target = targetPct(m);
+      var e = bars[i];
+      var m = e.m;
+      var peak = peakFor(e.ch, e.kind, lastVu);
+      var target = Math.max(0, Math.min(100, peak * 100));
       var shown = (typeof m._shown === "number") ? m._shown : 0;
       var gap = target - shown;
       if (Math.abs(gap) <= VU_EPS) {
@@ -465,10 +481,8 @@
       var hold = parseFloat(m.dataset.hold) || 0;
       if (target > hold) hold = target; else hold = Math.max(0, hold - 1.6);
       m.dataset.hold = String(hold);
-      var pk = m.parentNode ? m.parentNode.querySelector(".peak") : null;
-      if (pk) pk.style.bottom = hold + "%";
-      var led = m.parentNode ? m.parentNode.querySelector(".clipLed") : null;
-      if (led) led.classList.toggle("on", target >= 98);
+      if (e.peak) e.peak.style.bottom = hold + "%";
+      if (e.led) e.led.classList.toggle("on", target >= 98);
     }
     if (moving) vuAnim = raf(step);
   }
@@ -512,6 +526,7 @@
   /* Prefer PF.view.fitMeters (single implementation, shared with the demo);
      fall back to a faithful copy if the core module is not present. */
   function fitMeters() {
+    vuEls = null;   /* DOM may have re-rendered/resized: rebuild meter cache */
     var v = window.PF && window.PF.view;
     if (v && typeof v.fitMeters === "function") { try { return v.fitMeters(); } catch (e) { /* fall through */ } }
     return fallbackFitMeters();
