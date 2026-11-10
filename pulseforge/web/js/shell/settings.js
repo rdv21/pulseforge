@@ -61,11 +61,39 @@
 
   var SINKS = { aux: "pulseforge_aux", stream: "pulseforge_stream" };
 
-  /* PF-bug-6: monotonic generation for the output/main-mix pills. A user toggle
-     bumps it and captures the new value; a stale in-flight `GET` (hydrate or
-     read-back) only applies when its captured generation is still current, so it
-     can never overwrite a newer paint with an out-of-date bus/mix. */
-  var outGen = 0;
+  /* PF-bug-6: cross-surface ordering for the output/main-mix pills. The guard is
+     SHARED with the soundboard panel (window.PF.soundboardOutputSync) so a write
+     in one module can invalidate a hydrate in the other. See panels/soundboard.js
+     for the field semantics. RULE: writes beat reads — a read applies only if it
+     is the newest read, no write is in flight, and no write settled since the
+     read was issued. */
+  function outSync() {
+    var g = window.PF || (window.PF = {});
+    var s = g.soundboardOutputSync;
+    if (!s || typeof s !== "object") {
+      s = g.soundboardOutputSync = { readSeq: 0, writeSeq: 0, settleSeq: 0, inflight: 0 };
+    }
+    return s;
+  }
+  function outReadFresh(S, rseq, sseq) {
+    return rseq === S.readSeq && S.inflight === 0 && sseq === S.settleSeq;
+  }
+  function outWriteBegin() {
+    var S = outSync();
+    var wseq = ++S.writeSeq;
+    S.inflight++;
+    var done = false;
+    return {
+      wseq: wseq,
+      S: S,
+      settle: function () {
+        if (done) return;
+        done = true;
+        S.inflight--; if (S.inflight < 0) S.inflight = 0;
+        S.settleSeq++;
+      }
+    };
+  }
 
   var state = {
     bound: false,
@@ -507,9 +535,11 @@
   function loadOutput() {
     var a = api();
     if (!a || typeof a.get !== "function") return;
-    var gen = ++outGen;                    /* newest read wins; stale ones are dropped */
+    var S = outSync();
+    var rseq = ++S.readSeq;                /* newest read wins */
+    var sseq = S.settleSeq;                /* a write settling later invalidates this read */
     a.get(R_OUT, null, { quiet: true }).then(function (r) {
-      if (gen !== outGen) return;          /* a newer toggle/hydrate already repainted */
+      if (!outReadFresh(S, rseq, sseq)) return;   /* writes beat reads; stale reads dropped */
       if (!r || !r.ok || !r.data) return;
       applyOutState(r.data);
     }, function () { /* api.js never rejects; belt and braces */ });
@@ -520,12 +550,14 @@
   function outReadBack(fallback) {
     var a = api();
     if (!a || typeof a.get !== "function") { applyOutState(fallback); return; }
-    var gen = ++outGen;
+    var S = outSync();
+    var rseq = ++S.readSeq;
+    var sseq = S.settleSeq;
     a.get(R_OUT, null, { quiet: true }).then(function (g) {
-      if (gen !== outGen) return;          /* a newer action owns the paint */
+      if (!outReadFresh(S, rseq, sseq)) return;   /* a newer write/read owns the paint */
       if (g && g.ok && g.data) applyOutState(g.data);
       else applyOutState(fallback);
-    }, function () { if (gen === outGen) applyOutState(fallback); });
+    }, function () { if (outReadFresh(S, rseq, sseq)) applyOutState(fallback); });
   }
 
   /* PF-bug-6: the output bus / main mix is also owned by the soundboard panel.
@@ -547,38 +579,44 @@
      The semantic key is `output` — PF.api.WIRE rewrites it to `target`. */
   function writeOutput(tag) {
     var want = (tag === "aux") ? "aux" : "stream";
-    outGen++;                       /* invalidate any in-flight hydrate/read-back */
     var s = soundboardPanel();
     if (s && typeof s.setOutput === "function") {
+      /* The panel owns the shared write guard (outWriteBegin) and its own
+         read-back, so a concurrent hydrate here is frozen by the shared
+         inflight/settle markers. Just mirror its optimistic paint locally. */
       try { s.setOutput(want); state.out = want; return; } catch (e) { /* fall back */ }
     }
     var a = api();
     if (!a || typeof a.post !== "function") { tst("err", "Soundboard output: no API client"); return; }
+    var w = outWriteBegin();                            /* writes beat reads */
     paintOutput(want);                                  /* optimistic XOR flip */
     a.post(R_OUT, { output: sinkOf(want) }).then(function (r) {
+      w.settle();
+      if (w.wseq !== w.S.writeSeq) return;              /* a newer write owns the paint */
       if (!r || !r.ok) return;                          /* api.post toasts its own failure */
-      var d = r.data || {};
-      outReadBack(d);                                   /* proof: repaint the read-back */
-    }, function () { /* never throw */ });
+      outReadBack(r.data || {});                        /* proof: repaint the read-back */
+    }, function () { w.settle(); });
   }
 
   /* Toggle the main mix. Same two-tier strategy. */
   function writeMix(on) {
     var want = !!on;
-    outGen++;                       /* invalidate any in-flight hydrate/read-back */
     var s = soundboardPanel();
     if (s && typeof s.setMainMix === "function") {
       try { s.setMainMix(want); state.mix = want; return; } catch (e) { /* fall back */ }
     }
     var a = api();
     if (!a || typeof a.post !== "function") { tst("err", "Main mix: no API client"); return; }
+    var w = outWriteBegin();                            /* writes beat reads */
     paintMix(want);                                      /* optimistic */
     a.post(R_MIX, { enabled: want ? "true" : "false" }).then(function (r) {
+      w.settle();
+      if (w.wseq !== w.S.writeSeq) return;
       if (!r || !r.ok) return;
       var d = r.data || {};
       var echo = (typeof d.enabled === "boolean") ? { main_mix: d.enabled } : null;
       outReadBack(echo);                                 /* proof: repaint the read-back */
-    }, function () { /* never throw */ });
+    }, function () { w.settle(); });
   }
 
   /* Press begins: snapshot #sbMix so the click handler can tell whether a

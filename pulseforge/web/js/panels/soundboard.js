@@ -148,12 +148,52 @@
 
   var hooks = { act: [], del: [], ren: [], add: [] };
 
-  /* PF-bug-1: monotonic generation for the output/main-mix state. Every user
-     toggle bumps it and captures the new value; an in-flight hydrate (or a
-     slower POST read-back) only applies if its captured generation is still
-     current, so a stale `GET /api/soundboard/output` can never overwrite a
-     newer local paint. */
-  var outGen = 0;
+  /* PF-bug-1/6: cross-surface ordering for the output/main-mix state. Both this
+     panel and the Settings shell read the same GET /api/soundboard/output, and
+     either surface can write it, so the guard lives on ONE shared object
+     (window.PF.soundboardOutputSync) rather than a per-file counter:
+       readSeq   — monotonic; the newest-issued read wins among reads
+       writeSeq  — monotonic; bumped when a write STARTS (a write's own read-back
+                   applies only if no newer write started)
+       settleSeq — monotonic; bumped when a write SETTLES (a read issued before the
+                   settle must not apply)
+       inflight  — writes in flight now (a read must not apply while > 0, because
+                   its GET may predate the write it races)
+     RULE: writes beat reads. A hydrate applies only when it is still the newest
+     read, no write is in flight, AND no write has settled since it was issued.
+     This closes the mirror race where a first-open hydrate issued AFTER a toggle
+     returns pre-write server state but would otherwise carry the newer token. */
+  function outSync() {
+    var g = window.PF || (window.PF = {});
+    var s = g.soundboardOutputSync;
+    if (!s || typeof s !== "object") {
+      s = g.soundboardOutputSync = { readSeq: 0, writeSeq: 0, settleSeq: 0, inflight: 0 };
+    }
+    return s;
+  }
+  /* A read may apply iff it is the newest read, no write is in flight, and no
+     write has settled since the read was issued. */
+  function outReadFresh(S, rseq, sseq) {
+    return rseq === S.readSeq && S.inflight === 0 && sseq === S.settleSeq;
+  }
+  /* Begin a write: bump writeSeq (so this write's own read-back loses to a newer
+     write) and mark it in flight, which freezes reads until `settle()`. */
+  function outWriteBegin() {
+    var S = outSync();
+    var wseq = ++S.writeSeq;
+    S.inflight++;
+    var done = false;
+    return {
+      wseq: wseq,
+      S: S,
+      settle: function () {
+        if (done) return;
+        done = true;
+        S.inflight--; if (S.inflight < 0) S.inflight = 0;
+        S.settleSeq++;          /* invalidate any read issued before this settle */
+      }
+    };
+  }
 
   /* ── shared, defensive access ───────────────────────────────────────────── */
   function toasts() {
@@ -1073,18 +1113,20 @@
        the first switch after a restart (the server stayed on Aux while the pill
        flipped back on the next pane open). The POST is idempotent; read back the
        server's truth instead. */
-    var gen = ++outGen;             /* PF-bug-1: newer action ⇒ drop any in-flight hydrate/POST paint */
+    var w = outWriteBegin();        /* PF-bug-1: writes beat reads + newer write wins */
     var prev = state.output;
     state.output = tag;
     paintOutput();                                  /* optimistic XOR flip */
     return write(postR("/api/soundboard/output", { output: sink }), function (res) {
-      if (gen !== outGen) return;                   /* a newer toggle already repainted */
+      w.settle();
+      if (w.wseq !== w.S.writeSeq) return;          /* a newer write already repainted */
       var d = res.data || {};
       if (d.target) state.output = tagOf(sinkOf(d.target));   /* read back (§7.4) */
       paintOutput();
       ok("Output: " + (state.output === "aux" ? "Aux" : "Stream"));
     }, function () {
-      if (gen !== outGen) return;                   /* a newer toggle owns the paint */
+      w.settle();
+      if (w.wseq !== w.S.writeSeq) return;          /* a newer write owns the paint */
       state.output = prev;
       paintOutput();
     }, "Soundboard output");
@@ -1105,18 +1147,20 @@
 
   function setMainMix(enabled) {
     var want = !!enabled;
-    var gen = ++outGen;             /* PF-bug-6: invalidate any in-flight hydrate paint */
+    var w = outWriteBegin();        /* PF-bug-6: writes beat reads + newer write wins */
     var prev = state.mix;
     state.mix = want;
     paintMix();
     return write(postR("/api/soundboard/main-mix", { enabled: want ? "true" : "false" }), function (res) {
-      if (gen !== outGen) return;                 /* a newer toggle already repainted */
+      w.settle();
+      if (w.wseq !== w.S.writeSeq) return;        /* a newer write already repainted */
       var d = res.data || {};
       if (typeof d.enabled === "boolean") state.mix = d.enabled;   /* read back */
       paintMix();
       ok("Main mix " + (state.mix ? "on" : "off"));
     }, function () {
-      if (gen !== outGen) return;
+      w.settle();
+      if (w.wseq !== w.S.writeSeq) return;
       state.mix = prev;
       paintMix();
     }, "Main mix");
@@ -1796,9 +1840,11 @@
      surface. Quiet: a missing route (the pixel harness 404s every /api path)
      must never toast or blank the pane. */
   function loadOutputState() {
-    var gen = ++outGen;         /* PF-bug-1: newest hydrate wins; older responses are dropped */
+    var S = outSync();
+    var rseq = ++S.readSeq;     /* PF-bug-1: newest read wins */
+    var sseq = S.settleSeq;     /* writes that settle after this read invalidate it */
     return read(getR("/api/soundboard/output"), function (res) {
-      if (gen !== outGen) return;    /* a newer toggle/hydrate already repainted */
+      if (!outReadFresh(S, rseq, sseq)) return;   /* writes beat reads; stale reads are dropped */
       var d = res.data || {};
       if (d.target !== undefined && d.target !== null) state.output = tagOf(sinkOf(d.target));
       if (typeof d.main_mix === "boolean") state.mix = d.main_mix;
