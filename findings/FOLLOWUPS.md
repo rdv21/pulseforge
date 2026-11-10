@@ -108,6 +108,28 @@ next wave.
 
 ---
 
+### PF-followup-7 — QML residuals from the Theme refactor (non-blocking)
+- **severity**: low
+- **concern**: visual
+- **location**: pulseforge/qml/components/Theme.qml (`scale`, `accentDim`), pulseforge/qml/SoundboardWindow.qml
+- **evidence**: Verifier verdict (`findings/verify/qml.md`):
+  (a) `Theme.scale` works in-engine but **nothing sets it** — the UI-scale
+  mechanism is unreachable, so PF-visual-14's user-facing ask is only half met;
+  (b) `Theme.accentDim` is dead — call sites still use a legacy `accentDeep`;
+  (c) the clip-editor hint text still says "orange handles" (now amber);
+  (d) two **pre-existing** latent QML bugs surfaced — `clipY` referenced before
+  declaration, and a `clip` property shadowing `Item.clip` (present in the base,
+  not regressions).
+- **why**: (a) leaves the scale feature unusable; (d) are real latent defects.
+- **fix**: Wire `Theme.scale` to a setting (config/UI) — needs a host change,
+  so do it with the config work; drop/use `accentDim`; fix the hint copy; fix
+  the two QML property bugs (rename `clip`; move `clipY`).
+- **gate_risk**: low
+- **needs_runtime**: no
+- **status**: open
+
+---
+
 ### PF-followup-2 — Scalar-param validation must be exhaustive, not per-route
 - **severity**: low
 - **concern**: hardening
