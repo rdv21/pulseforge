@@ -13,14 +13,14 @@ PYTHON_SITE = $(shell python3 -c "import site; print(site.getsitepackages()[0])"
 
 .PHONY: install uninstall smoke smoke-static
 
-# API smoke guard (pf-redesign/compare/api_smoke.py).
+# API smoke guard — vendored at tools/api_smoke.py (see docs/QUALITY-GATE.md).
 # WHY: a bulk edit once deleted a 2-line method (`is_recording_enabled`) while
 # inserting another, so GET /api/soundboard/recording 500'd (AttributeError)
-# under the generic "Unknown endpoint" shape. This guard GET-sweeps every read
-# route derived from web_server.py AND checks that every
+# under the generic "Unknown endpoint" shape. `smoke` GET-sweeps every read
+# route derived from web_server.py against a RUNNING app AND checks that every
 # `self._soundboard.<method>()` the bridge calls is defined in soundboard.py.
-# Read-only; needs the app running for the route sweep. Exit 1 on any FAIL.
-SMOKE = python3 ../pf-redesign/compare/api_smoke.py
+# `smoke-static` is the no-app-needed half and is part of `make gate`.
+SMOKE = python3 tools/api_smoke.py
 
 smoke:
 	$(SMOKE)
@@ -125,7 +125,7 @@ dev-install: venv web-deps
 
 # ── the gate ────────────────────────────────────────────────────────────────
 ## gate: blocking check — ruff + bridge smoke + pytest + eslint + qmllint
-gate: ruff-gate api-smoke-static test web-lint qml-lint
+gate: ruff-gate smoke-static test web-lint qml-lint
 	@echo ""
 	@echo "  gate passed"
 
@@ -133,13 +133,9 @@ gate: ruff-gate api-smoke-static test web-lint qml-lint
 ruff-gate:
 	$(RUFF) check .
 
-## api-smoke-static: bridge guard (main.py slots vs soundboard.py), no app needed
-api-smoke-static:
-	$(PY) tools/api_smoke.py --static-only
-
-## api-smoke: full route sweep against a RUNNING app on :8765
-api-smoke:
-	$(PY) tools/api_smoke.py
+# Aliases for the smoke targets defined near the top of this file.
+api-smoke: smoke
+api-smoke-static: smoke-static
 
 ## test: pytest (legacy bridge + native tests)
 test:

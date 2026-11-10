@@ -27,13 +27,13 @@ exact class of bug.
 | Step | Command | Catches |
 |---|---|---|
 | `ruff-gate` | `ruff check .` | real Python defects (see below) |
-| `api-smoke-static` | `python tools/api_smoke.py --static-only` | bridge slots calling methods that no longer exist |
+| `smoke-static` | `python tools/api_smoke.py --static-only` | bridge slots calling methods that no longer exist |
 | `test` | `pytest -q` | the legacy soundboard suite + native tests |
 | `web-lint` | `eslint "pulseforge/web/**/*.js"` | JS correctness mistakes |
 | `qml-lint` | `qmllint` (skipped if absent) | QML syntax/type/scope errors |
 
 The gate is deliberately **offline and hardware-free**: no PipeWire, no running
-app, no network. `make api-smoke` (the live route sweep) needs a running app and
+app, no network. `make smoke` (the live route sweep) needs a running app and
 is *not* part of the gate.
 
 ## Rule policy: ratchet, not big-bang
