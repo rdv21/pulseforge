@@ -1395,12 +1395,21 @@ class _Controller:
         self._last_saved_geo = geo
         try:
             from .backend import config as _cfg
-            cfg = _cfg.load_config()
-            w = cfg.setdefault("window", {})
-            if not w.get("remember"):
-                return
+        except Exception:
+            return
+
+        def _mutate(cfg):
+            w = cfg.get("window")
+            if not isinstance(w, dict) or not w.get("remember"):
+                return False
             w["geometry"] = geo
-            _cfg.save_config(cfg)
+            return True
+
+        try:
+            # update_config holds the config lock across load -> mutate -> save,
+            # so this geometry write cannot clobber a concurrent accent/volume/
+            # window-setting write performed by an HTTP handler thread.
+            _cfg.update_config(_mutate)
         except Exception:
             pass
 
