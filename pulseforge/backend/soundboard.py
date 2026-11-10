@@ -754,9 +754,9 @@ def _ordered_mono(tail: np.ndarray, head: Optional[np.ndarray],
                   channels: int) -> np.ndarray:
     """Oldest-first mono downmix of a (possibly wrapped) ring snapshot.
 
-    ``tail`` is the view from the ring write cursor to the end of the buffer;
-    ``head`` is the view from the buffer start to the cursor (``None`` when the
-    snapshot does not wrap). The result is exactly
+    ``tail`` is the older physical segment (the oldest sample up to the end of
+    the buffer); ``head`` is the newer segment (buffer start up to the write
+    cursor), or ``None`` when the snapshot does not wrap. The result is exactly
     ``np.concatenate([tail, head]).reshape(-1, channels).mean(axis=1)`` —
     including when the wrap point falls mid-frame — but the intermediate
     interleaved array is never materialised as Python bytes (PF-perf-4).
