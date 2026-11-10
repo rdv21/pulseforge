@@ -85,6 +85,29 @@ next wave.
 
 ---
 
+### PF-followup-6 — Visual residual contrast gaps (pre-existing, exposed by PF-visual)
+- **severity**: low
+- **concern**: visual
+- **location**: pulseforge/web/css/app.css (`.fcLab.m`, `.tbtn` label), `#frame` blur gradient, `#popClip`
+- **evidence**: Verifier pass-2 verdict (`findings/verify/visual.md`): after the
+  contrast work, two strip labels still fail AA — `.fcLab.m` green ink
+  **1.43:1** and the `.tbtn` STR/MUTE label on its ink fill **4.13:1**; the
+  `data-finish="blur"` `#frame` is a hardcoded dark gradient not theme-scoped,
+  so "light + blur" composites to ~#3a3c41 and fails all strip text (1.5–1.9:1);
+  and `#popClip` still re-declares the palette with **no light override**
+  (= PF-visual-12).
+- **why**: These are real AA failures, but pre-existing — the fix improved
+  rather than caused them. Fine to schedule, not block on.
+- **fix**: Add `--green-ink` / an ink token for label-on-fill; scope the blur
+  `#frame` to the theme; add contrast headroom (the current margins are
+  razor-thin at 4.53/4.59); give `#popClip` light overrides (merge with
+  PF-visual-12).
+- **gate_risk**: low
+- **needs_runtime**: no
+- **status**: open
+
+---
+
 ### PF-followup-2 — Scalar-param validation must be exhaustive, not per-route
 - **severity**: low
 - **concern**: hardening
