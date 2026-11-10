@@ -66,6 +66,25 @@ next wave.
 
 ---
 
+### PF-followup-5 — Remaining inert `role="button"` spans + untrapped overlays (from a11y re-verification)
+- **severity**: low
+- **concern**: ux
+- **location**: pulseforge/web/js/panels/sound-browser.js:195 (`.sbprev`), pulseforge/web/js/editors/clip-sessions.js:256,261 (`.rtog`); pop-out / mic-settings / settings-folder overlays; `shell/a11y.js` activator
+- **evidence**: Verifier pass-2 verdict (`findings/verify/web-a11y.md`): `.sbprev`
+  and `.rtog` are `role="button"` **without** `tabindex`, so still mouse-only;
+  the pop-out, mic-settings and settings-folder overlays still lack the
+  `wireModal` focus trap; the shared activator does not skip
+  `disabled`/`aria-disabled` elements.
+- **why**: Completes keyboard parity; otherwise a handful of controls stay
+  unreachable.
+- **fix**: Add `tabindex="0"` to those spans; apply `wireModal` to the remaining
+  overlays; have `onButtonActivate` ignore `disabled`/`aria-disabled`.
+- **gate_risk**: low
+- **needs_runtime**: no
+- **status**: open
+
+---
+
 ### PF-followup-2 — Scalar-param validation must be exhaustive, not per-route
 - **severity**: low
 - **concern**: hardening
