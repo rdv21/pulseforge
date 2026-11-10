@@ -52,7 +52,7 @@ html[data-finish="blur"] #frame{
 .strip.mic{border-color:rgba(227,178,97,.24);background:rgba(227,178,97,.045)}
 .strip.dragover{border-color:var(--ac);box-shadow:0 0 0 2px color-mix(in srgb,var(--ac) 30%,transparent),0 0 22px -6px var(--ac)}
 .sname{font-size:11px;font-weight:800;letter-spacing:.9px;color:var(--txd);text-align:center}
-.strip.master .sname{color:var(--ac)} .strip.mic .sname{color:var(--amber)}
+.strip.master .sname{color:var(--ac)} .strip.mic .sname{color:var(--amber-ink)}
 .apps{font-size:9px;color:var(--txf);text-align:center;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-height:11px}
 .fwrap{display:flex;gap:5px;justify-content:center;flex:0 0 auto;align-items:flex-start}
 .fcol{display:flex;flex-direction:column;align-items:center;gap:4px;flex:0 0 auto;width:50px}
@@ -105,12 +105,29 @@ html[data-finish="blur"] #frame{
 .sec{font-size:10px;letter-spacing:1.1px;color:var(--txf);font-weight:800;margin-top:2px}
 .row{display:flex;align-items:center;gap:10px;background:rgba(0,0,0,.24);border:1px solid var(--line);border-radius:11px;padding:8px 11px}
 html[data-theme="light"] .row{background:rgba(0,0,0,.035)}
-/* PF-visual-10: filled controls need an ink fill on light surfaces, otherwise a
-   4-5% white wash on --win is imperceptible (they read as unbounded text). */
-html[data-theme="light"] .dev,html[data-theme="light"] .tbtn2,
-html[data-theme="light"] .tbtn,html[data-theme="light"] .pill{background:rgba(0,0,0,.05)}
-html[data-theme="light"] .dev:hover,html[data-theme="light"] .tbtn2:hover,
-html[data-theme="light"] .tbtn:hover,html[data-theme="light"] .pill:hover{background:rgba(0,0,0,.1)}
+/* PF-visual-10 + verifier nit 1: filled controls need an ink fill on light
+   surfaces, otherwise a 4-5% white wash on --win is imperceptible.
+   SPECIFICITY: `html[data-theme="light"] .pill` is (0,2,1) and would outrank
+   the selected states `.pill.on` (0,2,0) / `.tbtn2.rec` (0,2,0), clobbering
+   their accent/red fills. So the resting rules exclude the state classes with
+   `:not(.on)` / `:not(.rec)`; the state rules are then unmatched here and keep
+   their own (token) backgrounds. `.tbtn.on.g/.r` (0,3,0) already win on merit. */
+html[data-theme="light"] .dev,
+html[data-theme="light"] .tbtn2:not(.rec),
+html[data-theme="light"] .tbtn:not(.on),
+html[data-theme="light"] .pill:not(.on){background:rgba(0,0,0,.05)}
+html[data-theme="light"] .dev:hover,
+html[data-theme="light"] .tbtn2:not(.rec):hover,
+html[data-theme="light"] .tbtn:not(.on):hover,
+html[data-theme="light"] .pill:not(.on):hover{background:rgba(0,0,0,.1)}
+/* verifier nit 3: in light theme the mixer strip must be a light surface.
+   Base `.strip` is rgba(0,0,0,.26) over the light #frame gradient -> a mid-grey
+   (~#acafb3) where both --ac and --txf text fail AA (~2.6:1). `:where()` keeps
+   this rule at (0,1,1) so the existing `.strip.master` / `.strip.mic` tints
+   (0,2,0) still win; the base strip gets a faint ink wash (worst case over the
+   darkest #frame stop --bg #E9ECF2 -> ~#E2E5EB: --txf 4.6:1, --ac 4.5:1,
+   --txd 5.8:1). */
+html[data-theme="light"] :where(.strip){background:rgba(0,0,0,.03)}
 .rn{font-size:11px;color:var(--txd);flex:1 1 auto}
 .rv{font-size:10px;color:var(--ac);text-align:right;min-width:46px}
 .pills{display:flex;gap:5px;flex-wrap:wrap}
@@ -1007,7 +1024,11 @@ html[data-popout][data-pfview] .pop.show{top:calc(var(--gutter) + 44px) !importa
    clip.js writes to (they live inside `.wavetrack`). */
 #popClip{--bg:#0B0D11;--win:#12161d;--s1:#161a22;--s2:#1b2029;--s3:#232a35;
  --line:rgba(255,255,255,.07);--line2:rgba(255,255,255,.13);
- --tx:#D3DAE3;--txd:#8C94A3;--txf:#5f6774;--ac:#9CD4F7;--acd:#3DAEE9;
+ /* verifier nit 2: keep #popClip's dark island in sync with :root's text
+    tokens. It previously re-declared the OLD --txf/#5f6774, leaving the clip
+    editor below AA after PF-visual-2. Values are restated (not inherited) so a
+    light-theme document still gets dark-island text on #popClip's dark surfaces. */
+ --tx:#D3DAE3;--txd:#A6AFBD;--txf:#8A93A3;--ac:#9CD4F7;--acd:#3DAEE9;
  --amber:#E3B261;--green:#6FD68A;--red:#FF6B7A;--violet:#B18CF7;--r:16px;
  font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Inter,Roboto,sans-serif;color:var(--tx)}
 #popClip .pb{flex:1 1 auto;min-height:0;padding:12px;display:flex;flex-direction:column;gap:10px;background:var(--bg);overflow:hidden}

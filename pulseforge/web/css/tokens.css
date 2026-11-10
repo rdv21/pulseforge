@@ -1,9 +1,16 @@
 :root{
   --bg:#0B0D11; --win:#12161d; --s1:#161a22; --s2:#1b2029; --s3:#232a35;
   --line:rgba(255,255,255,.07); --line2:rgba(255,255,255,.13);
-  --tx:#D3DAE3; --txd:#8C94A3; --txf:#8A93A3; /* PF-visual-2: AA. 6.3:1 on --bg, 4.7:1 on --s3 (was 3.4:1/2.5:1) */
+  --tx:#D3DAE3; --txd:#A6AFBD; --txf:#8A93A3;
+  /* PF-visual-2: --txf #8A93A3 is AA (6.3:1 on --bg, 4.7:1 on --s3). Verifier
+     nit 4: --txd lifted #8C94A3 -> #A6AFBD so the tx > txd > txf hierarchy is
+     visible again (was a Δ2/channel collapse); --txd now 8.8:1 on --bg,
+     6.5:1 on --s3, still > --txf. */
   --ac:#9CD4F7; --acd:#3DAEE9;
   --amber:#E3B261; --green:#6FD68A; --red:#FF6B7A; --violet:#B18CF7;
+  /* amber used as *text* on a surface; equals --amber in dark, darkened in light
+     so it clears AA on the light mixer strip (verifier nit 3). */
+  --amber-ink:var(--amber);
   --railw:72px; --wingw:350px; --r:17px; --r2:12px;
   --meter-h:128px;
   /* transparent margin around #frame in the frameless host, carrying the drop
@@ -41,6 +48,9 @@ html[data-theme="light"]{
      clears AA. #1A6BA3 = 4.8:1 on --bg, 4.6:1 on the worst light surface --s3
      (was #9CD4F7 = 1.35:1 on --bg). Per-accent ramps follow below. */
   --ac:#1A6BA3; --acd:#0E4C77;
+  /* verifier nit 3: amber-as-text on the light strip (strip.mic .sname). #8A5A12
+     is 4.7:1 on the light strip surface (~#E2E5EB). */
+  --amber-ink:#8A5A12;
   --shadow:0 18px 40px -20px rgba(20,30,50,.35);
 }
 /* PF-visual-1: light-theme accent ramps. Each --ac clears >=4.5:1 on the worst
