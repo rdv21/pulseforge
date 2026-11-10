@@ -28,3 +28,9 @@ env/
 # OS
 *.directory
 .Trash-*
+
+# Tooling caches (quality gate — see docs/QUALITY-GATE.md)
+.ruff_cache/
+.pytest_cache/
+.mypy_cache/
+node_modules/

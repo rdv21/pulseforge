@@ -86,3 +86,93 @@ uninstall:
 	gtk-update-icon-cache $(DESTDIR)$(PREFIX)/share/icons/hicolor/ 2>/dev/null || true
 	update-desktop-database $(DESTDIR)$(PREFIX)/share/applications/ 2>/dev/null || true
 	@echo "PulseForge uninstalled"
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Quality gate — Wave 0 safety net. See docs/QUALITY-GATE.md.
+#
+#   make gate    <- THE merge criterion. Runs without audio hardware, a
+#                   running app, or network access. Every branch must pass it.
+#
+#   make dev-install   one-time setup of the dev toolchain
+#   make lint-broad    advisory: full rule-set report for triage
+#   make typecheck     advisory: mypy (not yet a gate)
+#   make format        advisory: ruff format (not enforced by the gate)
+# ─────────────────────────────────────────────────────────────────────────────
+
+VENV ?= .venv
+PY   ?= $(VENV)/bin/python
+RUFF ?= $(VENV)/bin/ruff
+MYPY ?= $(VENV)/bin/mypy
+
+# Broad advisory rule set for triage only — never used by the gate.
+BROAD_RULES = E,W,F,I,UP,B,S,BLE,PLW,RUF,SIM,TRY,PIE
+
+.PHONY: venv web-deps dev-install gate ruff-gate api-smoke api-smoke-static \
+        test web-lint qml-lint lint lint-broad typecheck format
+
+## venv: create the dev virtualenv (inherits system numpy/PySide6)
+venv:
+	python3 -m venv --system-site-packages $(VENV)
+	$(VENV)/bin/pip install --upgrade pip
+	$(VENV)/bin/pip install -e '.[dev]'
+
+## web-deps: install the JS lint toolchain (eslint)
+web-deps:
+	npm install --no-audit --no-fund
+
+dev-install: venv web-deps
+	@echo "dev toolchain ready — run 'make gate'"
+
+# ── the gate ────────────────────────────────────────────────────────────────
+## gate: blocking check — ruff + bridge smoke + pytest + eslint + qmllint
+gate: ruff-gate api-smoke-static test web-lint qml-lint
+	@echo ""
+	@echo "  gate passed"
+
+## ruff-gate: correctness-only lint (zero baseline -> any hit is a regression)
+ruff-gate:
+	$(RUFF) check .
+
+## api-smoke-static: bridge guard (main.py slots vs soundboard.py), no app needed
+api-smoke-static:
+	$(PY) tools/api_smoke.py --static-only
+
+## api-smoke: full route sweep against a RUNNING app on :8765
+api-smoke:
+	$(PY) tools/api_smoke.py
+
+## test: pytest (legacy bridge + native tests)
+test:
+	$(PY) -m pytest -q
+
+## web-lint: eslint over the web control panel
+web-lint:
+	@npx --no-install eslint "pulseforge/web/**/*.js"
+
+## qml-lint: qmllint over every QML file (skips if qmllint is not installed)
+qml-lint:
+	@if command -v qmllint >/dev/null 2>&1; then \
+		fail=0; \
+		for f in $$(find pulseforge/qml -name '*.qml'); do \
+			qmllint "$$f" || fail=1; \
+		done; \
+		if [ $$fail -eq 0 ]; then echo "qmllint: all QML clean"; else exit 1; fi; \
+	else \
+		echo "qmllint not installed — skipping"; \
+	fi
+
+# ── advisory (never blocks) ─────────────────────────────────────────────────
+## lint-broad: full rule-set report for Wave 1 triage
+lint-broad:
+	-$(RUFF) check . --isolated --select $(BROAD_RULES) --statistics
+
+## typecheck: mypy advisory (untyped codebase; not yet a gate)
+typecheck:
+	-$(MYPY) pulseforge
+
+## format: apply ruff formatting (advisory)
+format:
+	$(RUFF) format .
+
+## lint: alias for ruff-gate
+lint: ruff-gate

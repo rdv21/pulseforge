@@ -1,0 +1,13 @@
+{
+  "name": "pulseforge-tools",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Lint tooling for the PulseForge web control panel. The panel itself is plain ES6 with no build step; this exists only for `make web-lint`.",
+  "scripts": {
+    "lint": "eslint \"pulseforge/web/**/*.js\"",
+    "lint:fix": "eslint \"pulseforge/web/**/*.js\" --fix"
+  },
+  "devDependencies": {
+    "eslint": "^10.14.0"
+  }
+}

@@ -42,3 +42,34 @@ include = ["pulseforge*"]
 "pulseforge.qml.components" = ["*.qml"]
 "pulseforge.web" = ["*.html", "*.js", "*.css", "*.vrmanifest"]
 "pulseforge" = ["Icon.png"]
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Quality gate (Wave 0 safety net) — see docs/QUALITY-GATE.md
+# `make gate` is the single merge criterion. It must run without audio
+# hardware, a running app, or network access.
+# ─────────────────────────────────────────────────────────────────────────────
+
+[project.optional-dependencies]
+dev = ["ruff>=0.17", "pytest>=8.0", "mypy>=1.13"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra --strict-markers --strict-config"
+
+[tool.ruff]
+line-length = 110
+target-version = "py311"
+extend-exclude = [".venv", "node_modules", "pulseforge/models"]
+
+[tool.ruff.lint]
+# Correctness-only ratchet: every rule below has ZERO pre-existing violations,
+# so any hit is a real regression. Debt-heavy families (E501, BLE, S, PLW, UP,
+# RUF, F401, F841, …) are deliberately NOT enabled here — they are captured as
+# Wave 1 findings and paid down in later waves. Run `make lint-broad` for the
+# full advisory report.
+select = ["E9", "F63", "F7", "F82", "F811"]
+
+[tool.mypy]
+python_version = "3.11"
+ignore_missing_imports = true
+warn_unused_configs = true
