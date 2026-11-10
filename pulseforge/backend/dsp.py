@@ -438,6 +438,13 @@ class BiquadPeak:
         self._b2 = np.float32(b2/a0)
         self._a1 = np.float32(a1/a0)
         self._a2 = np.float32(a2/a0)
+        # PF-perf-1: a peaking biquad whose float32 numerator and denominator are
+        # bit-equal is the identity filter (H(z) == 1 exactly, not merely close).
+        # This is true precisely when A == 1.0, i.e. gain_db == 0 dB (including
+        # -0.0 and values so small 10**(g/40) rounds to 1.0). Detect it from the
+        # actual coefficients rather than a gain epsilon so the skip is exact.
+        self._unity = bool(
+            self._b0 == 1.0 and self._b1 == self._a1 and self._b2 == self._a2)
 
     def set_params(self, freq: float, gain_db: float, q: float):
         self._set_params(freq, gain_db, q, SAMPLE_RATE)
@@ -449,6 +456,35 @@ class BiquadPeak:
         a1, a2 = self._a1, self._a2
         x1, x2, y1, y2 = state
         blen = len(block)
+
+        # PF-perf-1: identity band (gain_db == 0 dB). When the float32 numerator
+        # bit-equals the denominator, H(z) == 1 mathematically, so returning the
+        # block is the correct pass-through. The LEGACY recursion is not bit-exact
+        # identity, though: its two near-cancelling terms leave a small,
+        # non-accumulating float32 residual. Worse, after a non-unity -> unity
+        # gain change the delay line still holds the previous boosted filter's
+        # output (x1 != y1), which the legacy recursion rings out over a block or
+        # two — bypassing then would DROP that ring-out (an audible click).
+        #
+        # So bypass ONLY while the delay line is already consistent
+        # (x1 == y1 and x2 == y2): then y[n] tracks x[n] and the state stays
+        # consistent, so the skip differs from the legacy recursion only by the
+        # removed residual it also has in steady state. When the state is
+        # inconsistent we fall through and run the legacy recursion for this
+        # block, reproducing its ring-out bit-for-bit. Net effect: 0 recursive
+        # loops for the steady flat-EQ default, and no gain-change click.
+        if self._unity and x1 == y1 and x2 == y2:
+            if blen > 0:
+                x1n = block[-1]
+                y1n = float(block[-1])
+            else:
+                x1n, y1n = x1, y1
+            if blen > 1:
+                x2n = block[-2]
+                y2n = float(block[-2])
+            else:
+                x2n, y2n = x1, y2
+            return block, (x1n, x2n, y1n, y2n)
 
         # Ensure pre-allocated buffers are large enough (normally always 480)
         if blen > len(self._ff_buf):
@@ -705,6 +741,31 @@ class AmbientNoiseReduction:
         self._floor = None
         self._gain_s = np.ones(self.BINS, dtype=np.float32)
 
+        # PF-perf-2: preallocated scratch for the per-block STFT. The previous
+        # body allocated ~15 temporaries every 10 ms block on the real-time mic
+        # thread. Every buffer below is written with ``out=``/in-place ops that
+        # reproduce the ORIGINAL operand order and dtypes bit-for-bit (see
+        # tests/test_perf_optimizations.py). Dtypes match what numpy promotes to
+        # here: rfft(float32) -> complex64 (numpy's single-precision FFT on
+        # 2.5.x), so the whole magnitude/subtraction chain is float32, while the
+        # OLA accumulators stay float64. If a future numpy returned complex128
+        # for a float32 input these scratch dtypes would need widening too.
+        self._winbuf = np.empty(self.N, dtype=np.float32)       # inwin * win
+        self._mag = np.empty(self.BINS, dtype=np.float32)
+        self._sub = np.empty(self.BINS, dtype=np.float32)
+        self._g = np.empty(self.BINS, dtype=np.float32)
+        self._Y = np.empty(self.BINS, dtype=np.complex64)
+        self._framewin = np.empty(self.N, dtype=np.float32)     # frame * win
+        self._win_sq = (self._win * self._win)                  # f32, matches win*win
+        # floor-tracker scratch (two branches, computed before the select)
+        self._f_a = np.empty(self.BINS, dtype=np.float32)
+        self._f_b = np.empty(self.BINS, dtype=np.float32)
+        self._f_c = np.empty(self.BINS, dtype=np.float32)
+        self._f_d = np.empty(self.BINS, dtype=np.float32)
+        self._mask = np.empty(self.BINS, dtype=bool)
+        self._nmask = np.empty(self.BINS, dtype=bool)
+        self._out = np.empty(self.HOP, dtype=np.float64)
+
     def set_params(self, level: float = None, over_factor: float = None,
                    enabled: bool = None):
         if level is not None:
@@ -724,32 +785,57 @@ class AmbientNoiseReduction:
 
         self._inwin[:-self.HOP] = self._inwin[self.HOP:]
         self._inwin[-self.HOP:] = block
-        X = np.fft.rfft(self._inwin * self._win)
-        mag = np.abs(X)
+        np.multiply(self._inwin, self._win, out=self._winbuf)
+        X = np.fft.rfft(self._winbuf)
+        mag = np.abs(X, out=self._mag)
 
         if self._floor is None:
             self._floor = mag.copy()
         else:
-            # fast-down / slow-up floor tracker
-            self._floor = np.where(
-                mag < self._floor,
-                (1.0 - self._down) * self._floor + self._down * mag,
-                (1.0 - self._up) * self._floor + self._up * mag,
-            )
+            # fast-down / slow-up floor tracker. Both branches are evaluated into
+            # preallocated scratch (identical operand order to the previous
+            # np.where expression), then selected with copyto.
+            d1 = 1.0 - self._down
+            d2 = self._down
+            u1 = 1.0 - self._up
+            u2 = self._up
+            np.multiply(self._floor, d1, out=self._f_a)
+            np.multiply(mag, d2, out=self._f_b)
+            self._f_a += self._f_b
+            np.multiply(self._floor, u1, out=self._f_c)
+            np.multiply(mag, u2, out=self._f_d)
+            self._f_c += self._f_d
+            np.less(mag, self._floor, out=self._mask)
+            np.logical_not(self._mask, out=self._nmask)
+            np.copyto(self._floor, self._f_a, where=self._mask)
+            np.copyto(self._floor, self._f_c, where=self._nmask)
 
         # spectral-subtraction gain, then temporal smoothing to limit musical noise
-        sub = np.maximum(mag - self._over * self._floor, 0.0) / np.maximum(mag, 1e-9)
-        g = (1.0 - self._level) + self._level * sub
-        self._gain_s = self._gsm * self._gain_s + (1.0 - self._gsm) * g
+        np.multiply(self._floor, self._over, out=self._f_a)
+        np.subtract(mag, self._f_a, out=self._sub)
+        np.maximum(self._sub, 0.0, out=self._sub)
+        np.maximum(mag, 1e-9, out=self._f_a)
+        np.divide(self._sub, self._f_a, out=self._sub)
+        np.multiply(self._sub, self._level, out=self._g)
+        self._g += (1.0 - self._level)
+        # self._gain_s stays float32 (rfft of f32 is complex64 -> all f32 here);
+        # update in place to match the original gsm*gain_s + (1-gsm)*g exactly.
+        np.multiply(self._gain_s, self._gsm, out=self._gain_s)
+        np.multiply(self._g, 1.0 - self._gsm, out=self._f_a)
+        self._gain_s += self._f_a
 
-        Y = X * self._gain_s
-        frame = np.fft.irfft(Y, n=self.N)
-        self._ola += frame * self._win
-        self._wsum += self._win * self._win
-        out = self._ola[:self.HOP] / np.maximum(self._wsum[:self.HOP], 1e-8)
+        np.multiply(X, self._gain_s, out=self._Y)
+        frame = np.fft.irfft(self._Y, n=self.N)
+        np.multiply(frame, self._win, out=self._framewin)
+        self._ola += self._framewin
+        self._wsum += self._win_sq
+        np.maximum(self._wsum[:self.HOP], 1e-8, out=self._out)
+        np.divide(self._ola[:self.HOP], self._out, out=self._out)
         self._ola[:-self.HOP] = self._ola[self.HOP:]; self._ola[-self.HOP:] = 0.0
         self._wsum[:-self.HOP] = self._wsum[self.HOP:]; self._wsum[-self.HOP:] = 0.0
-        return np.nan_to_num(out, nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32)
+        # NOTE: np.nan_to_num has no ``out=``; the non-finite guard (PF-perf-7)
+        # is kept verbatim and its two small (480-sample) result copies remain.
+        return np.nan_to_num(self._out, nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32)
 
 
 # ─── Multiband Compressor (Linkwitz-Riley 4th-order crossovers) ─────
