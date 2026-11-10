@@ -785,6 +785,25 @@ def _waveform_buckets(mono: np.ndarray, num_peaks: int) -> list:
     return [{"peak": float(p), "rms": float(r)} for p, r in zip(peaks, rms)]
 
 
+def _terminate_procs(procs) -> None:
+    """Terminate then reap a snapshot of child handles.
+
+    PF-hardening-4: callers snapshot the handles they want to stop under
+    ``SoundboardBackend._lock``, clear the owning list, release the lock, and
+    only THEN call this. ``wait(timeout=1)`` is the blocking part, so it must
+    never run while the shared-state lock is held.
+    """
+    for proc in procs:
+        try:
+            proc.terminate()
+            proc.wait(timeout=1)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+
+
 class ChannelRecorder:
     """Records a 15-second ring buffer from a PipeWire channel sink monitor.
 
@@ -1038,6 +1057,24 @@ class SoundboardBackend:
         self._config_dir.mkdir(parents=True, exist_ok=True)
         self._config_file = self._config_dir / "soundboard.json"
 
+        # PF-hardening-4 — one reentrant lock protecting ALL shared backend
+        # state that HTTP handler threads (ThreadingHTTPServer), the ~30 fps VU
+        # push thread (playing_state → _reap) and the Qt bridge slots mutate
+        # concurrently: `pages`/`tab_names`, `_current_clip`/`_multi_clip`,
+        # `_recorders`, the `_preview_procs`/`_clip_procs` child lists, each
+        # slot's `_procs` handle list, the persisted config fields and the
+        # `_playing_dirty`/`_last_playing_state` cache.
+        #
+        # SCOPE / ORDERING: this lock absolutely must NOT be held across a
+        # blocking subprocess call (pw-play/ffmpeg/pactl wait) — those are
+        # snapshotted under the lock, the lock is released, then the blocking
+        # work runs. ChannelRecorder._lock and ClipSessionStore._lock are only
+        # ever taken *after* this lock (backend → recorder/store); no path takes
+        # them in the reverse order, so the ordering cannot deadlock. It is an
+        # RLock because guarded public methods legitimately call other guarded
+        # helpers (e.g. play_sound → _reap, *_tab → _save_config).
+        self._lock = threading.RLock()
+
         # N tabs × 9 slots (3x3 per tab). Minimum 3 tabs; grown by add_tab().
         self.pages: list[list[SoundSlot]] = [
             [SoundSlot() for _ in range(self.SLOTS_PER_TAB)] for _ in range(self.MIN_TABS)
@@ -1184,32 +1221,40 @@ class SoundboardBackend:
             print(f"  Soundboard: config load error: {e}")
 
     def _save_config(self):
-        """Save soundboard config to JSON."""
-        data = {
-            "recording_enabled": self.recording_enabled,
-            "delete_confirm_disabled": self.delete_confirm_disabled,
-            "tab_names": list(self.tab_names),
-            "last_active_tab": self.last_active_tab,
-            "master_volume": self.master_volume,
-            "output_target": self.output_target,
-            "main_mix": self.main_mix,
-            "sound_folder": self.sound_folder,
-            "pages": [],
-        }
-        for page in self.pages:
-            page_data = {"slots": []}
-            for slot in page:
-                page_data["slots"].append({
-                    "file_path": slot.file_path,
-                    "name": slot.name,
-                    "volume": slot.volume,
-                })
-            data["pages"].append(page_data)
-        try:
-            with open(self._config_file, "w") as f:
-                json.dump(data, f, indent=2)
-        except Exception as e:
-            print(f"  Soundboard: config save error: {e}")
+        """Save soundboard config to JSON.
+
+        Guarded by self._lock (PF-hardening-4): the snapshot of `pages` /
+        `tab_names` / scalars is built and written atomically with respect to
+        concurrent tab mutation, so a background add_tab()/move_tab() can never
+        mutate the list mid-iteration ("list changed size") or leave a
+        half-updated soundboard.json.
+        """
+        with self._lock:
+            data = {
+                "recording_enabled": self.recording_enabled,
+                "delete_confirm_disabled": self.delete_confirm_disabled,
+                "tab_names": list(self.tab_names),
+                "last_active_tab": self.last_active_tab,
+                "master_volume": self.master_volume,
+                "output_target": self.output_target,
+                "main_mix": self.main_mix,
+                "sound_folder": self.sound_folder,
+                "pages": [],
+            }
+            for page in self.pages:
+                page_data = {"slots": []}
+                for slot in page:
+                    page_data["slots"].append({
+                        "file_path": slot.file_path,
+                        "name": slot.name,
+                        "volume": slot.volume,
+                    })
+                data["pages"].append(page_data)
+            try:
+                with open(self._config_file, "w") as f:
+                    json.dump(data, f, indent=2)
+            except Exception as e:
+                print(f"  Soundboard: config save error: {e}")
 
     # ─── Tab model ───
 
@@ -1247,11 +1292,12 @@ class SoundboardBackend:
 
         No backend cap — the UI enforces its own 16-tab display limit.
         """
-        self._reap()
-        self.pages.append([SoundSlot() for _ in range(self.SLOTS_PER_TAB)])
-        self.tab_names.append(self._next_free_tab_name())
-        self._save_config()
-        return len(self.pages) - 1
+        with self._lock:
+            self._reap_locked()
+            self.pages.append([SoundSlot() for _ in range(self.SLOTS_PER_TAB)])
+            self.tab_names.append(self._next_free_tab_name())
+            self._save_config()
+            return len(self.pages) - 1
 
     def delete_tab(self, index: int) -> bool:
         """Delete a tab, unbinding its slots.
@@ -1259,21 +1305,33 @@ class SoundboardBackend:
         Refuses when only MIN_TABS remain, and refuses to delete the active
         (last active) tab. MP3 files on disk are never touched. Any playback
         belonging to the tab is stopped first.
+
+        PF-hardening-4: the list surgery runs under self._lock; the doomed
+        child handles are snapshotted + dropped under the lock and only
+        terminate()d after it is released, so the blocking wait never runs
+        while the shared-state lock is held.
         """
-        if not (0 <= index < len(self.pages)):
-            return False
-        if len(self.pages) <= self.MIN_TABS:
-            return False
-        if index == self.last_active_tab:
-            return False
-        for slot_idx in range(self.SLOTS_PER_TAB):
-            self.stop_playback(index, slot_idx)
-        del self.pages[index]
-        del self.tab_names[index]
-        if self.last_active_tab > index:
-            self.last_active_tab -= 1
-        self.current_page = self.last_active_tab
-        self._save_config()
+        with self._lock:
+            doomed: list = []
+            if not (0 <= index < len(self.pages)):
+                return False
+            if len(self.pages) <= self.MIN_TABS:
+                return False
+            if index == self.last_active_tab:
+                return False
+            for slot in self.pages[index]:
+                if slot._procs:
+                    doomed.extend(slot._procs)
+                    slot._procs.clear()
+            if doomed:
+                self._playing_dirty = True
+            del self.pages[index]
+            del self.tab_names[index]
+            if self.last_active_tab > index:
+                self.last_active_tab -= 1
+            self.current_page = self.last_active_tab
+            self._save_config()
+        _terminate_procs(doomed)
         return True
 
     def rename_tab(self, index: int, name: str) -> str:
@@ -1282,15 +1340,16 @@ class SoundboardBackend:
         Empty input falls back to 'Tab <n>'. Names are capped at
         MAX_TAB_NAME_LEN and silently de-duplicated.
         """
-        if not (0 <= index < len(self.pages)):
-            return ""
-        clean = (name or "").strip()[: self.MAX_TAB_NAME_LEN]
-        if not clean:
-            clean = f"Tab {index + 1}"
-        final = self._dedupe_tab_name(clean, exclude_index=index)
-        self.tab_names[index] = final
-        self._save_config()
-        return final
+        with self._lock:
+            if not (0 <= index < len(self.pages)):
+                return ""
+            clean = (name or "").strip()[: self.MAX_TAB_NAME_LEN]
+            if not clean:
+                clean = f"Tab {index + 1}"
+            final = self._dedupe_tab_name(clean, exclude_index=index)
+            self.tab_names[index] = final
+            self._save_config()
+            return final
 
     def move_tab(self, from_index: int, to_index: int) -> bool:
         """Reorder a page: move `from_index` to `to_index` (SPEC POPOUT §3.1).
@@ -1306,31 +1365,33 @@ class SoundboardBackend:
         Reordering is ALWAYS allowed — MIN_TABS / MAX 16 constrain how many
         pages exist, never their order. Persists with _save_config().
         """
-        count = len(self.pages)
-        if not (0 <= from_index < count) or not (0 <= to_index < count):
-            return False
-        if from_index == to_index:
+        with self._lock:
+            count = len(self.pages)
+            if not (0 <= from_index < count) or not (0 <= to_index < count):
+                return False
+            if from_index == to_index:
+                return True
+
+            # Repoint the active marker BEFORE the arrays shift, using the move
+            # semantics (not the resulting list) so the same page stays selected.
+            active = self.last_active_tab
+            if active == from_index:
+                active = to_index
+            elif from_index < active <= to_index:
+                active -= 1
+            elif to_index <= active < from_index:
+                active += 1
+
+            self.pages.insert(to_index, self.pages.pop(from_index))
+            self.tab_names.insert(to_index, self.tab_names.pop(from_index))
+            self.last_active_tab = active
+            self.current_page = active
+            self._save_config()
             return True
 
-        # Repoint the active marker BEFORE the arrays shift, using the move
-        # semantics (not the resulting list) so the same page stays selected.
-        active = self.last_active_tab
-        if active == from_index:
-            active = to_index
-        elif from_index < active <= to_index:
-            active -= 1
-        elif to_index <= active < from_index:
-            active += 1
-
-        self.pages.insert(to_index, self.pages.pop(from_index))
-        self.tab_names.insert(to_index, self.tab_names.pop(from_index))
-        self.last_active_tab = active
-        self.current_page = active
-        self._save_config()
-        return True
-
     def get_tab_names(self) -> list:
-        return list(self.tab_names)
+        with self._lock:
+            return list(self.tab_names)
 
     def get_tab_clip_counts(self) -> list:
         """Number of BOUND (set) slots per page, in tab order.
@@ -1338,55 +1399,66 @@ class SoundboardBackend:
         For a surface that LISTS every page (the pop-out's PAGES rail), so each
         row can show its clip count without loading all 16 pages' slots.
         """
-        return [sum(1 for slot in page if slot.file_path) for page in self.pages]
+        with self._lock:
+            return [sum(1 for slot in page if slot.file_path) for page in self.pages]
 
     def get_tab_count(self) -> int:
-        return len(self.pages)
+        with self._lock:
+            return len(self.pages)
 
     def set_last_active_tab(self, index: int):
-        if 0 <= index < len(self.pages):
-            self.last_active_tab = index
-            self.current_page = index
-            self._save_config()
+        with self._lock:
+            if 0 <= index < len(self.pages):
+                self.last_active_tab = index
+                self.current_page = index
+                self._save_config()
 
     def get_last_active_tab(self) -> int:
-        if 0 <= self.last_active_tab < len(self.pages):
-            return self.last_active_tab
-        return 0
+        with self._lock:
+            if 0 <= self.last_active_tab < len(self.pages):
+                return self.last_active_tab
+            return 0
 
     def tab_has_sounds(self, index: int) -> bool:
-        if not (0 <= index < len(self.pages)):
-            return False
-        return any(slot.file_path for slot in self.pages[index])
+        with self._lock:
+            if not (0 <= index < len(self.pages)):
+                return False
+            return any(slot.file_path for slot in self.pages[index])
 
     def get_delete_confirm_disabled(self) -> bool:
         return self.delete_confirm_disabled
 
     def set_delete_confirm_disabled(self, disabled: bool):
-        self.delete_confirm_disabled = bool(disabled)
-        self._save_config()
+        with self._lock:
+            self.delete_confirm_disabled = bool(disabled)
+            self._save_config()
 
     def get_slot(self, page: int, index: int) -> Optional[SoundSlot]:
-        if 0 <= page < len(self.pages) and 0 <= index < self.SLOTS_PER_TAB:
-            return self.pages[page][index]
-        return None
+        with self._lock:
+            if 0 <= page < len(self.pages) and 0 <= index < self.SLOTS_PER_TAB:
+                return self.pages[page][index]
+            return None
 
     def assign_sound(self, page: int, index: int, file_path: str, name: str = ""):
         """Bind a sound file to a slot."""
-        slot = self.get_slot(page, index)
-        if slot:
-            slot.file_path = file_path
-            slot.name = name or Path(file_path).stem
-            self._save_config()
+        with self._lock:
+            slot = self.get_slot(page, index)
+            if slot:
+                slot.file_path = file_path
+                slot.name = name or Path(file_path).stem
+                self._save_config()
 
     def clear_slot(self, page: int, index: int):
         """Remove a sound from a slot."""
-        slot = self.get_slot(page, index)
-        if slot:
-            self.stop_playback(page, index)
-            slot.file_path = ""
-            slot.name = ""
-            self._save_config()
+        # Stop first (its blocking wait runs outside the shared-state lock),
+        # then mutate the slot under the lock.
+        self.stop_playback(page, index)
+        with self._lock:
+            slot = self.get_slot(page, index)
+            if slot:
+                slot.file_path = ""
+                slot.name = ""
+                self._save_config()
 
     # ─── Playback ───
 
@@ -1409,7 +1481,14 @@ class SoundboardBackend:
 
         Popen.poll() calls waitpid(WNOHANG), which reaps the child. Without
         this, a sound that finishes on its own leaves a defunct process behind.
+        Guarded by self._lock (PF-hardening-4): it walks every slot's `_procs`
+        and reassigns the handle lists that play_sound() appends to.
         """
+        with self._lock:
+            self._reap_locked()
+
+    def _reap_locked(self):
+        """Body of _reap(); the caller must already hold self._lock."""
         for page in self.pages:
             for slot in page:
                 if slot._procs:
@@ -1425,66 +1504,87 @@ class SoundboardBackend:
         preview_procs = getattr(self, "_preview_procs", None)
         if preview_procs:
             self._preview_procs = [p for p in preview_procs if p.poll() is None]
+
     def play_sound(self, page: int, index: int):
-        """Play the sound assigned to a slot, routed to the output target(s)."""
-        slot = self.get_slot(page, index)
-        if not slot or not slot.is_assigned:
-            return
-        self._reap()
-        self.stop_playback(page, index)
-        master = max(0.0, min(1.0, self.master_volume))
-        for target in self._get_playback_targets():
-            try:
-                cmd = ["pw-play", slot.file_path, "--target", target,
-                       "--volume", str(master)]
-                proc = subprocess.Popen(
-                    cmd,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                )
-                slot._procs.append(proc)
-            except Exception as e:
-                print(f"  Soundboard: playback error ({target}): {e}")
-        self._playing_dirty = True
+        """Play the sound assigned to a slot, routed to the output target(s).
+
+        PF-hardening-4: the slot's live handle list is reaped and the new
+        pw-play handles appended under self._lock, so a concurrent _reap()
+        cannot drop a just-spawned handle (which would orphan it — Stop-all
+        could then never silence the slot). Spawning is a plain Popen (no
+        wait); the blocking terminate() of the PREVIOUS handles is deferred
+        until after the lock is released.
+        """
+        with self._lock:
+            slot = self.get_slot(page, index)
+            if not slot or not slot.is_assigned:
+                return
+            self._reap_locked()
+            old = list(slot._procs)
+            slot._procs.clear()
+            master = max(0.0, min(1.0, self.master_volume))
+            for target in self._get_playback_targets():
+                try:
+                    cmd = ["pw-play", slot.file_path, "--target", target,
+                           "--volume", str(master)]
+                    proc = subprocess.Popen(
+                        cmd,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                    )
+                    slot._procs.append(proc)
+                except Exception as e:
+                    print(f"  Soundboard: playback error ({target}): {e}")
+            self._playing_dirty = True
+        _terminate_procs(old)
 
     def stop_playback(self, page: int, index: int):
-        """Stop playback of a slot."""
-        slot = self.get_slot(page, index)
-        if slot and slot._procs:
-            for proc in slot._procs:
-                try:
-                    proc.terminate()
-                    proc.wait(timeout=1)
-                except Exception:
-                    try:
-                        proc.kill()
-                    except Exception:
-                        pass
+        """Stop playback of a slot.
+
+        PF-hardening-4: the handle list is snapshotted and cleared under
+        self._lock; the blocking terminate/wait for the snapshot runs after
+        the lock is released.
+        """
+        with self._lock:
+            slot = self.get_slot(page, index)
+            if not slot or not slot._procs:
+                return
+            procs = list(slot._procs)
             slot._procs.clear()
             self._playing_dirty = True
+        _terminate_procs(procs)
 
     def is_playing(self, page: int, index: int) -> bool:
-        self._reap()
-        slot = self.get_slot(page, index)
-        if slot and slot._procs:
-            return any(p.poll() is None for p in slot._procs)
-        return False
+        with self._lock:
+            self._reap_locked()
+            slot = self.get_slot(page, index)
+            if slot and slot._procs:
+                return any(p.poll() is None for p in slot._procs)
+            return False
 
     def stop_all_sounds(self) -> int:
         """Stop playback of every soundboard slot. Returns the number stopped.
 
         Used by the /api/soundboard/stop-all route (there is no QML slot for
         this yet). Saves a running process walk by only touching slots that
-        actually hold a live handle.
+        actually hold a live handle. PF-hardening-4: handles are collected and
+        cleared under self._lock, then terminate()d after it is released.
         """
-        stopped = 0
-        for page_idx, page in enumerate(self.pages):
-            for slot_idx, slot in enumerate(page):
-                if slot._procs:
-                    self.stop_playback(page_idx, slot_idx)
-                    stopped += 1
+        with self._lock:
+            doomed: list = []
+            stopped = 0
+            for page in self.pages:
+                for slot in page:
+                    if slot._procs:
+                        doomed.extend(slot._procs)
+                        slot._procs.clear()
+                        stopped += 1
+            if doomed:
+                self._playing_dirty = True
+        _terminate_procs(doomed)
         # A preview is a sound too: Stop all must silence it as well so the
-        # pushed playing state goes empty immediately.
+        # pushed playing state goes empty immediately (stop_preview takes the
+        # lock itself).
         self.stop_preview()
         self._reap()
         print(f"  Soundboard: stop-all — stopped {stopped} slot(s)")
@@ -1502,15 +1602,21 @@ class SoundboardBackend:
             return
         # Remember the source map so a capture-wing chip can start a single
         # channel later without a second source registry (SPEC §2.17).
-        self._recorder_sources = dict(channel_monitor_map)
+        with self._lock:
+            self._recorder_sources = dict(channel_monitor_map)
         import threading
         def _start_channel(ch, source_name, channels, delay):
             time.sleep(delay)
-            if ch not in self._recorders or not self._recorders[ch].is_running:
-                recorder = ChannelRecorder(ch, source_name, channels)
-                recorder.start()
+            with self._lock:
+                existing = self._recorders.get(ch)
+                if existing is not None and existing.is_running:
+                    return
+            # recorder.start() spawns pw-cat; do it outside the shared lock.
+            recorder = ChannelRecorder(ch, source_name, channels)
+            recorder.start()
+            with self._lock:
                 self._recorders[ch] = recorder
-                print(f"  Soundboard: always-on recording started for '{ch}' ({channels}ch)")
+            print(f"  Soundboard: always-on recording started for '{ch}' ({channels}ch)")
 
         delay = 0.0
         for channel, (source_name, channels) in channel_monitor_map.items():
@@ -1521,11 +1627,17 @@ class SoundboardBackend:
             delay += 1.0  # 1s stagger between channels
 
     def stop_all_recording(self):
-        """Stop all channel recordings."""
-        for channel in list(self._recorders.keys()):
-            self._recorders[channel].stop()
-            print(f"  Soundboard: recording stopped for '{channel}'")
-        self._recorders.clear()
+        """Stop all channel recordings.
+
+        PF-hardening-4: the recorder map is drained under self._lock, then the
+        (blocking) recorder.stop() calls run after the lock is released.
+        """
+        with self._lock:
+            recorders = list(self._recorders.values())
+            self._recorders.clear()
+        for recorder in recorders:
+            recorder.stop()
+            print(f"  Soundboard: recording stopped for '{recorder.channel}'")
 
     def start_channel_recording(self, channel: str) -> bool:
         """Start recording ONE channel (capture-wing chip on, SPEC §2.17).
@@ -1535,22 +1647,27 @@ class SoundboardBackend:
         path and the startup path build identical recorders. Returns True when
         the channel is recording afterwards (already-recording counts as True).
         """
-        if self.is_channel_recording(channel):
-            return True
-        mapping = getattr(self, "_recorder_sources", None) or {}
-        if channel not in mapping:
-            print(f"  Soundboard: no source known for channel '{channel}'")
-            return False
-        source_name, channels = mapping[channel]
+        with self._lock:
+            existing = self._recorders.get(channel)
+            if existing is not None and existing.is_running:
+                return True
+            mapping = dict(getattr(self, "_recorder_sources", None) or {})
+            if channel not in mapping:
+                print(f"  Soundboard: no source known for channel '{channel}'")
+                return False
+            source_name, channels = mapping[channel]
+        # recorder.start() spawns pw-cat; do it outside the shared lock.
         recorder = ChannelRecorder(channel, source_name, channels)
         recorder.start()
-        self._recorders[channel] = recorder
+        with self._lock:
+            self._recorders[channel] = recorder
         print(f"  Soundboard: recording started for '{channel}' ({channels}ch)")
         return recorder.is_running
 
     def stop_channel_recording(self, channel: str) -> bool:
         """Stop recording ONE channel (capture-wing chip off, SPEC §2.17)."""
-        recorder = self._recorders.pop(channel, None)
+        with self._lock:
+            recorder = self._recorders.pop(channel, None)
         if recorder is None:
             return False
         recorder.stop()
@@ -1559,15 +1676,18 @@ class SoundboardBackend:
 
     def get_recording_channels(self) -> list:
         """Return list of currently recording channel names."""
-        return [ch for ch, r in self._recorders.items() if r.is_running]
+        with self._lock:
+            return [ch for ch, r in self._recorders.items() if r.is_running]
 
     def is_channel_recording(self, channel: str) -> bool:
-        rec = self._recorders.get(channel)
-        return rec is not None and rec.is_running
+        with self._lock:
+            rec = self._recorders.get(channel)
+            return rec is not None and rec.is_running
 
     def get_waveform(self, channel: str, num_peaks: int = 200) -> list:
         """Get waveform peaks for a channel's current buffer."""
-        recorder = self._recorders.get(channel)
+        with self._lock:
+            recorder = self._recorders.get(channel)
         if not recorder:
             return []
         return recorder.get_waveform(num_peaks)
@@ -1579,18 +1699,22 @@ class SoundboardBackend:
 
         Takes a snapshot of the last 15 seconds (or specified duration).
         """
-        recorder = self._recorders.get(channel)
+        with self._lock:
+            recorder = self._recorders.get(channel)
         if not recorder:
             print(f"  Soundboard: no recorder for channel '{channel}'")
             return None
-        self._current_clip = recorder.get_clip(duration)
-        if self._current_clip:
-            print(f"  Soundboard: captured {self._current_clip.duration:.1f}s clip from {channel}")
-        return self._current_clip
+        clip = recorder.get_clip(duration)
+        with self._lock:
+            self._current_clip = clip
+        if clip:
+            print(f"  Soundboard: captured {clip.duration:.1f}s clip from {channel}")
+        return clip
 
     def get_current_clip(self) -> Optional[AudioClip]:
         """Return the currently captured clip for editing."""
-        return self._current_clip
+        with self._lock:
+            return self._current_clip
 
     # ─── Multi-Channel Mix Capture (WP-J) ───
 
@@ -1621,9 +1745,11 @@ class SoundboardBackend:
         capture_clip() is untouched: this is the multi-channel sibling and does
         not become the single-clip editor state.
         """
-        self._reap()
+        with self._lock:
+            self._reap_locked()
+            recorders = list(self._recorders.items())
         buffers: dict = {}
-        for channel, recorder in list(self._recorders.items()):
+        for channel, recorder in recorders:
             if not recorder.is_running:
                 continue
             samples = recorder._snapshot()
@@ -1652,7 +1778,8 @@ class SoundboardBackend:
         )
         clip.trim_start = 0.0
         clip.trim_end = clip.duration
-        self._multi_clip = clip
+        with self._lock:
+            self._multi_clip = clip
         print(f"  Soundboard: captured multi-channel snapshot "
               f"({len(buffers)} channels, {clip.duration:.1f}s)")
         # Remember the capture (SPEC §2.13–2.15). Written whole, once, on
@@ -1662,7 +1789,8 @@ class SoundboardBackend:
 
     def get_multi_clip(self) -> Optional[MultiChannelClip]:
         """Return the last capture_all() snapshot (None if there is none)."""
-        return self._multi_clip
+        with self._lock:
+            return self._multi_clip
 
     def clear_multi_clip(self):
         """Discard the current multi-channel snapshot (SPEC §2.27).
@@ -1671,54 +1799,61 @@ class SoundboardBackend:
         drops the loaded-session id (the on-disk bundle is the store's job, not
         this method's)."""
         self.stop_clip_preview()
-        self._multi_clip = None
-        self._loaded_session_id = ""
+        with self._lock:
+            self._multi_clip = None
+            self._loaded_session_id = ""
 
     def set_multi_clip_trim(self, trim_start: float, trim_end: float):
         """Set the shared trim region on the multi-channel snapshot (seconds)."""
-        clip = self._multi_clip
-        if not clip:
-            return
-        clip.trim_start = max(0.0, min(float(trim_start), clip.duration))
-        clip.trim_end = max(clip.trim_start, min(float(trim_end), clip.duration))
+        with self._lock:
+            clip = self._multi_clip
+            if not clip:
+                return
+            clip.trim_start = max(0.0, min(float(trim_start), clip.duration))
+            clip.trim_end = max(clip.trim_start, min(float(trim_end), clip.duration))
 
     def set_multi_clip_gain(self, gain: float):
         """Set the editor gain on the multi-channel snapshot (clamped 0.0–2.0)."""
-        clip = self._multi_clip
-        if not clip:
-            return
-        clip.gain = max(0.0, min(2.0, float(gain)))
+        with self._lock:
+            clip = self._multi_clip
+            if not clip:
+                return
+            clip.gain = max(0.0, min(2.0, float(gain)))
 
     def set_multi_clip_channel_level(self, channel: str, level: float):
         """Set one channel's mix level (0.0–2.0) on the multi-channel snapshot.
 
         Unknown channels are ignored so a stale wire key cannot invent a stem.
         """
-        clip = self._multi_clip
-        if not clip or channel not in clip.buffers:
-            return
-        clip.set_level(channel, level)
+        with self._lock:
+            clip = self._multi_clip
+            if not clip or channel not in clip.buffers:
+                return
+            clip.set_level(channel, level)
 
     def set_multi_clip_channel_excluded(self, channel: str, excluded: bool):
         """Include/exclude one channel of the mix (SPEC §2.6)."""
-        clip = self._multi_clip
-        if not clip or channel not in clip.buffers:
-            return
-        clip.set_excluded(channel, excluded)
+        with self._lock:
+            clip = self._multi_clip
+            if not clip or channel not in clip.buffers:
+                return
+            clip.set_excluded(channel, excluded)
 
     def set_multi_clip_channel_soloed(self, channel: str, soloed: bool):
         """Solo one channel of the mix — any solo hides the rest (SPEC §9)."""
-        clip = self._multi_clip
-        if not clip or channel not in clip.buffers:
-            return
-        clip.set_soloed(channel, soloed)
+        with self._lock:
+            clip = self._multi_clip
+            if not clip or channel not in clip.buffers:
+                return
+            clip.set_soloed(channel, soloed)
 
     def set_multi_clip_channel_trim(self, channel: str, start: float, end: float):
         """Set a per-channel trim on the mix (SPEC §3.2 `clip/trim?channel=`)."""
-        clip = self._multi_clip
-        if not clip or channel not in clip.buffers:
-            return
-        clip.set_channel_trim(channel, start, end)
+        with self._lock:
+            clip = self._multi_clip
+            if not clip or channel not in clip.buffers:
+                return
+            clip.set_channel_trim(channel, start, end)
 
     def normalize_mix(self) -> float:
         """Set the MIX gain so the trimmed mix peak lands at −1 dBFS.
@@ -1835,7 +1970,8 @@ class SoundboardBackend:
         clipping lamp follows the output, so it lights only when the file really
         would clip (SPEC §9).
         """
-        clip = self._multi_clip
+        with self._lock:
+            clip = self._multi_clip
         if not clip:
             return {"gain": 1.0, "peak": 0.0, "peak_db": -999.0,
                     "output_peak": 0.0, "output_peak_db": -999.0,
@@ -1856,7 +1992,8 @@ class SoundboardBackend:
 
         The rack reads one list instead of one call per channel.
         """
-        clip = self._multi_clip
+        with self._lock:
+            clip = self._multi_clip
         if not clip:
             return []
         # Per-channel peaks are reported pre-ceiling, like the mix meter.
@@ -1889,7 +2026,8 @@ class SoundboardBackend:
 
     def get_multi_clip_info(self) -> dict:
         """Return info about the multi-channel snapshot for the UI."""
-        clip = self._multi_clip
+        with self._lock:
+            clip = self._multi_clip
         if not clip:
             return {
                 "available": False, "channels": [], "channel_count": 0,
@@ -1949,7 +2087,8 @@ class SoundboardBackend:
         "Capture mix" placeholder. Best-effort: an unknown id / a store miss
         yields "" (the editor then keeps its placeholder).
         """
-        sid = str(getattr(self, "_loaded_session_id", "") or "")
+        with self._lock:
+            sid = str(getattr(self, "_loaded_session_id", "") or "")
         if not sid:
             return ""
         try:
@@ -1970,13 +2109,15 @@ class SoundboardBackend:
         try:
             entry = self.session_store.save_pf_multichannel(clip)
             if entry:
-                self._loaded_session_id = entry["id"]
+                with self._lock:
+                    self._loaded_session_id = entry["id"]
         except Exception as e:
             print(f"  Soundboard: session store — capture not remembered: {e}")
 
     def get_recorders(self) -> dict:
         """Live ChannelRecorder map (channel -> recorder) for channel discovery."""
-        return dict(self._recorders)
+        with self._lock:
+            return dict(self._recorders)
 
     def list_sessions(self, limit: int = SESSION_KEEP) -> list:
         """Newest-first session entries (SPEC §3.2 GET /clip/sessions)."""
@@ -2044,8 +2185,9 @@ class SoundboardBackend:
                 pass
 
         if make_editable:
-            self._multi_clip = clip
-            self._loaded_session_id = str(entry.get("id", ""))
+            with self._lock:
+                self._multi_clip = clip
+                self._loaded_session_id = str(entry.get("id", ""))
         entry["available"] = True
         entry["buffer_channels"] = clip.channel_list()
         return entry
@@ -2082,7 +2224,8 @@ class SoundboardBackend:
             if clip is not None:
                 # Re-apply the saved edit state without touching the file.
                 self.clear_multi_clip()
-                self._loaded_session_id = str(entry.get("id", ""))
+                with self._lock:
+                    self._loaded_session_id = str(entry.get("id", ""))
                 end = float(entry.get("trim_end", 0.0) or 0.0) or clip.duration
                 self.set_clip_trim(float(entry.get("trim_start", 0.0) or 0.0), end)
                 self.set_clip_gain(float(entry.get("gain", 1.0) or 1.0))
@@ -2100,8 +2243,9 @@ class SoundboardBackend:
         session id when it pointed at this entry.
         """
         removed = self.session_store.forget_session(session_id)
-        if removed and self._loaded_session_id == str(session_id):
-            self._loaded_session_id = ""
+        with self._lock:
+            if removed and self._loaded_session_id == str(session_id):
+                self._loaded_session_id = ""
         return {"status": "ok", "removed": removed}
 
     def rename_session(self, session_id: str, name: str) -> dict:
@@ -2130,7 +2274,10 @@ class SoundboardBackend:
         stable ``id``), or None when there is nothing to save.
         """
         if kind == ClipSessionStore.PF_MULTICHANNEL:
-            return self.session_store.save_pf_multichannel(clip or self._multi_clip, name)
+            if clip is None:
+                with self._lock:
+                    clip = self._multi_clip
+            return self.session_store.save_pf_multichannel(clip, name)
         if kind == ClipSessionStore.USER_SINGLE:
             source = source_path or self.get_current_source()
             clip_cur = self.get_current_clip()
@@ -2154,13 +2301,15 @@ class SoundboardBackend:
         try:
             value = float(ceiling_db)
         except (TypeError, ValueError):
+            return self.get_mix_ceiling()
+        with self._lock:
+            self.mix_ceiling_db = max(-24.0, min(0.0, value))
             return float(self.mix_ceiling_db)
-        self.mix_ceiling_db = max(-24.0, min(0.0, value))
-        return float(self.mix_ceiling_db)
 
     def get_mix_ceiling(self) -> float:
         """Return the mix ceiling in dBFS (default −3 dB, SPEC §2.26)."""
-        return float(getattr(self, "mix_ceiling_db", self.MIX_HEADROOM_DB))
+        with self._lock:
+            return float(getattr(self, "mix_ceiling_db", self.MIX_HEADROOM_DB))
 
     def get_clip_ceiling(self) -> float:
         """Clipping ceiling in dBFS (−1 dBFS) for a SINGLE clip.
@@ -2193,7 +2342,8 @@ class SoundboardBackend:
         that names its channels has already made the selection).
         Returns float32 (N, 2), or None when there is no usable snapshot.
         """
-        clip = self._multi_clip
+        with self._lock:
+            clip = self._multi_clip
         if clip is None:
             return None
         names = [c for c in (channels or clip.active_channels()) if c in clip.buffers]
@@ -2246,7 +2396,8 @@ class SoundboardBackend:
         WAV (not MP3) on purpose: a mix is a raw multi-source capture and MP3
         adds encoder padding, which would break exact trim-window lengths.
         """
-        clip = self._multi_clip
+        with self._lock:
+            clip = self._multi_clip
         if clip is None:
             print("  Soundboard: publish_mix — no multi-channel capture")
             return None
@@ -2278,14 +2429,15 @@ class SoundboardBackend:
 
         if out_path.exists() and not overwrite:
             suggestion_stem = self._unique_name(base, ext)
-            self._last_publish_conflict = {
-                "name": out_path.name,
-                "stem": base,
-                "exists": True,
-                "suggestion": f"{suggestion_stem}.{ext}",
-                "suggestion_stem": suggestion_stem,
-                "dir": str(folder),
-            }
+            with self._lock:
+                self._last_publish_conflict = {
+                    "name": out_path.name,
+                    "stem": base,
+                    "exists": True,
+                    "suggestion": f"{suggestion_stem}.{ext}",
+                    "suggestion_stem": suggestion_stem,
+                    "dir": str(folder),
+                }
             print(f"  Soundboard: mix publish blocked — '{out_path.name}' already "
                   f"exists (suggest '{suggestion_stem}.{ext}')")
             return None
@@ -2293,9 +2445,10 @@ class SoundboardBackend:
         if not self._export_mix_wav(mix, str(out_path), clip.sample_rate):
             return None
 
-        self._last_publish_conflict = {}
-        self._last_published_path = str(out_path)
-        self._last_published_name = Path(out_path).stem
+        with self._lock:
+            self._last_publish_conflict = {}
+            self._last_published_path = str(out_path)
+            self._last_published_name = Path(out_path).stem
         print(f"  Soundboard: published mix '{' + '.join(names)}' → {out_path}")
         return str(out_path)
 
@@ -2308,12 +2461,14 @@ class SoundboardBackend:
         static markup bars — the reported "placeholder waveforms". Prefer the mix
         when one is available; fall back to the single clip.
         """
-        multi = self._multi_clip
+        with self._lock:
+            multi = self._multi_clip
         if multi is not None and multi.frame_count > 0:
             peaks = self._mix_waveform(multi, num_peaks)
             if peaks:
                 return peaks
-        clip = self.get_current_clip()
+        with self._lock:
+            clip = self.get_current_clip()
         if not clip:
             return []
         mono = clip.samples.mean(axis=1) if clip.samples.ndim == 2 else clip.samples
@@ -2338,7 +2493,8 @@ class SoundboardBackend:
         window's own max (Q6: window-max basis) so the shape is visible at any
         level. The UI carries the gain separately, exactly like _mix_waveform().
         """
-        clip = self.get_current_clip()
+        with self._lock:
+            clip = self.get_current_clip()
         if not clip:
             return []
         trimmed = clip.trimmed_samples
@@ -2399,7 +2555,8 @@ class SoundboardBackend:
         than a loud one (per-channel normalisation would hide the difference).
         Returns {channel: [{peak,rms}, ...]}; empty when no mix is loaded.
         """
-        clip = self._multi_clip
+        with self._lock:
+            clip = self._multi_clip
         if clip is None or clip.frame_count == 0:
             return {}
         out: dict = {}
@@ -2444,25 +2601,28 @@ class SoundboardBackend:
 
     def set_clip_trim(self, trim_start: float, trim_end: float):
         """Set the trim region on the current clip (seconds)."""
-        clip = self.get_current_clip()
-        if not clip:
-            return
-        clip.trim_start = max(0.0, min(trim_start, clip.duration))
-        clip.trim_end = max(clip.trim_start, min(trim_end, clip.duration))
+        with self._lock:
+            clip = self.get_current_clip()
+            if not clip:
+                return
+            clip.trim_start = max(0.0, min(trim_start, clip.duration))
+            clip.trim_end = max(clip.trim_start, min(trim_end, clip.duration))
 
     # ─── Editor Gain (clip level) ───
 
     def set_clip_gain(self, gain: float):
         """Set the editor gain on the current clip (clamped 0.0–2.0)."""
-        clip = self.get_current_clip()
-        if not clip:
-            return
-        clip.gain = max(0.0, min(2.0, float(gain)))
+        with self._lock:
+            clip = self.get_current_clip()
+            if not clip:
+                return
+            clip.gain = max(0.0, min(2.0, float(gain)))
 
     def get_clip_gain(self) -> float:
         """Return the current clip's editor gain (1.0 if no clip)."""
-        clip = self.get_current_clip()
-        return float(clip.gain) if clip else 1.0
+        with self._lock:
+            clip = self.get_current_clip()
+            return float(clip.gain) if clip else 1.0
 
     def normalize_clip(self) -> float:
         """Set gain so the loudest trimmed peak lands at −1 dBFS.
@@ -2471,48 +2631,52 @@ class SoundboardBackend:
         Returns the applied gain. No-op (returns current gain) when there is
         no clip or the trimmed peak is zero.
         """
-        clip = self.get_current_clip()
-        if not clip:
-            return 1.0
-        # Peak measured at unity gain, independent of the current gain.
-        trimmed = clip.trimmed_samples
-        if trimmed.size == 0:
-            return self.get_clip_gain()
-        base_peak = float(np.max(np.abs(trimmed)))
-        if base_peak <= 0.0:
-            return self.get_clip_gain()
-        target = 10.0 ** (-1.0 / 20.0)  # −1 dBFS ≈ 0.8913
-        gain = target / base_peak
-        clip.gain = max(0.0, min(2.0, gain))
-        return clip.gain
+        with self._lock:
+            clip = self.get_current_clip()
+            if not clip:
+                return 1.0
+            # Peak measured at unity gain, independent of the current gain.
+            trimmed = clip.trimmed_samples
+            if trimmed.size == 0:
+                return self.get_clip_gain()
+            base_peak = float(np.max(np.abs(trimmed)))
+            if base_peak <= 0.0:
+                return self.get_clip_gain()
+            target = 10.0 ** (-1.0 / 20.0)  # −1 dBFS ≈ 0.8913
+            gain = target / base_peak
+            clip.gain = max(0.0, min(2.0, gain))
+            return clip.gain
 
     def get_clip_clip_state(self) -> dict:
         """Return gain/peak/clipping info for the current clip (gained region)."""
-        clip = self.get_current_clip()
-        if not clip:
-            return {"gain": 1.0, "peak": 0.0, "clipping": False, "peak_db": -999.0}
-        peak = clip.peak()
-        if peak > 0.0:
-            peak_db = 20.0 * float(np.log10(peak))
-        else:
-            peak_db = -999.0  # guarded −inf
-        return {
-            "gain": float(clip.gain),
-            "peak": peak,
-            "clipping": clip.is_clipping(),
-            "peak_db": peak_db,
-        }
+        with self._lock:
+            clip = self.get_current_clip()
+            if not clip:
+                return {"gain": 1.0, "peak": 0.0, "clipping": False, "peak_db": -999.0}
+            peak = clip.peak()
+            if peak > 0.0:
+                peak_db = 20.0 * float(np.log10(peak))
+            else:
+                peak_db = -999.0  # guarded −inf
+            return {
+                "gain": float(clip.gain),
+                "peak": peak,
+                "clipping": clip.is_clipping(),
+                "peak_db": peak_db,
+            }
 
     # ─── Master Volume ───
 
     def set_master_volume(self, v: float):
         """Set the master soundboard volume (clamped 0.0–1.0) and persist it."""
-        self.master_volume = max(0.0, min(1.0, float(v)))
-        self._save_config()
+        with self._lock:
+            self.master_volume = max(0.0, min(1.0, float(v)))
+            self._save_config()
 
     def get_master_volume(self) -> float:
         """Return the master soundboard volume (0.0–1.0)."""
-        return float(self.master_volume)
+        with self._lock:
+            return float(self.master_volume)
 
     def _clip_identity(self, clip) -> str:
         """Stable subject id for a single clip (additive to `clip/info`).
@@ -2523,7 +2687,8 @@ class SoundboardBackend:
         source file path, else the clip's channel. Callers that ignore the key
         keep working unchanged.
         """
-        sid = str(getattr(self, "_loaded_session_id", "") or "")
+        with self._lock:
+            sid = str(getattr(self, "_loaded_session_id", "") or "")
         if sid:
             return sid
         src = str(getattr(clip, "source_path", "") or "")
@@ -2537,28 +2702,29 @@ class SoundboardBackend:
         Carries an additive `id` (see `_clip_identity`) so the P3 subject doc
         keeps a non-empty id for a loaded clip.
         """
-        clip = self.get_current_clip()
-        if not clip:
+        with self._lock:
+            clip = self.get_current_clip()
+            if not clip:
+                return {
+                    "available": False, "duration": 0, "channel": "",
+                    "trim_start": 0, "trim_end": 0, "gain": 1.0,
+                    "peak": 0.0, "clipping": False, "peak_db": -999.0,
+                    "id": "",
+                }
+            state = self.get_clip_clip_state()
             return {
-                "available": False, "duration": 0, "channel": "",
-                "trim_start": 0, "trim_end": 0, "gain": 1.0,
-                "peak": 0.0, "clipping": False, "peak_db": -999.0,
-                "id": "",
+                "available": True,
+                "duration": clip.duration,
+                "channel": clip.channel,
+                "trim_start": clip.trim_start,
+                "trim_end": clip.trim_end,
+                "trimmed_duration": clip.trimmed_duration,
+                "gain": state["gain"],
+                "peak": state["peak"],
+                "clipping": state["clipping"],
+                "peak_db": state["peak_db"],
+                "id": self._clip_identity(clip),
             }
-        state = self.get_clip_clip_state()
-        return {
-            "available": True,
-            "duration": clip.duration,
-            "channel": clip.channel,
-            "trim_start": clip.trim_start,
-            "trim_end": clip.trim_end,
-            "trimmed_duration": clip.trimmed_duration,
-            "gain": state["gain"],
-            "peak": state["peak"],
-            "clipping": state["clipping"],
-            "peak_db": state["peak_db"],
-            "id": self._clip_identity(clip),
-        }
 
     def _export_clip_wav(self, clip: AudioClip, output_path: str) -> bool:
         """Export an AudioClip to a WAV file (trimmed + gained, clipped to ±1).
@@ -2593,7 +2759,8 @@ class SoundboardBackend:
         """
         self.stop_clip_preview()
         tmp_path = str(self._config_dir / "_preview.wav")
-        multi = self._multi_clip
+        with self._lock:
+            multi = self._multi_clip
         rendered = False
         off = max(0.0, float(offset or 0.0))
         if multi is not None and multi.frame_count > 0:
@@ -2611,7 +2778,8 @@ class SoundboardBackend:
                 if len(seg) > 0:
                     rendered = self._export_mix_wav(seg, tmp_path, multi.sample_rate)
         if not rendered:
-            clip = self.get_current_clip()
+            with self._lock:
+                clip = self.get_current_clip()
             if not clip:
                 return False
             export_clip = clip
@@ -2628,7 +2796,7 @@ class SoundboardBackend:
                     export_clip = clip
             if not self._export_clip_wav(export_clip, tmp_path):
                 return False
-        self._clip_procs = []
+        procs: list = []
         # Preview must go to the gaming mix ONLY — never Stream, never Mic.
         # Deliberately bypass _get_playback_targets() (which dual-routes to
         # gaming + stream). Preview carries the clip gain baked into the WAV;
@@ -2641,39 +2809,41 @@ class SoundboardBackend:
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
                 )
-                self._clip_procs.append(proc)
+                procs.append(proc)
             except Exception as e:
                 print(f"  Soundboard: clip preview error ({target}): {e}")
-        return bool(self._clip_procs)
+        with self._lock:
+            self._clip_procs = procs
+        return bool(procs)
 
     def stop_clip_preview(self):
-        """Stop clip preview playback."""
-        for proc in getattr(self, '_clip_procs', []):
-            try:
-                proc.terminate()
-                proc.wait(timeout=1)
-            except Exception:
-                try:
-                    proc.kill()
-                except Exception:
-                    pass
-        self._clip_procs = []
+        """Stop clip preview playback.
+
+        PF-hardening-4: the handle list is snapshotted + cleared under
+        self._lock; the blocking terminate/wait runs after it is released.
+        """
+        with self._lock:
+            procs = list(getattr(self, '_clip_procs', []))
+            self._clip_procs = []
+        _terminate_procs(procs)
 
     def is_clip_playing(self) -> bool:
-        procs = getattr(self, '_clip_procs', [])
-        if procs:
-            for p in procs:
-                try:
-                    p.poll()  # reap finished previews so they don't linger as zombies
-                except Exception:
-                    pass
-            self._clip_procs = [p for p in procs if p.poll() is None]
-        return any(p.poll() is None for p in getattr(self, '_clip_procs', []))
+        with self._lock:
+            procs = getattr(self, '_clip_procs', [])
+            if procs:
+                for p in procs:
+                    try:
+                        p.poll()  # reap finished previews so they don't linger as zombies
+                    except Exception:
+                        pass
+                self._clip_procs = [p for p in procs if p.poll() is None]
+            return any(p.poll() is None for p in getattr(self, '_clip_procs', []))
 
     def clear_clip(self):
         """Discard the current clip."""
         self.stop_clip_preview()
-        self._current_clip = None
+        with self._lock:
+            self._current_clip = None
 
     # ─── Load an existing file into the editor ───
 
@@ -2723,7 +2893,8 @@ class SoundboardBackend:
             clip.trim_start = 0.0
             clip.trim_end = duration
             clip.source_path = str(path)
-            self._current_clip = clip
+            with self._lock:
+                self._current_clip = clip
             print(f"  Soundboard: loaded '{Path(path).name}' ({duration:.1f}s) into editor")
             return True
         except Exception as e:
@@ -2732,7 +2903,8 @@ class SoundboardBackend:
 
     def get_current_source(self) -> str:
         """Return the source file path of the current clip, or '' for a capture."""
-        clip = self._current_clip
+        with self._lock:
+            clip = self._current_clip
         if clip is None:
             return ""
         return getattr(clip, "source_path", "") or ""
@@ -2985,7 +3157,8 @@ class SoundboardBackend:
 
         # Refuse to clobber unless the caller explicitly asked to overwrite.
         if mp3_path.exists() and not overwrite:
-            self._last_publish_conflict = dict(info)
+            with self._lock:
+                self._last_publish_conflict = dict(info)
             print(f"  Soundboard: publish blocked — '{mp3_name}' already exists "
                   f"(suggest '{info['suggestion']}')")
             return None
@@ -2993,23 +3166,26 @@ class SoundboardBackend:
         if not self._encode_clip_mp3(clip, mp3_path):
             return None
 
-        self._last_publish_conflict = {}
-        self._last_published_path = str(mp3_path)
-        self._last_published_name = Path(mp3_path).stem
+        with self._lock:
+            self._last_publish_conflict = {}
+            self._last_published_path = str(mp3_path)
+            self._last_published_name = Path(mp3_path).stem
         print(f"  Soundboard: published {mp3_path}")
         return str(mp3_path)
 
     def get_last_conflict(self) -> dict:
         """Return the most recent blocked-save info ({"name":..., "suggestion":...})."""
-        return dict(self._last_publish_conflict)
+        with self._lock:
+            return dict(self._last_publish_conflict)
 
     def get_last_published(self) -> dict:
         """Return info about the last published clip for slot assignment."""
-        return {
-            "path": self._last_published_path,
-            "name": self._last_published_name,
-            "available": bool(self._last_published_path),
-        }
+        with self._lock:
+            return {
+                "path": self._last_published_path,
+                "name": self._last_published_name,
+                "available": bool(self._last_published_path),
+            }
 
     def assign_published_clip(self, page: int, index: int) -> bool:
         """Assign the last published MP3 to a soundboard slot.
@@ -3026,41 +3202,48 @@ class SoundboardBackend:
 
     def clear_published(self):
         """Clear the last published clip (cancel assignment mode)."""
-        self._last_published_path = ""
-        self._last_published_name = ""
+        with self._lock:
+            self._last_published_path = ""
+            self._last_published_name = ""
 
     # ─── Output Target ───
 
     def set_output_target(self, target: str):
         """Set the output bus. Only Aux or Stream; anything else → Stream."""
         target = str(target or "")
-        self.output_target = target if target in (AUX_BUS, STREAM_SINK) else STREAM_SINK
-        self._save_config()
+        with self._lock:
+            self.output_target = target if target in (AUX_BUS, STREAM_SINK) else STREAM_SINK
+            self._save_config()
 
     def get_output_target(self) -> str:
-        return self.output_target
+        with self._lock:
+            return self.output_target
 
     def set_main_mix(self, enabled: bool):
         """Toggle the independent Main-mix add (only audible on Stream)."""
-        self.main_mix = bool(enabled)
-        self._save_config()
+        with self._lock:
+            self.main_mix = bool(enabled)
+            self._save_config()
 
     def get_main_mix(self) -> bool:
-        return bool(self.main_mix)
+        with self._lock:
+            return bool(self.main_mix)
 
     # ─── Sound folder + browser scan (SPEC §2.1–5) ───
 
     def get_sound_folder(self) -> str:
         """Return the configured sound folder, creating it if missing."""
-        path = Path(self.sound_folder).expanduser()
+        with self._lock:
+            path = Path(self.sound_folder).expanduser()
         if not path.is_absolute():
             path = Path.home() / path
         try:
             path.mkdir(parents=True, exist_ok=True)
         except Exception as e:
             print(f"  Soundboard: could not create sound folder '{path}': {e}")
-        self.sound_folder = str(path)
-        return self.sound_folder
+        with self._lock:
+            self.sound_folder = str(path)
+            return self.sound_folder
 
     def set_sound_folder(self, path: str) -> str:
         """Set the sound folder. Returns the resolved absolute path.
@@ -3090,9 +3273,10 @@ class SoundboardBackend:
             print(f"  Soundboard: refusing sound folder '{target}' "
                   "(root, missing, or not a directory)")
             return current
-        self.sound_folder = str(target)
-        self._save_config()
-        return self.sound_folder
+        with self._lock:
+            self.sound_folder = str(target)
+            self._save_config()
+            return self.sound_folder
 
     def _clear_missing_slots(self) -> list:
         """Clear every slot whose bound file is gone (SPEC §2.3/§2.4).
@@ -3100,23 +3284,29 @@ class SoundboardBackend:
         Returns [{"page","index","file"}] for the caller to report. Saves
         the config once when anything changed.
         """
-        cleared: list = []
-        for page_idx, page in enumerate(self.pages):
-            for slot_idx, slot in enumerate(page):
-                if not slot.file_path:
-                    continue
-                if not Path(slot.file_path).is_file():
-                    cleared.append({
-                        "page": page_idx,
-                        "index": slot_idx,
-                        "file": slot.file_path,
-                    })
-                    self.stop_playback(page_idx, slot_idx)
-                    slot.file_path = ""
-                    slot.name = ""
-        if cleared:
-            self._save_config()
-            print(f"  Soundboard: cleared {len(cleared)} slot(s) with missing files")
+        with self._lock:
+            cleared: list = []
+            doomed: list = []
+            for page_idx, page in enumerate(self.pages):
+                for slot_idx, slot in enumerate(page):
+                    if not slot.file_path:
+                        continue
+                    if not Path(slot.file_path).is_file():
+                        cleared.append({
+                            "page": page_idx,
+                            "index": slot_idx,
+                            "file": slot.file_path,
+                        })
+                        if slot._procs:
+                            doomed.extend(slot._procs)
+                            slot._procs.clear()
+                            self._playing_dirty = True
+                        slot.file_path = ""
+                        slot.name = ""
+            if cleared:
+                self._save_config()
+                print(f"  Soundboard: cleared {len(cleared)} slot(s) with missing files")
+        _terminate_procs(doomed)
         return cleared
 
     def scan_sound_folder(self) -> dict:
@@ -3186,51 +3376,52 @@ class SoundboardBackend:
         if not file or not Path(file).is_file():
             return False
         self.stop_preview()
-        self._reap()
-        master = max(0.0, min(1.0, self.master_volume))
-        procs: list = []
-        for target in self._get_playback_targets():
-            try:
-                proc = subprocess.Popen(
-                    ["pw-play", file, "--target", target,
-                     "--volume", str(master)],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                )
-                procs.append(proc)
-            except Exception as e:
-                print(f"  Soundboard: preview error ({target}): {e}")
-        self._preview_procs = procs
-        self._playing_dirty = True
+        with self._lock:
+            self._reap_locked()
+            master = max(0.0, min(1.0, self.master_volume))
+            procs: list = []
+            for target in self._get_playback_targets():
+                try:
+                    proc = subprocess.Popen(
+                        ["pw-play", file, "--target", target,
+                         "--volume", str(master)],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                    )
+                    procs.append(proc)
+                except Exception as e:
+                    print(f"  Soundboard: preview error ({target}): {e}")
+            self._preview_procs = procs
+            self._playing_dirty = True
         return bool(procs)
 
     def stop_preview(self):
-        """Stop browser preview playback."""
-        for proc in getattr(self, "_preview_procs", []):
-            try:
-                proc.terminate()
-                proc.wait(timeout=1)
-            except Exception:
-                try:
-                    proc.kill()
-                except Exception:
-                    pass
-        self._preview_procs = []
-        self._playing_dirty = True
+        """Stop browser preview playback.
+
+        PF-hardening-4: handles are snapshotted + cleared under self._lock; the
+        blocking terminate/wait runs after the lock is released.
+        """
+        with self._lock:
+            procs = list(getattr(self, "_preview_procs", []))
+            self._preview_procs = []
+            self._playing_dirty = True
+        _terminate_procs(procs)
 
     def is_previewing(self) -> bool:
-        self._reap()
-        return any(p.poll() is None for p in getattr(self, "_preview_procs", []))
+        with self._lock:
+            self._reap_locked()
+            return any(p.poll() is None for p in getattr(self, "_preview_procs", []))
 
     def get_playing_slots(self) -> list:
         """Slots whose playback children are still alive ([{page,index}])."""
-        self._reap()
-        playing: list = []
-        for page_idx, page in enumerate(self.pages):
-            for slot_idx, slot in enumerate(page):
-                if slot._procs and any(p.poll() is None for p in slot._procs):
-                    playing.append({"page": page_idx, "index": slot_idx})
-        return playing
+        with self._lock:
+            self._reap_locked()
+            playing: list = []
+            for page_idx, page in enumerate(self.pages):
+                for slot_idx, slot in enumerate(page):
+                    if slot._procs and any(p.poll() is None for p in slot._procs):
+                        playing.append({"page": page_idx, "index": slot_idx})
+            return playing
 
     def playing_state(self, force: bool = True) -> dict:
         """Push payload for the aurora (SPEC §3.2).
@@ -3241,13 +3432,14 @@ class SoundboardBackend:
         ``poll()`` at 30 fps (PF-perf-10); any play/stop marks it dirty and the
         forced ~1 s safety tick still notices a clip that ended on its own.
         """
-        if not force and not self._playing_dirty and self._last_playing_state is not None:
-            return self._last_playing_state
-        state = {"playing": self.get_playing_slots(),
-                 "preview": self.is_previewing()}
-        self._playing_dirty = False
-        self._last_playing_state = state
-        return state
+        with self._lock:
+            if not force and not self._playing_dirty and self._last_playing_state is not None:
+                return self._last_playing_state
+            state = {"playing": self.get_playing_slots(),
+                     "preview": self.is_previewing()}
+            self._playing_dirty = False
+            self._last_playing_state = state
+            return state
 
     def is_recording_enabled(self) -> bool:
         """Whether soundboard recording is enabled (persisted flag).
@@ -3257,16 +3449,20 @@ class SoundboardBackend:
         isRecordingEnabled slot raised AttributeError and GET
         /api/soundboard/recording returned 500.
         """
-        return self.recording_enabled
+        with self._lock:
+            return self.recording_enabled
 
     def set_recording_enabled(self, enabled: bool):
         """Toggle recording on/off. Starts/stops all channel recorders."""
-        self.recording_enabled = enabled
-        self._save_config()
+        with self._lock:
+            self.recording_enabled = enabled
+            self._save_config()
         if enabled:
             print(f"  Soundboard: recording enabled")
         else:
             print(f"  Soundboard: recording disabled")
+            # stop_all_recording() takes the lock itself and does its blocking
+            # recorder.stop() calls outside it — do not call it under the lock.
             self.stop_all_recording()
 
     # ─── Lifecycle ───

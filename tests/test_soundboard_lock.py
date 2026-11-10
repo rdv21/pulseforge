@@ -1,0 +1,235 @@
+"""Focused regression tests for the soundboard lock + trim/volume route fixes.
+
+Covers:
+  PF-hardening-4 — SoundboardBackend serialises shared-state mutation behind a
+                   single RLock: concurrent tab mutation stays consistent
+                   (`pages` and `tab_names` never diverge / never raise).
+  PF-bug-3        — /api/soundboard/clip/trim raises (no faked `{"status":"ok"}`)
+                   when the soundboard backend is absent.
+  PF-bug-4        — /api/soundboard/clip/trim does NOT write the single-clip trim
+                   when a different subject (`kind=mix`) is targeted.
+  PF-bug-8        — /api/soundboard/master-volume treats `1` as 1% (0.01), not
+                   a fraction of 1.0 (100%).
+
+Headless: no PipeWire, no app, no ffmpeg.
+"""
+from __future__ import annotations
+
+import threading
+
+import pytest
+
+from pulseforge.backend.soundboard import SoundboardBackend
+from pulseforge.backend.web_server import WebServer
+
+
+def _backend(tmp_path) -> SoundboardBackend:
+    return SoundboardBackend(tmp_path / "config")
+
+
+class _Bridge:
+    """Bridge stub: exposes ``_soundboard`` and the master-volume slots."""
+
+    def __init__(self, sb):
+        self._soundboard = sb
+        self.master_volume = None
+
+    def setClipTrim(self, start, end):  # QML-slot parity path
+        self._soundboard.set_clip_trim(start, end)
+
+    def setSoundboardMasterVolume(self, v):
+        self.master_volume = v
+        if self._soundboard is not None:
+            self._soundboard.set_master_volume(v)
+
+    def getSoundboardMasterVolume(self):
+        if self._soundboard is not None:
+            return self._soundboard.get_master_volume()
+        return self.master_volume
+
+    def getSoundboardTabNames(self):
+        return self._soundboard.get_tab_names()
+
+    def getSoundboardTabCount(self):
+        return self._soundboard.get_tab_count()
+
+
+# ── PF-hardening-4: lock makes concurrent tab mutation consistent ────────────
+
+def test_concurrent_tab_mutation_stays_consistent(tmp_path):
+    sb = _backend(tmp_path)
+    start_count = sb.get_tab_count()
+    errors: list = []
+    stop = threading.Event()
+
+    def mutator(n):
+        try:
+            for i in range(15):
+                sb.add_tab()
+                idx = sb.get_tab_count() - 1
+                sb.rename_tab(idx, "T%d-%d" % (n, i))
+                if sb.get_tab_count() > sb.MIN_TABS + 1:
+                    # Move the last page to the front, then back.
+                    sb.move_tab(sb.get_tab_count() - 1, 0)
+        except Exception as e:  # pragma: no cover - failure path
+            errors.append(e)
+
+    def reader():
+        last = 0
+        try:
+            while not stop.is_set():
+                names = sb.get_tab_names()
+                counts = sb.get_tab_clip_counts()
+                count = sb.get_tab_count()
+                # Only add_tab() runs, so the tab count never decreases.
+                assert count >= last
+                last = count
+                assert len(names) >= sb.MIN_TABS
+                assert len(counts) >= sb.MIN_TABS
+                # The index-parallel arrays must never diverge. Taking the lock
+                # gives an atomic view of both.
+                with sb._lock:
+                    assert len(sb.pages) == len(sb.tab_names)
+        except Exception as e:  # pragma: no cover - failure path
+            errors.append(e)
+
+    readers = [threading.Thread(target=reader) for _ in range(3)]
+    mutators = [threading.Thread(target=mutator, args=(n,)) for n in range(6)]
+    for t in readers + mutators:
+        t.start()
+    for t in mutators:
+        t.join()
+    stop.set()
+    for t in readers:
+        t.join()
+
+    assert errors == []
+    assert sb.get_tab_count() == start_count + 6 * 15
+    assert len(sb.get_tab_names()) == sb.get_tab_count()
+
+    # And the persisted config survives a reload (write never interleaved).
+    reloaded = SoundboardBackend(sb._config_dir.parent)
+    assert reloaded.get_tab_count() == sb.get_tab_count()
+    assert reloaded.get_tab_names() == sb.get_tab_names()
+
+
+# ── PF-bug-3: absent backend is a truthful failure ──────────────────────────
+
+def test_clip_trim_absent_backend_raises(tmp_path):
+    bridge = _Bridge(None)
+    server = WebServer(bridge)
+    with pytest.raises(Exception):
+        server._route_api(
+            "POST", "/api/soundboard/clip/trim",
+            {"kind": "clip", "start": "0", "end": "1"}, None, bridge)
+
+
+def test_clip_trim_absent_backend_raises_without_kind(tmp_path):
+    bridge = _Bridge(None)
+    server = WebServer(bridge)
+    with pytest.raises(Exception):
+        server._route_api(
+            "POST", "/api/soundboard/clip/trim",
+            {"start": "0", "end": "1"}, None, bridge)
+
+
+# ── PF-bug-4: no cross-subject write ────────────────────────────────────────
+
+def test_clip_trim_mix_subject_does_not_touch_single_clip(tmp_path):
+    sb = _backend(tmp_path)
+    calls: list = []
+    sb.set_clip_trim = lambda s, e: calls.append(("clip", s, e))
+    sb.set_multi_clip_trim = lambda s, e: calls.append(("mix", s, e))
+    sb.get_multi_clip_info = lambda: {"trim_start": 0.0, "trim_end": 2.0,
+                                      "trimmed_duration": 2.0}
+    bridge = _Bridge(sb)
+    server = WebServer(bridge)
+
+    result = server._route_api(
+        "POST", "/api/soundboard/clip/trim",
+        {"kind": "mix", "start": "0", "end": "2"}, None, bridge)
+
+    assert result["status"] == "ok"
+    assert calls == [("mix", 0.0, 2.0)]  # never a clip write
+
+
+def test_clip_trim_clip_subject_writes_only_single_clip(tmp_path):
+    sb = _backend(tmp_path)
+    calls: list = []
+    sb.set_clip_trim = lambda s, e: calls.append(("clip", s, e))
+    sb.set_multi_clip_trim = lambda s, e: calls.append(("mix", s, e))
+    sb.get_current_clip = lambda: None
+    bridge = _Bridge(sb)
+    server = WebServer(bridge)
+
+    server._route_api(
+        "POST", "/api/soundboard/clip/trim",
+        {"kind": "clip", "start": "0", "end": "1"}, None, bridge)
+
+    assert calls == [("clip", 0.0, 1.0)]
+
+
+def test_clip_trim_legacy_no_subject_writes_single_clip(tmp_path):
+    sb = _backend(tmp_path)
+    calls: list = []
+    sb.set_clip_trim = lambda s, e: calls.append(("clip", s, e))
+    sb.set_multi_clip_trim = lambda s, e: calls.append(("mix", s, e))
+    sb.get_current_clip = lambda: None
+    bridge = _Bridge(sb)
+    server = WebServer(bridge)
+
+    server._route_api(
+        "POST", "/api/soundboard/clip/trim",
+        {"start": "0", "end": "1"}, None, bridge)
+
+    assert calls == [("clip", 0.0, 1.0)]
+
+
+def test_clip_trim_unknown_subject_no_write(tmp_path):
+    sb = _backend(tmp_path)
+    calls: list = []
+    sb.set_clip_trim = lambda s, e: calls.append(("clip", s, e))
+    sb.set_multi_clip_trim = lambda s, e: calls.append(("mix", s, e))
+    bridge = _Bridge(sb)
+    server = WebServer(bridge)
+
+    result = server._route_api(
+        "POST", "/api/soundboard/clip/trim",
+        {"kind": "bogus", "start": "0", "end": "1"}, None, bridge)
+
+    assert result == {"ok": False, "error": "unknown subject"}
+    assert calls == []
+
+
+# ── PF-bug-8: master volume percent boundary ────────────────────────────────
+
+@pytest.mark.parametrize("wire,expected", [
+    ("1", 0.01),      # 1% — the regression
+    ("50", 0.5),
+    ("100", 1.0),
+    ("0", 0.0),
+    ("150", 1.0),     # clamped
+])
+def test_master_volume_percent_wire_unit(tmp_path, wire, expected):
+    sb = _backend(tmp_path)
+    bridge = _Bridge(sb)
+    server = WebServer(bridge)
+
+    result = server._route_api(
+        "POST", "/api/soundboard/master-volume",
+        {"value": wire}, None, bridge)
+
+    assert result["status"] == "ok"
+    assert abs(bridge.master_volume - expected) < 1e-9
+    assert abs(sb.get_master_volume() - expected) < 1e-9
+
+
+def test_master_volume_default_is_full(tmp_path):
+    sb = _backend(tmp_path)
+    bridge = _Bridge(sb)
+    server = WebServer(bridge)
+
+    server._route_api(
+        "POST", "/api/soundboard/master-volume", {}, None, bridge)
+
+    assert abs(bridge.master_volume - 1.0) < 1e-9
