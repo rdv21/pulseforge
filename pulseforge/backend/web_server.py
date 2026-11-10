@@ -17,7 +17,7 @@ import base64
 import collections
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlparse, parse_qs, quote, unquote
+from urllib.parse import urlparse, urlsplit, parse_qs, quote, unquote
 
 from . import config
 
@@ -259,13 +259,17 @@ class WebServer:
         self._token = str(resolved_token or "")
         if self._auth_required and not self._token:
             # Generate + persist once so the token stays stable (and is printed
-            # at start). If persistence is impossible, fall back in-memory.
+            # at start). One shared source of truth (config._GENERATED_WEB_TOKEN
+            # on persistence failure) so ui_host's URL token always matches.
             try:
                 self._token = config.ensure_web_token()
             except Exception:
                 self._token = ""
             if not self._token:
-                self._token = config.generate_web_token()
+                # Fail closed with a clear message rather than minting a second,
+                # different token that ui_host would not share.
+                print("  WebServer: WARNING: no LAN auth token available; "
+                      "LAN requests will be rejected until web.token is set.")
         if allowed_origins is not None:
             self._allowed_origins = [
                 str(o).strip() for o in allowed_origins if str(o).strip()
@@ -640,41 +644,54 @@ class WebServer:
             def log_message(self, format, *args):
                 pass  # suppress default logging
 
+            def end_headers(self):
+                # Security headers on EVERY response (PF-hardening-1 verify nit
+                # 2): the LAN token can ride in ?token=, so never leak the URL
+                # via Referer; and stop MIME sniffing.
+                self.send_header("Referrer-Policy", "no-referrer")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                super().end_headers()
+
             # ─── Auth + CORS (PF-hardening-1 / DECISIONS D-1) ───
 
             # Set when a valid `?token=` arrives, so the response plants a
             # same-site cookie that authenticates the page's own subresource
             # requests (a <script>/<img> cannot carry a Bearer header).
             _auth_cookie = ""
+            # How the current request authenticated: bearer|header|query|cookie|"".
+            _auth_source = ""
 
             def _present_token(self):
-                """Return ``(token, came_from_query)`` from any accepted source.
+                """Return ``(token, source)`` from any accepted source.
 
                 A browser WebSocket cannot set headers, and static subresources
                 cannot either, so ``?token=`` and the cookie it plants are
                 first-class; the Bearer/X-Auth-Token headers are for scripts
-                and tools.
+                and tools. The *source* drives the CSRF rule for writes: ambient
+                credential (cookie/query) may only write same-origin, whereas an
+                explicit header may also write from an allow-listed origin.
                 """
                 auth = self.headers.get("Authorization", "")
                 if auth[:7].lower() == "bearer ":
-                    return auth[7:].strip(), False
+                    return auth[7:].strip(), "bearer"
                 header_token = self.headers.get("X-Auth-Token")
                 if header_token:
-                    return header_token.strip(), False
+                    return header_token.strip(), "header"
                 query = parse_qs(urlparse(self.path).query).get("token")
                 if query:
-                    return query[0], True
+                    return query[0], "query"
                 for chunk in self.headers.get("Cookie", "").split(";"):
                     name, _, value = chunk.strip().partition("=")
                     if name == "pf_token" and value:
-                        return unquote(value), False
-                return "", False
+                        return unquote(value), "cookie"
+                return "", ""
 
             def _authorized(self):
-                token, from_query = self._present_token()
+                token, source = self._present_token()
                 if not server._token_ok(token):
                     return False
-                if from_query and server._auth_required:
+                self._auth_source = source
+                if source == "query" and server._auth_required:
                     # Plant / refresh the subresource cookie on the response.
                     self._auth_cookie = server._token
                 return True
@@ -685,11 +702,66 @@ class WebServer:
                     self.send_header("Access-Control-Allow-Origin", allow)
                     self.send_header("Vary", "Origin")
                 if self._auth_cookie:
+                    # Secure only when we are certain the transport is HTTPS
+                    # (behind a TLS terminator). LAN mode is plaintext HTTP, so
+                    # Secure is intentionally omitted there — documented risk.
+                    secure = (
+                        self.headers.get("X-Forwarded-Proto", "").lower() == "https")
                     self.send_header(
                         "Set-Cookie",
-                        "pf_token=%s; Path=/; SameSite=Strict; HttpOnly"
-                        % quote(self._auth_cookie, safe=""),
+                        "pf_token=%s; Path=/; SameSite=Strict; HttpOnly%s"
+                        % (quote(self._auth_cookie, safe=""), "; Secure" if secure else ""),
                     )
+
+            def _origin_of(self):
+                """The effective request origin from Origin, else Referer, else ""."""
+                origin = (self.headers.get("Origin") or "").strip()
+                if origin:
+                    return origin
+                referer = (self.headers.get("Referer") or "").strip()
+                if not referer:
+                    return ""
+                try:
+                    parts = urlsplit(referer)
+                except Exception:
+                    return ""
+                if not parts.scheme or not parts.netloc:
+                    return ""
+                return "%s://%s" % (parts.scheme, parts.netloc)
+
+            def _write_origin_ok(self):
+                """CSRF gate for state-changing (POST) requests (verify nit 1).
+
+                - No browser origin (non-browser agent / same-origin without an
+                  Origin header): allow.
+                - Explicit header auth (Bearer / X-Auth-Token): allow from an
+                  allow-listed origin (browser enforces the preflight).
+                - Otherwise (cookie / query / no auth): require an EXACT
+                  same-origin match — a different port on the same host is NOT
+                  same-origin.
+                """
+                origin = self._origin_of()
+                if not origin:
+                    return True
+                if self._auth_source in ("bearer", "header"):
+                    if server._cors_origin(origin) is not None:
+                        return True
+                try:
+                    netloc = urlsplit(origin).netloc.lower()
+                except Exception:
+                    return False
+                host = (self.headers.get("Host") or "").lower()
+                return bool(netloc) and netloc == host
+
+            def _reject_csrf(self):
+                body = json.dumps(
+                    {"ok": False, "error": "cross-origin request rejected"}
+                ).encode("utf-8")
+                self.send_response(403)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
 
             def _reject_unauthorized(self):
                 body = json.dumps({"ok": False, "error": "unauthorized"}).encode("utf-8")
@@ -701,10 +773,34 @@ class WebServer:
                 self.end_headers()
                 self.wfile.write(body)
 
+            # ─── CORS preflight (verify nit 5) ───
+
+            def do_OPTIONS(self):
+                # A browser preflight never carries the token (it is asking
+                # permission to send it), so this must NOT require auth — but it
+                # only advertises CORS for allow-listed origins and leaks
+                # nothing otherwise.
+                origin = self.headers.get("Origin", "")
+                allow = server._cors_origin(origin)
+                if allow:
+                    self.send_response(204)
+                    self.send_header("Access-Control-Allow-Origin", allow)
+                    self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+                    self.send_header(
+                        "Access-Control-Allow-Headers",
+                        "Authorization, Content-Type, X-Auth-Token")
+                    self.send_header("Access-Control-Max-Age", "600")
+                    self.send_header("Vary", "Origin")
+                else:
+                    self.send_response(204)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
             # ─── GET handler ───
 
             def do_GET(self):
                 self._auth_cookie = ""
+                self._auth_source = ""
                 if not self._authorized():
                     self._reject_unauthorized()
                     return
@@ -731,8 +827,12 @@ class WebServer:
 
             def do_POST(self):
                 self._auth_cookie = ""
+                self._auth_source = ""
                 if not self._authorized():
                     self._reject_unauthorized()
+                    return
+                if not self._write_origin_ok():
+                    self._reject_csrf()
                     return
                 parsed = urlparse(self.path)
                 path = parsed.path

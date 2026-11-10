@@ -25,7 +25,14 @@ from pulseforge.backend.web_server import WebServer
 
 
 class _Bridge:
-    """Bare stub — the auth/CORS/static paths never touch the bridge."""
+    """Bare stub — the auth/CORS/static paths never touch the bridge, but a
+    recording playSound lets the CSRF tests reach a clean 200 on allowed writes."""
+
+    def __init__(self):
+        self.calls = []
+
+    def playSound(self, *args):
+        self.calls.append(("playSound",) + tuple(args))
 
 
 @pytest.fixture
@@ -37,6 +44,7 @@ def cfg_paths(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "EQ_PRESETS_DIR", tmp_path / "eq-presets")
     monkeypatch.setattr(config, "_CONFIG_CACHE", None)
     monkeypatch.setattr(config, "_ROUTING_CACHE", None)
+    monkeypatch.setattr(config, "_GENERATED_WEB_TOKEN", None)
     monkeypatch.setattr(config, "_auto_detect_devices", lambda cfg: None)
     return tmp_path
 
@@ -60,9 +68,10 @@ def serve():
         httpd.server_close()
 
 
-def _request(port, path, headers=None):
+def _request(port, path, headers=None, method="GET"):
     req = urllib.request.Request(
-        "http://127.0.0.1:%d%s" % (port, path), headers=headers or {})
+        "http://127.0.0.1:%d%s" % (port, path),
+        headers=headers or {}, method=method)
     try:
         with urllib.request.urlopen(req, timeout=5) as resp:
             return resp.status, dict(resp.headers), resp.read()
@@ -235,3 +244,199 @@ def test_lan_configured_origin_allowed_unknown_origin_denied(cfg_paths, serve):
         port, "/?token=secret", {"Origin": "http://evil.example"})
     assert status == 200
     assert "Access-Control-Allow-Origin" not in headers
+
+
+# ── verify nit 1: CSRF on writes (Origin / Referer) ─────────────────────────
+
+def test_post_cross_origin_rejected_same_origin_allowed(cfg_paths, serve):
+    _enable_lan()
+    server = WebServer(_Bridge())
+    port = serve(server)
+    tok = server._token
+
+    # Same-origin cookie-authenticated write → allowed.
+    status, _, _ = _request(
+        port, "/api/soundboard/play",
+        {"Cookie": "pf_token=" + tok, "Origin": "http://127.0.0.1:%d" % port},
+        method="POST")
+    assert status == 200
+
+    # Cross-origin write carrying the cookie → rejected.
+    status, _, _ = _request(
+        port, "/api/soundboard/play",
+        {"Cookie": "pf_token=" + tok, "Origin": "http://evil.example"},
+        method="POST")
+    assert status == 403
+
+    # Same host but a DIFFERENT PORT is not same-origin → rejected.
+    status, _, _ = _request(
+        port, "/api/soundboard/play",
+        {"Cookie": "pf_token=" + tok, "Origin": "http://127.0.0.1:9"},
+        method="POST")
+    assert status == 403
+
+
+def test_post_referer_origin_used_when_no_origin(cfg_paths, serve):
+    _enable_lan()
+    server = WebServer(_Bridge())
+    port = serve(server)
+    tok = server._token
+
+    # A cross-site Referer with no Origin is still rejected.
+    status, _, _ = _request(
+        port, "/api/soundboard/play",
+        {"Cookie": "pf_token=" + tok, "Referer": "http://evil.example/page"},
+        method="POST")
+    assert status == 403
+
+    # A same-origin Referer is allowed.
+    status, _, _ = _request(
+        port, "/api/soundboard/play",
+        {"Cookie": "pf_token=" + tok,
+         "Referer": "http://127.0.0.1:%d/index.html" % port},
+        method="POST")
+    assert status == 200
+
+
+def test_post_explicit_bearer_allows_allowlisted_cross_origin(cfg_paths, serve):
+    server = WebServer(_Bridge(), host="0.0.0.0", token="secret",
+                       allowed_origins=["http://lan.example:8765"])
+    port = serve(server)
+
+    # Explicit Bearer auth from an allow-listed origin: preflight passes, write
+    # is accepted.
+    status, _, _ = _request(
+        port, "/api/soundboard/play?page=0&index=0",
+        {"Authorization": "Bearer secret", "Origin": "http://lan.example:8765"},
+        method="POST")
+    assert status == 200
+
+    # Explicit Bearer from an unlisted origin is still rejected (CSRF).
+    status, _, _ = _request(
+        port, "/api/soundboard/play?page=0&index=0",
+        {"Authorization": "Bearer secret", "Origin": "http://evil.example"},
+        method="POST")
+    assert status == 403
+
+
+def test_post_without_origin_still_allowed_default_mode(cfg_paths, serve):
+    # Non-browser agents (curl) send no Origin/Referer; the default mode has no
+    # token, and the write must still go through.
+    server = WebServer(_Bridge())
+    port = serve(server)
+    status, _, _ = _request(port, "/api/soundboard/play?page=0&index=0",
+                            method="POST")
+    assert status == 200
+
+
+# ── verify nit 2: Referrer-Policy + cookie flags ────────────────────────────
+
+def test_referrer_policy_and_nosniff_on_all_responses(cfg_paths, serve):
+    server = WebServer(_Bridge())
+    port = serve(server)
+    status, headers, _ = _request(port, "/")
+    assert status == 200
+    assert headers.get("Referrer-Policy") == "no-referrer"
+    assert headers.get("X-Content-Type-Options") == "nosniff"
+
+    # Also on a 401 (LAN mode, no token).
+    lan = WebServer(_Bridge(), host="0.0.0.0", token="t")
+    port2 = serve(lan)
+    status, headers, _ = _request(port2, "/")
+    assert status == 401
+    assert headers.get("Referrer-Policy") == "no-referrer"
+
+
+def test_session_cookie_secure_only_behind_https_proxy(cfg_paths, serve):
+    _enable_lan()
+    server = WebServer(_Bridge())
+    port = serve(server)
+
+    _, headers, _ = _request(port, "/?token=" + server._token)
+    assert "; Secure" not in headers.get("Set-Cookie", "")
+
+    _, headers, _ = _request(
+        port, "/?token=" + server._token, {"X-Forwarded-Proto": "https"})
+    assert "; Secure" in headers.get("Set-Cookie", "")
+
+
+# ── verify nit 4: one token source when persistence fails ───────────────────
+
+def test_token_single_source_when_persistence_fails(cfg_paths, monkeypatch):
+    cfg = config.load_config()
+    cfg.setdefault("web", {})["allow_lan"] = True
+    cfg["web"]["token"] = ""
+
+    def _boom(_mutator):
+        raise RuntimeError("disk full")
+
+    monkeypatch.setattr(config, "update_config", _boom)
+
+    first = config.ensure_web_token()
+    assert first
+    assert config.ensure_web_token() == first
+
+    server = WebServer(_Bridge())
+    assert server._auth_required is True
+    assert server._token == first
+
+    from pulseforge import ui_host
+    assert ui_host._web_auth_token() == first
+
+
+# ── verify nit 5: CORS preflight ────────────────────────────────────────────
+
+def test_options_preflight_allowlisted_origin_only(cfg_paths, serve):
+    server = WebServer(_Bridge(), host="0.0.0.0", token="secret",
+                       allowed_origins=["http://lan.example:8765"])
+    port = serve(server)
+
+    status, headers, _ = _request(
+        port, "/api/soundboard/play", {"Origin": "http://lan.example:8765"},
+        method="OPTIONS")
+    assert status == 204
+    assert headers.get("Access-Control-Allow-Origin") == "http://lan.example:8765"
+    assert "POST" in headers.get("Access-Control-Allow-Methods", "")
+    assert "Authorization" in headers.get("Access-Control-Allow-Headers", "")
+
+    # Loopback is always allow-listed, even in LAN mode.
+    status, headers, _ = _request(
+        port, "/api/soundboard/play", {"Origin": "http://127.0.0.1:5555"},
+        method="OPTIONS")
+    assert status == 204
+    assert headers.get("Access-Control-Allow-Origin") == "http://127.0.0.1:5555"
+
+    # Unknown origin: no CORS advertisement and no body leak.
+    status, headers, body = _request(
+        port, "/api/soundboard/play", {"Origin": "http://evil.example"},
+        method="OPTIONS")
+    assert status == 204
+    assert "Access-Control-Allow-Origin" not in headers
+    assert body == b""
+
+
+# ── verify nit 3: --allow-lan argument parsing ──────────────────────────────
+
+def test_pop_lan_flag_does_not_eat_next_token():
+    from pulseforge import launch
+
+    argv = ["--allow-lan", "qml"]
+    allow, host = launch._pop_lan_flag(argv)
+    assert allow is True
+    assert host is None
+    assert argv == ["qml"]  # the following token is preserved
+
+
+def test_pop_lan_flag_host_forms():
+    from pulseforge import launch
+
+    assert launch._pop_lan_flag(["--allow-lan=1.2.3.4"]) == (True, "1.2.3.4")
+    assert launch._pop_lan_flag(["--lan=1.2.3.4"]) == (True, "1.2.3.4")
+    assert launch._pop_lan_flag(["--lan-host", "1.2.3.4"]) == (True, "1.2.3.4")
+    assert launch._pop_lan_flag(["--lan-host=1.2.3.4"]) == (True, "1.2.3.4")
+    assert launch._pop_lan_flag(["--lan"]) == (True, None)
+
+    argv = ["--web-port", "9000", "--allow-lan"]
+    assert launch._pop_lan_flag(argv) == (True, None)
+    assert argv == ["--web-port", "9000"]
+

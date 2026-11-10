@@ -252,22 +252,24 @@ def test_routing_writes_share_one_object(cfg_paths):
     assert final == {"app-a": "game", "app-b": "chat"}
 
 
-# ─── PF-hardening-3 nit — preserve file mode ───────────────────────
+# ─── PF-hardening-3 nit — secret-bearing config is owner-only ──────
+# config.json can hold the LAN auth token (PF-hardening-1 verify nit 2), so it
+# is always written 0600 regardless of any previous mode.
 
-def test_save_preserves_existing_file_mode(cfg_paths):
+def test_save_forces_config_file_mode_0600(cfg_paths):
     cfgmod.CONFIG_FILE.write_text("{}")
     os.chmod(cfgmod.CONFIG_FILE, 0o644)
 
     cfgmod.save_config({"hello": "world"})
 
-    assert stat.S_IMODE(os.stat(cfgmod.CONFIG_FILE).st_mode) == 0o644
+    assert stat.S_IMODE(os.stat(cfgmod.CONFIG_FILE).st_mode) == 0o600
 
 
-def test_new_file_mode_uses_umask_default(cfg_paths):
+def test_new_file_mode_is_0600(cfg_paths):
     umask = os.umask(0)
     os.umask(umask)
 
     cfgmod.save_config({"hello": "world"})
 
-    assert stat.S_IMODE(os.stat(cfgmod.CONFIG_FILE).st_mode) == 0o666 & ~umask
+    assert stat.S_IMODE(os.stat(cfgmod.CONFIG_FILE).st_mode) == 0o600
 

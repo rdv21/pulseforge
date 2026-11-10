@@ -31,6 +31,12 @@ _CONFIG_LOCK = threading.RLock()
 _CONFIG_CACHE = None
 _ROUTING_CACHE = None
 
+# Process-wide cache of a LAN token minted when it could not be persisted.
+# Server and ui_host both call ensure_web_token(); without this they could each
+# mint a DIFFERENT random token when config.json is unwritable, so the LAN panel
+# would 401 on every request. One source of truth (PF-hardening-1 verify nit 4).
+_GENERATED_WEB_TOKEN = None
+
 CONFIG_DIR = Path.home() / ".config" / "pulseforge"
 CONFIG_FILE = CONFIG_DIR / "config.json"
 ROUTING_FILE = CONFIG_DIR / "app-routing.json"
@@ -143,7 +149,7 @@ def _fsync_dir(directory):
         os.close(dfd)
 
 
-def _atomic_write_json(path, data):
+def _atomic_write_json(path, data, mode=None):
     """Serialise *data* to *path* atomically.
 
     Writes to a temp file in the same directory and ``os.replace``s it over the
@@ -152,6 +158,10 @@ def _atomic_write_json(path, data):
     one, never a mix. The destination's mode is preserved (a fresh file gets the
     usual umask-respecting 0666 default), and the directory is fsynced after the
     rename for durability. See PF-hardening-3 / PF-architecture-7.
+
+    When *mode* is given it OVERRIDES the preserved/default mode — used for the
+    secret-bearing ``config.json`` (0644 -> 0600) so a LAN auth token is never
+    world-readable (PF-hardening-1 verify nit 2).
     """
     try:
         prev_mode = os.stat(path).st_mode & 0o777
@@ -165,7 +175,9 @@ def _atomic_write_json(path, data):
             json.dump(data, f, indent=2)
             f.flush()
             os.fsync(f.fileno())
-        if prev_mode is not None:
+        if mode is not None:
+            os.chmod(tmp_name, mode)
+        elif prev_mode is not None:
             os.chmod(tmp_name, prev_mode)
         else:
             umask = os.umask(0)
@@ -250,7 +262,7 @@ def save_config(config=None):
     with _CONFIG_LOCK:
         if config is None:
             config = _CONFIG_CACHE if _CONFIG_CACHE is not None else load_config()
-        _atomic_write_json(CONFIG_FILE, config)
+        _atomic_write_json(CONFIG_FILE, config, mode=0o600)
         _CONFIG_CACHE = config
 
 
@@ -293,7 +305,7 @@ def save_routing(routing=None):
     with _CONFIG_LOCK:
         if routing is None:
             routing = _ROUTING_CACHE if _ROUTING_CACHE is not None else load_routing()
-        _atomic_write_json(ROUTING_FILE, routing)
+        _atomic_write_json(ROUTING_FILE, routing, mode=0o600)
         _ROUTING_CACHE = routing
 
 
@@ -370,7 +382,12 @@ def ensure_web_token(cfg=None) -> str:
     if settings["token"]:
         return settings["token"]
 
+    global _GENERATED_WEB_TOKEN
+    if _GENERATED_WEB_TOKEN:
+        return _GENERATED_WEB_TOKEN
+
     token = generate_web_token()
+    _GENERATED_WEB_TOKEN = token
 
     def _set(c):
         c.setdefault("web", {})["token"] = token
@@ -378,8 +395,9 @@ def ensure_web_token(cfg=None) -> str:
     try:
         update_config(_set)
     except Exception:
-        # Persisting failed — still return a usable token so this run is
-        # authenticated; the operator can set web.token explicitly.
+        # Persisting failed — still return the SAME cached token on every call
+        # so the server and ui_host always agree (and this run is authenticated);
+        # the operator can set web.token explicitly.
         logger.warning("could not persist generated web.token; using it in-memory")
     return token
 

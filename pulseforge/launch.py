@@ -129,11 +129,16 @@ def _pop_control_port(argv):
 
 
 def _pop_lan_flag(argv):
-    """Consume ``--allow-lan [HOST]`` / ``--lan [HOST]``; return (flag, host).
+    """Consume LAN opt-in flags; return (flag, host).
 
-    Opt-in LAN exposure (PF-hardening-1 / D-1). With no HOST the configured
-    ``web.bind_host`` (default 0.0.0.0) is used. The flag is repeatable-safe;
-    unknown tokens are left in *argv* for whichever entry point runs.
+    Opt-in LAN exposure (PF-hardening-1 / D-1). Recognised forms:
+
+      --allow-lan / --lan                enable, use configured web.bind_host
+      --allow-lan=HOST / --lan=HOST      enable, bind HOST
+      --lan-host=HOST / --lan-host HOST  enable, bind HOST
+
+    The bare flag never consumes the following token, so ``--allow-lan qml``
+    leaves ``qml`` in argv for the UI selector (verify nit 3).
     """
     allow = False
     host = None
@@ -143,12 +148,16 @@ def _pop_lan_flag(argv):
         arg = argv[i]
         if arg in ("--allow-lan", "--lan"):
             allow = True
-            if i + 1 < len(argv) and not argv[i + 1].startswith("-"):
-                host = argv[i + 1]
-                i += 1
         elif arg.startswith("--allow-lan=") or arg.startswith("--lan="):
             allow = True
             host = arg.split("=", 1)[1].strip() or None
+        elif arg.startswith("--lan-host="):
+            allow = True
+            host = arg.split("=", 1)[1].strip() or None
+        elif arg == "--lan-host" and i + 1 < len(argv):
+            allow = True
+            host = argv[i + 1]
+            i += 1
         else:
             rest.append(arg)
         i += 1

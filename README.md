@@ -205,24 +205,37 @@ and needs no login. To control PulseForge from another device on your network,
 opt in explicitly:
 
 ```bash
-pulseforge --allow-lan            # bind every interface, or:
-pulseforge --allow-lan 192.168.1.5  # bind one interface
+pulseforge --allow-lan               # bind every interface, or:
+pulseforge --allow-lan=192.168.1.5   # bind one interface
+pulseforge --lan-host=192.168.1.5    # same, explicit form
 ```
 
 This turns on `web.allow_lan` and, on first run, generates a random token,
-persists it under `web.token` in `config.json`, and prints it once to the
-terminal. Every HTTP route and the WebSocket handshake then require that token
-(as `Authorization: Bearer <token>`, or `?token=<token>` for the WebSocket).
-Open the panel from the other device with the token on the URL:
+persists it under `web.token` in `config.json` (written `0600`, owner-only),
+and prints it once to the terminal. Every HTTP route and the WebSocket handshake
+then require that token (as `Authorization: Bearer <token>`, or `?token=<token>`
+for the WebSocket). Open the panel from the other device with the token on the
+URL:
 
 ```
 http://<this-machine>:8765/?token=<token>
 ```
 
+The page sets `Referrer-Policy: no-referrer` so the token cannot leak through a
+`Referer` header, and writes (`POST`) from a cookie session are rejected unless
+they are exact same-origin (CSRF protection).
+
+> **Security note:** LAN mode is plaintext HTTP. The token travels unencrypted
+> and the session cookie is therefore **not** marked `Secure` over the LAN
+> (it is marked `Secure` automatically when you put the panel behind an HTTPS
+> reverse proxy that sets `X-Forwarded-Proto: https`). Only enable LAN mode on
+> a network you trust.
+
 To turn it off again, set `"allow_lan": false` in `config.json` (or remove the
 `web` block). You can also set `web.token` yourself, and add extra browser
 origins to `web.allowed_origins` — the CORS allow-list always includes
-loopback and never uses the `*` wildcard.
+loopback and never uses the `*` wildcard. Allow-listed cross-origin callers can
+use `Authorization: Bearer` (the `OPTIONS` preflight is answered for them).
 
 ---
 
