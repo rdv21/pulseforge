@@ -97,6 +97,24 @@ DEFAULT_CONFIG = {
         "wing": 292,
         "tab": None,
     },
+    # Web control panel (PF-hardening-1 / DECISIONS D-1). The panel binds
+    # loopback by default; exposing it on the LAN is an EXPLICIT opt-in that
+    # then REQUIRES a bearer token on every HTTP route and the WebSocket
+    # handshake, and replaces the old wildcard CORS with an allow-list.
+    #   allow_lan:       LAN exposure. Default off — never implicit.
+    #   bind_host:       interface to bind when allow_lan is on (ignored
+    #                    otherwise; default 0.0.0.0 = every NIC).
+    #   token:           shared secret for LAN mode. When left empty and
+    #                    allow_lan is on, one is generated, persisted here and
+    #                    printed once at startup.
+    #   allowed_origins: extra CORS origins accepted in LAN mode. Loopback
+    #                    origins are always accepted; `*` is never sent.
+    "web": {
+        "allow_lan": False,
+        "bind_host": "0.0.0.0",
+        "token": "",
+        "allowed_origins": [],
+    },
     "sample_rate": 48000,
 }
 
@@ -286,6 +304,84 @@ def update_routing(mutator):
         result = mutator(routing)
         save_routing(routing)
         return result
+
+
+# ─── Web control-panel binding + auth (PF-hardening-1 / DECISIONS D-1) ────────
+# Loopback is the only implicit bind target. Anything else must be asked for
+# via `web.allow_lan`, and LAN mode always carries a token.
+LOCALHOST_BIND_HOST = "127.0.0.1"
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1", "[::1]"})
+
+
+def is_loopback_host(host) -> bool:
+    """True when *host* names the local machine (and so needs no auth)."""
+    return str(host or "").strip().lower() in _LOOPBACK_HOSTS
+
+
+def resolve_web_settings(cfg=None) -> dict:
+    """Resolve the EFFECTIVE web-server bind + auth settings from config.
+
+    LAN exposure is opt-in: unless ``web.allow_lan`` is true the bind host is
+    forced to loopback, so a config can never expose the panel implicitly.
+    Returns ``{host, allow_lan, token, allowed_origins}``.
+
+    Passing *cfg* inspects that mapping; omitting it reads the shared config.
+    """
+    if cfg is None:
+        cfg = load_config()
+    web = cfg.get("web") or {}
+    allow_lan = bool(web.get("allow_lan", False))
+    bind_host = str(web.get("bind_host") or DEFAULT_CONFIG["web"]["bind_host"]).strip()
+    if not bind_host:
+        bind_host = DEFAULT_CONFIG["web"]["bind_host"]
+    host = bind_host if allow_lan else LOCALHOST_BIND_HOST
+    token = str(web.get("token") or "").strip()
+    origins = [
+        str(o).strip()
+        for o in (web.get("allowed_origins") or [])
+        if str(o).strip()
+    ]
+    return {
+        "host": host,
+        "allow_lan": allow_lan,
+        "token": token,
+        "allowed_origins": origins,
+    }
+
+
+def generate_web_token() -> str:
+    """A fresh, URL-safe random token for LAN auth."""
+    import secrets
+
+    return secrets.token_urlsafe(32)
+
+
+def ensure_web_token(cfg=None) -> str:
+    """Return the LAN auth token, generating + persisting one if needed.
+
+    No-op (returns ``""``) while LAN mode is off — the default localhost panel
+    has no login, so we never invent a token the user did not ask for. Once LAN
+    mode is on and no token is set, a random one is written to ``web.token`` so
+    it stays stable across restarts (and is printed once at startup).
+    """
+    settings = resolve_web_settings(cfg)
+    if not settings["allow_lan"]:
+        return settings["token"]
+    if settings["token"]:
+        return settings["token"]
+
+    token = generate_web_token()
+
+    def _set(c):
+        c.setdefault("web", {})["token"] = token
+
+    try:
+        update_config(_set)
+    except Exception:
+        # Persisting failed — still return a usable token so this run is
+        # authenticated; the operator can set web.token explicitly.
+        logger.warning("could not persist generated web.token; using it in-memory")
+    return token
 
 
 def list_eq_presets():

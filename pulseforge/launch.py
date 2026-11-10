@@ -128,6 +128,50 @@ def _pop_control_port(argv):
     return default
 
 
+def _pop_lan_flag(argv):
+    """Consume ``--allow-lan [HOST]`` / ``--lan [HOST]``; return (flag, host).
+
+    Opt-in LAN exposure (PF-hardening-1 / D-1). With no HOST the configured
+    ``web.bind_host`` (default 0.0.0.0) is used. The flag is repeatable-safe;
+    unknown tokens are left in *argv* for whichever entry point runs.
+    """
+    allow = False
+    host = None
+    rest = []
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        if arg in ("--allow-lan", "--lan"):
+            allow = True
+            if i + 1 < len(argv) and not argv[i + 1].startswith("-"):
+                host = argv[i + 1]
+                i += 1
+        elif arg.startswith("--allow-lan=") or arg.startswith("--lan="):
+            allow = True
+            host = arg.split("=", 1)[1].strip() or None
+        else:
+            rest.append(arg)
+        i += 1
+    argv[:] = rest
+    return allow, host
+
+
+def _enable_lan(host=None):
+    """Persist ``web.allow_lan`` (and optionally ``web.bind_host``)."""
+    from pulseforge.backend import config as _config
+
+    def _mutate(cfg):
+        web = cfg.setdefault("web", {})
+        web["allow_lan"] = True
+        if host:
+            web["bind_host"] = host
+
+    try:
+        _config.update_config(_mutate)
+    except Exception as exc:  # never let an opt-in flag abort the launch
+        print(f"[pulseforge] could not persist LAN setting: {exc}", flush=True)
+
+
 def _run_qml():
     from pulseforge.main import main as qml_main
     qml_main()
@@ -152,6 +196,9 @@ def _run_host(argv):
 
     web_port = _pop_web_port(argv)
     control_port = _pop_control_port(argv)
+    allow_lan, lan_host = _pop_lan_flag(argv)
+    if allow_lan:
+        _enable_lan(lan_host)
 
     # Race-safe single-instance guard. The control-socket probe below handles
     # the ordinary "already running" case; the flock closes the narrow window

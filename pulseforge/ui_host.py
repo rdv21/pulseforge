@@ -52,7 +52,7 @@ import tempfile
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, quote, urlparse
 
 LOG_PREFIX = "[p4-host]"
 DEFAULT_URL = "http://127.0.0.1:8765/"
@@ -447,9 +447,32 @@ def _window_cfg() -> dict:
     }
 
 
+def _web_auth_token() -> str:
+    """The LAN auth token the web server expects, or ``""``.
+
+    Loopback/no-LAN mode returns ``""`` (no login), so the default host URL is
+    unchanged. LAN mode returns the persisted token, which ``build_qml`` puts
+    on every view's URL as ``?token=`` so the page can authenticate.
+    """
+    try:
+        from .backend import config as _cfg
+        return _cfg.ensure_web_token()
+    except Exception:
+        return ""
+
+
 def build_qml(args, win_cfg=None) -> str:
     base = args.url.split("#", 1)[0]
+    # In LAN mode the panel requires a token on the very first (static) request,
+    # so carry it on the URL. No token -> URL is byte-identical to before.
+    _token = _web_auth_token()
+    if _token:
+        base += ("&" if "?" in base else "?") + "token=" + quote(_token, safe="")
     open_at_start = {p.strip() for p in (args.open_popouts or "").split(",") if p.strip()}
+
+    def page_url(query, fragment):
+        sep = "&" if "?" in base else "?"
+        return base + sep + query + "#" + fragment
 
     wc = win_cfg or {}
     # UI scale: the host is the ONE multiplication owner. Every OS-window size
@@ -503,9 +526,9 @@ def build_qml(args, win_cfg=None) -> str:
            .replace("__TELEMETRY__", "true" if args.telemetry else "false")
            .replace("__PROBE__", json.dumps(PROBE))
            .replace("__MAIN_URL__", _main_url)
-           .replace("__CLIP_URL__", base + "?popout=1#clip")
-           .replace("__MIC_URL__", base + "?popout=1#mic")
-           .replace("__SB_URL__", base + "?popout=1#sb")
+           .replace("__CLIP_URL__", page_url("popout=1", "clip"))
+           .replace("__MIC_URL__", page_url("popout=1", "mic"))
+           .replace("__SB_URL__", page_url("popout=1", "sb"))
            .replace("__CLIP_VISIBLE__", "true" if "clip" in open_at_start else "false")
            .replace("__MIC_VISIBLE__", "true" if "mic" in open_at_start else "false")
            .replace("__SB_VISIBLE__", "true" if "sb" in open_at_start else "false")

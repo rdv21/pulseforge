@@ -17,7 +17,7 @@ import base64
 import collections
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlparse, parse_qs
+from urllib.parse import urlparse, parse_qs, quote, unquote
 
 from . import config
 
@@ -235,10 +235,44 @@ class WebServer:
     HTTP API endpoints that bridge to the PulseForgeBridge methods.
     """
 
-    def __init__(self, bridge, port: int = 8765, host: str = "0.0.0.0"):
+    def __init__(self, bridge, port: int = 8765, host: str | None = None,
+                 token: str | None = None, allowed_origins=None):
         self._bridge = bridge
         self._port = port
-        self._host = host
+
+        # ─── Binding + auth (PF-hardening-1 / DECISIONS D-1) ───────────────
+        # Loopback by default; LAN exposure is opt-in via `web.allow_lan`.
+        # Explicit `host`/`token` arguments (tests, embedders) override config.
+        # Auth is required whenever the effective bind is non-loopback OR LAN
+        # mode is on, so the panel can never be exposed without a token.
+        try:
+            settings = config.resolve_web_settings()
+        except Exception:
+            settings = {"host": config.LOCALHOST_BIND_HOST, "allow_lan": False,
+                        "token": "", "allowed_origins": []}
+        self._host = host if host is not None else settings["host"]
+        # Effective LAN exposure: config opt-in OR an explicit non-loopback
+        # bind. Either way auth is required.
+        self._allow_lan = bool(settings["allow_lan"]) or not self._is_loopback(self._host)
+        self._auth_required = self._allow_lan
+        resolved_token = token if token is not None else settings["token"]
+        self._token = str(resolved_token or "")
+        if self._auth_required and not self._token:
+            # Generate + persist once so the token stays stable (and is printed
+            # at start). If persistence is impossible, fall back in-memory.
+            try:
+                self._token = config.ensure_web_token()
+            except Exception:
+                self._token = ""
+            if not self._token:
+                self._token = config.generate_web_token()
+        if allowed_origins is not None:
+            self._allowed_origins = [
+                str(o).strip() for o in allowed_origins if str(o).strip()
+            ]
+        else:
+            self._allowed_origins = list(settings["allowed_origins"])
+
         self._running = False
         self._server: ThreadingHTTPServer | None = None
         self._ws_clients: set[WebSocketConnection] = set()
@@ -282,6 +316,50 @@ class WebServer:
             ".map": "application/json",
         }
 
+    @staticmethod
+    def _is_loopback(host) -> bool:
+        return config.is_loopback_host(host)
+
+    @staticmethod
+    def _is_localhost_origin(origin) -> bool:
+        """True when a CORS *origin* names this machine (any port/scheme)."""
+        try:
+            host = (urlparse(origin).hostname or "").lower()
+        except Exception:
+            return False
+        return host in ("127.0.0.1", "localhost", "::1")
+
+    def _cors_origin(self, origin):
+        """The Access-Control-Allow-Origin value for *origin*, or ``None``.
+
+        Loopback origins are always accepted. LAN origins are accepted only in
+        LAN mode AND when listed in ``web.allowed_origins``. The wildcard ``*``
+        is never returned (PF-hardening-1 / D-1).
+        """
+        origin = (origin or "").strip()
+        if not origin:
+            return None
+        if self._is_localhost_origin(origin):
+            return origin
+        if self._allow_lan and origin in self._allowed_origins:
+            return origin
+        return None
+
+    def _token_ok(self, supplied) -> bool:
+        """Constant-time check of a client-supplied token (true when no auth)."""
+        if not self._auth_required:
+            return True
+        supplied = str(supplied or "")
+        if not supplied or not self._token:
+            return False
+        import hmac
+
+        try:
+            return hmac.compare_digest(
+                supplied.encode("utf-8"), self._token.encode("utf-8"))
+        except Exception:
+            return False
+
     def start(self):
         """Start the HTTP + WebSocket server in a daemon thread."""
         if self._running:
@@ -308,6 +386,12 @@ class WebServer:
         self._vu_thread.start()
 
         print(f"  WebServer: listening on http://{self._host}:{self._port}")
+        if self._auth_required:
+            # Printed ONCE per run. The token is stable across restarts (it is
+            # persisted in config.json), so a LAN browser can bookmark the URL.
+            print("  WebServer: LAN mode — authentication required.")
+            print(f"  WebServer: token = {self._token}")
+            print(f"  WebServer: open http://<this-host>:{self._port}/?token=<token>")
 
     def stop(self):
         """Stop the server."""
@@ -556,9 +640,74 @@ class WebServer:
             def log_message(self, format, *args):
                 pass  # suppress default logging
 
+            # ─── Auth + CORS (PF-hardening-1 / DECISIONS D-1) ───
+
+            # Set when a valid `?token=` arrives, so the response plants a
+            # same-site cookie that authenticates the page's own subresource
+            # requests (a <script>/<img> cannot carry a Bearer header).
+            _auth_cookie = ""
+
+            def _present_token(self):
+                """Return ``(token, came_from_query)`` from any accepted source.
+
+                A browser WebSocket cannot set headers, and static subresources
+                cannot either, so ``?token=`` and the cookie it plants are
+                first-class; the Bearer/X-Auth-Token headers are for scripts
+                and tools.
+                """
+                auth = self.headers.get("Authorization", "")
+                if auth[:7].lower() == "bearer ":
+                    return auth[7:].strip(), False
+                header_token = self.headers.get("X-Auth-Token")
+                if header_token:
+                    return header_token.strip(), False
+                query = parse_qs(urlparse(self.path).query).get("token")
+                if query:
+                    return query[0], True
+                for chunk in self.headers.get("Cookie", "").split(";"):
+                    name, _, value = chunk.strip().partition("=")
+                    if name == "pf_token" and value:
+                        return unquote(value), False
+                return "", False
+
+            def _authorized(self):
+                token, from_query = self._present_token()
+                if not server._token_ok(token):
+                    return False
+                if from_query and server._auth_required:
+                    # Plant / refresh the subresource cookie on the response.
+                    self._auth_cookie = server._token
+                return True
+
+            def _send_cors(self):
+                allow = server._cors_origin(self.headers.get("Origin"))
+                if allow:
+                    self.send_header("Access-Control-Allow-Origin", allow)
+                    self.send_header("Vary", "Origin")
+                if self._auth_cookie:
+                    self.send_header(
+                        "Set-Cookie",
+                        "pf_token=%s; Path=/; SameSite=Strict; HttpOnly"
+                        % quote(self._auth_cookie, safe=""),
+                    )
+
+            def _reject_unauthorized(self):
+                body = json.dumps({"ok": False, "error": "unauthorized"}).encode("utf-8")
+                self.send_response(401)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("WWW-Authenticate", 'Bearer realm="pulseforge"')
+                self._send_cors()
+                self.end_headers()
+                self.wfile.write(body)
+
             # ─── GET handler ───
 
             def do_GET(self):
+                self._auth_cookie = ""
+                if not self._authorized():
+                    self._reject_unauthorized()
+                    return
                 parsed = urlparse(self.path)
                 path = parsed.path
                 params = {k: v[0] for k, v in parse_qs(parsed.query).items()}
@@ -581,6 +730,10 @@ class WebServer:
             # ─── POST handler ───
 
             def do_POST(self):
+                self._auth_cookie = ""
+                if not self._authorized():
+                    self._reject_unauthorized()
+                    return
                 parsed = urlparse(self.path)
                 path = parsed.path
                 params = {k: v[0] for k, v in parse_qs(parsed.query).items()}
@@ -597,6 +750,11 @@ class WebServer:
             # ─── WebSocket handler ───
 
             def _handle_websocket(self):
+                # Auth already ran in do_GET, but re-check explicitly so the
+                # handshake can never be upgraded unauthenticated.
+                if not self._authorized():
+                    self._reject_unauthorized()
+                    return
                 key = self.headers.get("Sec-WebSocket-Key")
                 if not key:
                     self.send_error(400, "Missing Sec-WebSocket-Key")
@@ -680,7 +838,7 @@ class WebServer:
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json; charset=utf-8")
                 self.send_header("Content-Length", str(len(body)))
-                self.send_header("Access-Control-Allow-Origin", "*")
+                self._send_cors()
                 self.end_headers()
                 self.wfile.write(body)
 
@@ -710,7 +868,8 @@ class WebServer:
             handler.send_response(200)
             handler.send_header("Content-Type", mime)
             handler.send_header("Content-Length", str(len(content)))
-            handler.send_header("Access-Control-Allow-Origin", "*")
+            if hasattr(handler, "_send_cors"):
+                handler._send_cors()
             handler.end_headers()
             handler.wfile.write(content)
         except Exception:
