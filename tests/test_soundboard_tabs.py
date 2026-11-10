@@ -14,7 +14,10 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
 
-from pulseforge.backend.soundboard import SoundboardBackend  # noqa: E402
+from pulseforge.backend.soundboard import (  # noqa: E402
+    SoundboardBackend,
+    TabLimitReached,
+)
 
 _pass = 0
 _fail = 0
@@ -67,11 +70,21 @@ def main():
     check("add_tab digs first free name",
           sb.get_tab_names()[idx2] == "Tab 4", f"got {sb.get_tab_names()[idx2]}")
 
-    # ── 3. no backend cap past 16 ────────────────────────────────────────
+    # ── 3. backend MAX_TABS cap (PF-hardening-6 / PF-bug-15) ─────────────
     sb2 = fresh()
-    for _ in range(20):
+    while sb2.get_tab_count() < 16:
         sb2.add_tab()
-    check("add_tab past 16 works (no backend cap)", sb2.get_tab_count() == 23,
+    check("add_tab grows to the backend MAX_TABS (16)", sb2.get_tab_count() == 16,
+          f"got {sb2.get_tab_count()}")
+    check("MAX_TABS constant is 16", SoundboardBackend.MAX_TABS == 16,
+          f"got {SoundboardBackend.MAX_TABS}")
+    raised = False
+    try:
+        sb2.add_tab()
+    except TabLimitReached:
+        raised = True
+    check("add_tab past MAX_TABS raises TabLimitReached", raised)
+    check("refused add_tab leaves the count at 16", sb2.get_tab_count() == 16,
           f"got {sb2.get_tab_count()}")
 
     # ── 4. rename: de-dupe + empty fallback ──────────────────────────────

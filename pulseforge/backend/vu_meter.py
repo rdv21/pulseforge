@@ -153,7 +153,11 @@ class MonitorProcess:
                     )
                     return r2.returncode == 0
             return False
-        except Exception:
+        except Exception as e:
+            # PF-hardening-10: a redirect failure is not fatal (the caller
+            # retries), but it must not vanish — it is the usual cause of a
+            # permanently silent meter.
+            print(f"  VU: redirect failed for {self._sink_name}: {e!r}")
             return False
 
     def _read_audio(self):
@@ -175,7 +179,11 @@ class MonitorProcess:
                     # generator, competing with the real-time mic thread for the
                     # GIL. See _peak_from_bytes.
                     self._peak = _linear_to_vu(_peak_from_bytes(data))
-            except Exception:
+            except Exception as e:
+                # PF-hardening-10: surface WHY the monitor stopped instead of a
+                # silent break, so a dead VU (device unplugged, pipe broken) is
+                # diagnosable. Behaviour is unchanged — the loop still exits.
+                print(f"  VU: read failed for {self._sink_name}: {e!r}")
                 break
 
     def _fallback_loop(self):
@@ -197,6 +205,11 @@ class MonitorProcess:
 class VUMeterPoller:
     """Polls PipeWire for peak levels and calls callbacks at ~30fps."""
 
+    # PF-hardening-10: a callback that raises is logged, but not once per frame
+    # (a broken consumer would flood the log at ~30fps). One line per node per
+    # this many seconds; the error itself does not stop dispatch to the others.
+    _CB_ERR_LOG_INTERVAL = 5.0
+
     def __init__(self):
         self._callbacks: dict[int, list[Callable[[float], None]]] = defaultdict(list)
         self._monitors: dict[int, MonitorProcess] = {}
@@ -204,6 +217,8 @@ class VUMeterPoller:
         self._thread: threading.Thread | None = None
         self._interval = 0.033  # ~30fps
         self._start_lock = threading.Lock()
+        # node_id -> monotonic ts of the last logged callback failure.
+        self._cb_err_logged: dict[int, float] = {}
 
     def add_callback(self, node_id: int, callback: Callable[[float], None]):
         self._callbacks[node_id].append(callback)
@@ -262,9 +277,23 @@ class VUMeterPoller:
                     for cb in self._callbacks[node_id]:
                         try:
                             cb(peak)
-                        except Exception:
-                            pass
+                        except Exception as e:
+                            # PF-hardening-10: never a blanket `pass` — a
+                            # raising consumer used to freeze the meter with no
+                            # trace. Log (rate-limited per node) and keep
+                            # dispatching to the remaining callbacks; poll
+                            # cadence is unchanged.
+                            self._log_callback_error(node_id, e)
             time.sleep(self._interval)
+
+    def _log_callback_error(self, node_id: int, exc: Exception):
+        """Log a callback failure for ``node_id``, at most once per interval."""
+        now = time.monotonic()
+        last = self._cb_err_logged.get(node_id, 0.0)
+        if now - last < self._CB_ERR_LOG_INTERVAL:
+            return
+        self._cb_err_logged[node_id] = now
+        print(f"  VU: callback failed for node {node_id}: {exc!r}")
 
 
 # Global instance

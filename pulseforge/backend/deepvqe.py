@@ -79,7 +79,9 @@ class DeepVQEDenoiser:
 
     def _load(self):
         try:
-            import onnxruntime as ort  # noqa: local import — optional dependency
+            # Local import: onnxruntime is an optional dependency (the `ai`
+            # extra), so it must not be imported at module top-level.
+            import onnxruntime as ort  # noqa: PLC0415
         except Exception as e:  # pragma: no cover - env dependent
             self._error = f"onnxruntime unavailable: {e}"
             return

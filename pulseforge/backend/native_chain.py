@@ -27,6 +27,14 @@ CHANNELS = 1  # Hardware mic is mono — capture mono, process mono, output mono
 BUFFER_SAMPLES = 480  # 10ms
 BUFFER_BYTES = BUFFER_SAMPLES * CHANNELS * 4  # float32 = 4 bytes
 
+# Per-block VU ballistics (PF-hardening-12). Historically `get_peak_vu()`
+# multiplied the shared `_peak` by 0.95 on EVERY read — and two independent
+# ~30 fps readers (QML push + web VU loop) meant the level decayed roughly
+# twice as fast while a getter mutated state the DSP loop also wrote. The decay
+# now runs ONCE per DSP block (SAMPLE_RATE/BUFFER_SAMPLES = 100/s) at the
+# equivalent factor (~60 reads/s worth), and `get_peak_vu()` is a pure read.
+PEAK_VU_DECAY = 0.95 ** (60.0 / (SAMPLE_RATE / BUFFER_SAMPLES))
+
 # Capture-side garbage clamp. Hardware mic signal never approaches this
 # magnitude; anything larger (or non-finite) is uninitialized graph memory
 # read at connect time — see the sanitizer in _process_loop.
@@ -162,8 +170,12 @@ class NativeMicChain:
         # Configured input device (set by set_input_device / loaded from config)
         self._configured_input_device = None
 
-        # Peak level for VU (read by external callers)
+        # Peak level for VU (read by external callers). `_peak` is the raw
+        # per-block peak; `_peak_display` is the decayed VU value, updated once
+        # per block in the DSP loop and read (never mutated) by get_peak_vu
+        # (PF-hardening-12).
         self._peak = 0.0
+        self._peak_display = 0.0
         self._peak_lock = threading.Lock()
 
         # Spectrum analyzer state
@@ -626,10 +638,13 @@ class NativeMicChain:
                 if not np.all(np.isfinite(block)):
                     block = np.zeros_like(block)
 
-                # Update peak level for VU
+                # Update peak level for VU. The raw peak is stored, and the
+                # displayed value is peak-hold + decay — computed ONCE here per
+                # block (PF-hardening-12), not on every reader's get_peak_vu().
                 peak = float(np.max(np.abs(block)))
                 with self._peak_lock:
                     self._peak = peak
+                    self._peak_display = max(peak, self._peak_display * PEAK_VU_DECAY)
 
                 # Accumulate samples for spectrum analyzer (mono — block is already mono)
                 mono = block[:, 0] if block.ndim > 1 else block
@@ -870,12 +885,16 @@ class NativeMicChain:
         )
 
     def get_peak_vu(self) -> float:
-        """Get current peak level as VU value (0.0-1.0)."""
+        """Get current peak level as VU value (0.0-1.0).
+
+        Pure read (PF-hardening-12): returns the last decayed display value
+        computed in the DSP loop and never mutates shared state, so the QML and
+        web readers observe the same level and neither accelerates the decay.
+        """
         from .vu_meter import _linear_to_vu
         with self._peak_lock:
-            peak = self._peak
-            self._peak = peak * 0.95
-        return _linear_to_vu(peak)
+            display = self._peak_display
+        return _linear_to_vu(display)
 
     def get_spectrum(self) -> list:
         """Get current spectrum data (list of {freq, level} dicts)."""

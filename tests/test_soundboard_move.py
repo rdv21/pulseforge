@@ -37,6 +37,24 @@ def fresh() -> SoundboardBackend:
     return SoundboardBackend(Path(tempfile.mkdtemp()))
 
 
+def load_with_pages(n: int) -> SoundboardBackend:
+    """Build a board with ``n`` pages WITHOUT add_tab (may exceed MAX_TABS).
+
+    add_tab() refuses past MAX_TABS=16 (PF-hardening-6 / PF-bug-15), but a board
+    loaded from an older/imported config can legitimately hold more, and reorder
+    must keep working on it. Written straight to the config file.
+    """
+    cfg = Path(tempfile.mkdtemp())
+    sb_dir = cfg / "soundboard"
+    sb_dir.mkdir(parents=True, exist_ok=True)
+    pages = [{"slots": [{} for _ in range(9)]} for _ in range(n)]
+    (sb_dir / "soundboard.json").write_text(json.dumps({
+        "pages": pages,
+        "tab_names": [f"Tab {i + 1}" for i in range(n)],
+    }))
+    return SoundboardBackend(cfg)
+
+
 def names(sb) -> list:
     return sb.get_tab_names()
 
@@ -172,9 +190,9 @@ def main():
     sb9 = fresh()
     check("at MIN_TABS (3) a move is allowed",
           sb9.get_tab_count() == 3 and sb9.move_tab(0, 2) is True)
-    sb10 = fresh()
-    for _ in range(20):
-        sb10.add_tab()                    # 23 pages — far past MAX 16
+    # Built from a config, not add_tab: add_tab now caps at 16, but an
+    # oversized (older/imported) board must still reorder.
+    sb10 = load_with_pages(23)            # 23 pages — far past MAX 16
     check("past MAX 16 (23 pages) a move is still allowed",
           sb10.get_tab_count() == 23 and sb10.move_tab(0, 22) is True)
     check("past MAX 16 the order actually changed",

@@ -25,6 +25,7 @@ from pulseforge.backend.soundboard import (
     SAMPLE_RATE,
     MultiChannelClip,
     SoundboardBackend,
+    TabLimitReached,
 )
 from pulseforge.backend.web_server import WebServer
 
@@ -73,14 +74,18 @@ class _Bridge:
 
 def test_concurrent_tab_mutation_stays_consistent(tmp_path):
     sb = _backend(tmp_path)
-    start_count = sb.get_tab_count()
     errors: list = []
     stop = threading.Event()
 
     def mutator(n):
         try:
             for i in range(15):
-                sb.add_tab()
+                try:
+                    sb.add_tab()
+                except TabLimitReached:
+                    # Backend cap (PF-hardening-6) — the board filled up; keep
+                    # exercising rename/move so the lock is still contended.
+                    pass
                 idx = sb.get_tab_count() - 1
                 sb.rename_tab(idx, "T%d-%d" % (n, i))
                 if sb.get_tab_count() > sb.MIN_TABS + 1:
@@ -119,7 +124,10 @@ def test_concurrent_tab_mutation_stays_consistent(tmp_path):
         t.join()
 
     assert errors == []
-    assert sb.get_tab_count() == start_count + 6 * 15
+    # The board filled to the backend cap and never grew past it
+    # (PF-hardening-6); the point here is the lock, so the exact fill point is
+    # MAX_TABS rather than start + every attempted add.
+    assert sb.get_tab_count() == SoundboardBackend.MAX_TABS
     assert len(sb.get_tab_names()) == sb.get_tab_count()
 
     # And the persisted config survives a reload (write never interleaved).

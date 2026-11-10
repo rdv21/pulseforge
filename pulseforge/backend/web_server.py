@@ -57,12 +57,45 @@ class _BadRequest(Exception):
         self.param = str(param)
 
 
+class _TabLimitRefused(Exception):
+    """``POST /api/soundboard/tab/add`` reached the backend ``MAX_TABS`` cap.
+
+    Raised so the route reports a structured refusal (HTTP 409) instead of the
+    generic 500, while the success shape is unchanged (PF-hardening-6,
+    PF-bug-15). The web/ QML panels already cap at 16 as an early hint, so no
+    existing client sees this in normal use.
+    """
+
+    def __init__(self, max_tabs: int, tabs=None):
+        super().__init__("tab limit reached (%d)" % max_tabs)
+        self.max_tabs = int(max_tabs)
+        self.tabs = tabs
+
+
+class _HostTimeout(Exception):
+    """The host file dialog timed out (``/api/host/open-file``, HTTP 504).
+
+    Carries the host's exact payload (``{"ok": false, "available": true,
+    "error": "timeout"}``) so the body is unchanged while the status now
+    matches the frozen contract's documented 504 (PF-bug-13).
+    """
+
+    def __init__(self, payload):
+        super().__init__("host dialog timed out")
+        self.payload = payload or {"ok": False, "available": True, "error": "timeout"}
+
+
 # ─── WebSocket protocol constants ─────────────────────────────────
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 WS_OPCODE_TEXT = 0x1
 WS_OPCODE_CLOSE = 0x8
 WS_OPCODE_PING = 0x9
 WS_OPCODE_PONG = 0xA
+# Maximum inbound frame payload (PF-hardening-11). The panel's WebSocket is
+# push-only — clients never legitimately send more than a tiny command — so a
+# large declared length is a memory-exhaustion attempt: the frame would be
+# buffered whole before decoding. 64 KiB is far above any real message.
+WS_MAX_PAYLOAD = 64 * 1024
 
 
 class WebSocketConnection:
@@ -176,6 +209,14 @@ class WebSocketConnection:
                 if ext is None:
                     return None
                 payload_len = struct.unpack(">Q", ext)[0]
+
+            # PF-hardening-11: refuse an over-large declared frame BEFORE
+            # buffering it. _recv_exact would accumulate the whole payload in
+            # memory first, so the check has to happen here. Close the
+            # connection — this client is not behaving like a push-only panel.
+            if payload_len > WS_MAX_PAYLOAD:
+                self._closed = True
+                return None
 
             mask_key = b""
             if masked:
@@ -930,6 +971,15 @@ class WebServer:
                     # Malformed scalar query value: a clean 400 naming only the
                     # parameter. Never a 500 echoing the parse exception.
                     self._send_json(400, {"error": "invalid parameter: %s" % e.param})
+                except _TabLimitRefused as e:
+                    # Backend tab cap (PF-hardening-6 / PF-bug-15): a structured
+                    # refusal, never a faked success or a generic 500.
+                    self._send_json(409, {"status": "refused", "reason": "tab_limit",
+                                          "max": e.max_tabs, "tabs": e.tabs})
+                except _HostTimeout as e:
+                    # PF-bug-13: the open-file contract documents a 504 on
+                    # timeout; the body is the host's own timeout payload.
+                    self._send_json(504, e.payload)
                 except Exception as e:
                     self._send_json(500, {"error": str(e)})
 
@@ -1072,13 +1122,39 @@ class WebServer:
             return 100
         return min(cls.ALLOWED_SCALES, key=lambda a: (abs(a - n), a))
 
+    def _host_control_base(self) -> str:
+        """Base URL (``http://127.0.0.1:<port>``) of the host control API, or "".
+
+        Single source of truth for the control port (PF-bug-10): prefer the
+        live bridge attribute (`_host_control_port`, set by ui_host's
+        ``--control-port``), then config ``host.control_port``, then the
+        historical 8790 default. A non-positive port means "no host".
+        """
+        ctrl = getattr(self._bridge, "_host_control_port", None)
+        cfg = getattr(self._bridge, "_config", {}) or {}
+        cp = ctrl or (cfg.get("host", {}) or {}).get("control_port") or 8790
+        try:
+            cp = int(cp)
+        except (TypeError, ValueError):
+            cp = 8790
+        if cp <= 0:
+            return ""
+        return "http://127.0.0.1:%d" % cp
+
     def _apply_window_settings(self, w):
         """Best-effort: push the toggles to the running host's control API so a
         change applies live. Absent host => the value persists and the next
-        launch honours it (the host reads `window` from config at startup)."""
+        launch honours it (the host reads `window` from config at startup).
+
+        PF-bug-10: the base URL (and thus the control port) comes from
+        ``_host_control_base()``, not a hardcoded 8790, so a host started on a
+        non-default ``--control-port`` receives the live apply.
+        """
         import urllib.request
         import urllib.parse
-        base = "http://127.0.0.1:8790"
+        base = self._host_control_base()
+        if not base:
+            return
         q = urllib.parse.urlencode({
             "ontop": "1" if w.get("ontop", True) else "0",
             "remember": "1" if w.get("remember", False) else "0",
@@ -1919,30 +1995,36 @@ class WebServer:
         if path == "/api/host/open-file" and method == "POST":
             import urllib.request as _u
             import urllib.error as _ue
-            base = "http://127.0.0.1:8790"
-            ctrl = getattr(bridge, "_host_control_port", None)
-            cfg2 = getattr(bridge, "_config", {}) or {}
-            cp = ctrl or (cfg2.get("host", {}) or {}).get("control_port") or 8790
-            if int(cp) <= 0:
+            # PF-bug-10: the same port resolution the window live-apply uses, so
+            # neither route hardcodes 8790.
+            base = self._host_control_base()
+            if not base:
                 return {"ok": False, "available": False, "error": "host unavailable"}
-            url = "%s:%d/open-file" % (base.rsplit(":", 1)[0], int(cp))
+            url = base + "/open-file"
+            payload = None
             try:
                 req = _u.Request(url, method="GET")
                 with _u.urlopen(req, timeout=124.0) as resp:
                     body = resp.read().decode("utf-8", "replace")
-                    try:
-                        return json.loads(body or "{}")
-                    except ValueError:
-                        return {"ok": False, "available": True, "error": "bad host response"}
+                try:
+                    payload = json.loads(body or "{}")
+                except ValueError:
+                    return {"ok": False, "available": True, "error": "bad host response"}
             except _ue.HTTPError as exc:
                 # The host answered with an error status (e.g. its own 504).
                 try:
-                    return json.loads(exc.read().decode("utf-8", "replace") or "{}")
+                    payload = json.loads(exc.read().decode("utf-8", "replace") or "{}")
                 except Exception:
                     return {"ok": False, "available": True, "error": "host error"}
             except Exception:
                 # Connection refused / host not running.
                 return {"ok": False, "available": False, "error": "host unavailable"}
+            # PF-bug-13: the frozen contract documents a timeout as HTTP 504.
+            # Honour it (body unchanged) instead of a 200 whose status
+            # contradicts the documented failure shape.
+            if isinstance(payload, dict) and payload.get("error") == "timeout":
+                raise _HostTimeout(payload)
+            return payload
 
 
         # ─── Soundboard tabs (mirrors getSoundboardTabNames / add/delete/rename) ───
@@ -1962,7 +2044,14 @@ class WebServer:
                     "counts": counts}
 
         if path == "/api/soundboard/tab/add" and method == "POST":
-            index = bridge.addSoundboardTab()
+            # The backend is the authority on the tab cap (PF-hardening-6 /
+            # PF-bug-15). Convert its named refusal into a 409 instead of
+            # letting it surface as a generic 500.
+            from .soundboard import TabLimitReached
+            try:
+                index = bridge.addSoundboardTab()
+            except TabLimitReached as e:
+                raise _TabLimitRefused(e.max_tabs, bridge.getSoundboardTabNames())
             self._nudge_soundboard_tabs()
             return {"status": "ok", "index": index,
                     "tabs": bridge.getSoundboardTabNames()}
