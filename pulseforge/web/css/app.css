@@ -15,7 +15,7 @@ html[data-theme="light"] #aurora{opacity:.5}
 #frame{flex:0 0 auto;display:flex;flex-direction:column;border:1px solid var(--line2);
   border-radius:var(--r);overflow:hidden;background:linear-gradient(180deg,var(--win),var(--bg));box-shadow:var(--shadow)}
 html[data-finish="blur"] #frame{
-  background:linear-gradient(180deg,rgba(18,22,29,.72),rgba(11,13,17,.78));
+  background:linear-gradient(180deg,color-mix(in srgb,var(--win) 72%,transparent),color-mix(in srgb,var(--bg) 78%,transparent));
   backdrop-filter:blur(22px) saturate(140%);-webkit-backdrop-filter:blur(22px) saturate(140%)}
 
 /* titlebar */
@@ -35,7 +35,7 @@ html[data-finish="blur"] #frame{
 .tbtn2{height:31px;padding:0 12px;border-radius:10px;background:rgba(255,255,255,.045);border:1px solid var(--line);
   font-size:11px;color:var(--txd);display:flex;align-items:center;gap:6px;transition:.15s}
 .tbtn2:hover{background:rgba(255,255,255,.09);color:var(--tx)}
-.tbtn2.rec{background:rgba(255,107,122,.14);border-color:rgba(255,107,122,.42);color:var(--red);font-weight:750}
+.tbtn2.rec{background:rgba(255,107,122,.14);border-color:rgba(255,107,122,.42);color:var(--red-ink);font-weight:750}
 .tbtn2.rec .d{width:8px;height:8px;border-radius:50%;background:var(--red);box-shadow:0 0 8px var(--red);animation:pulse 1.1s ease-in-out infinite}
 @keyframes pulse{0%,100%{opacity:1}50%{opacity:.28}}
 .dot{width:10px;height:10px;border-radius:50%;background:var(--green);box-shadow:0 0 9px var(--green);flex:0 0 auto}
@@ -57,7 +57,7 @@ html[data-finish="blur"] #frame{
 .fwrap{display:flex;gap:5px;justify-content:center;flex:0 0 auto;align-items:flex-start}
 .fcol{display:flex;flex-direction:column;align-items:center;gap:4px;flex:0 0 auto;width:50px}
 .fcLab{font-size:9px;font-weight:800;letter-spacing:.4px;color:var(--txf)}
-.fcLab.m{color:var(--green)} .fcLab.s{color:var(--ac)}
+.fcLab.m{color:var(--green-ink)} .fcLab.s{color:var(--ac)}
 /* meter height is CLAMPED in JS (fitMeters) — it must never balloon
    when the window is tall, and never collapse when it is short */
 .vbar{width:14px;flex:0 0 auto;height:var(--meter-h,128px);
@@ -81,8 +81,8 @@ html[data-finish="blur"] #frame{
 .tbtn{flex:1;font-size:8px;font-weight:800;letter-spacing:.3px;padding:5px 0;border-radius:7px;
   background:rgba(255,255,255,.05);border:1px solid var(--line);color:var(--txf);transition:.15s}
 .tbtn:hover{background:rgba(255,255,255,.1);color:var(--txd)}
-.tbtn.on.g{background:rgba(111,214,138,.16);border-color:rgba(111,214,138,.5);color:var(--green)}
-.tbtn.on.r{background:rgba(255,107,122,.16);border-color:rgba(255,107,122,.5);color:var(--red)}
+.tbtn.on.g{background:rgba(111,214,138,.16);border-color:rgba(111,214,138,.5);color:var(--green-ink)}
+.tbtn.on.r{background:rgba(255,107,122,.16);border-color:rgba(255,107,122,.5);color:var(--red-ink)}
 .gear{text-align:center;font-size:11px;color:var(--txf);cursor:pointer;transition:.15s}
 .gear:hover{color:var(--ac)}
 
@@ -202,12 +202,12 @@ html[data-theme="light"] .arow:hover{background:rgba(0,0,0,.04)}
 .rtitem .rck{color:var(--ac);font-weight:700;flex:0 0 auto}
 .rtitem.on{color:var(--tx)}
 .rtitem.hl{background:rgba(255,255,255,.09);color:var(--tx);outline:var(--focus-w,2px) solid var(--focus-ring,var(--ac));outline-offset:-2px}
-.rec{display:flex;align-items:center;gap:8px;font-size:11px;color:var(--red);font-weight:750}
+.rec{display:flex;align-items:center;gap:8px;font-size:11px;color:var(--red-ink);font-weight:750}
 .lamp{width:8px;height:8px;border-radius:50%;background:var(--red);box-shadow:0 0 9px var(--red);animation:pulse 1.1s ease-in-out infinite}
 .chchips{display:flex;gap:5px;flex-wrap:wrap}
 .chchip{display:flex;align-items:center;gap:6px;padding:5px 11px;border-radius:8px;font-size:11px;font-weight:650;
   background:rgba(255,255,255,.05);border:1px solid var(--line);color:var(--txd)}
-.chchip.on{background:rgba(111,214,138,.13);border-color:rgba(111,214,138,.4);color:var(--green)}
+.chchip.on{background:rgba(111,214,138,.13);border-color:rgba(111,214,138,.4);color:var(--green-ink)}
 .chchip i{width:6px;height:6px;border-radius:50%;background:currentColor}
 
 /* ── rail bookmarks ── */
@@ -245,7 +245,7 @@ html[data-theme="light"] .arow:hover{background:rgba(0,0,0,.04)}
 .ph2:active{cursor:grabbing}
 .ph2 .t2{font-size:14px;font-weight:700;flex:1 1 auto}
 .ph2 .x{font-size:14px;color:var(--txf);padding:2px 6px;border-radius:6px}
-.ph2 .x:hover{color:var(--red);background:rgba(255,107,122,.12)}
+.ph2 .x:hover{color:var(--red-ink);background:rgba(255,107,122,.12)}
 .pb{padding:12px;display:flex;flex-direction:column;gap:11px;overflow-y:auto;max-height:70vh}
 .meta{display:flex;gap:6px;flex-wrap:wrap}
 .chip{font-size:10px;padding:4px 11px;border-radius:999px;background:rgba(255,255,255,.045);border:1px solid var(--line);color:var(--txd)}
@@ -268,8 +268,8 @@ html[data-theme="light"] .rack{background:rgba(0,0,0,.03)}
 .ms{display:flex;gap:4px}
 .msb{width:26px;height:23px;border-radius:6px;font-size:10px;font-weight:800;background:rgba(255,255,255,.05);
   border:1px solid var(--line);color:var(--txf);display:grid;place-items:center}
-.msb.s.on{background:rgba(227,178,97,.2);border-color:rgba(227,178,97,.55);color:var(--amber)}
-.msb.m.on{background:rgba(255,107,122,.18);border-color:rgba(255,107,122,.5);color:var(--red)}
+.msb.s.on{background:rgba(227,178,97,.2);border-color:rgba(227,178,97,.55);color:var(--amber-ink)}
+.msb.m.on{background:rgba(255,107,122,.18);border-color:rgba(255,107,122,.5);color:var(--red-ink)}
 .rfoot{display:flex;align-items:center;gap:10px;padding:6px 4px 1px;font-size:10px;color:var(--txf)}
 .rfoot b{color:var(--ac)}
 .waved{position:relative;height:106px;background:rgba(0,0,0,.36);border:1px solid var(--line);border-radius:11px;overflow:hidden}
@@ -293,8 +293,8 @@ html[data-theme="light"] .trimz{background:rgba(120,130,150,.35)}
   border:1px solid var(--line);color:var(--txd);transition:.15s}
 .btn:hover{background:rgba(255,255,255,.1);color:var(--tx)}
 .btn.pri{background:color-mix(in srgb,var(--ac) 18%,transparent);border-color:color-mix(in srgb,var(--ac) 50%,transparent);color:var(--ac)}
-.btn.ok{background:rgba(111,214,138,.15);border-color:rgba(111,214,138,.45);color:var(--green)}
-.btn.dng{background:rgba(255,107,122,.14);border-color:rgba(255,107,122,.42);color:var(--red)}
+.btn.ok{background:rgba(111,214,138,.15);border-color:rgba(111,214,138,.45);color:var(--green-ink)}
+.btn.dng{background:rgba(255,107,122,.14);border-color:rgba(255,107,122,.42);color:var(--red-ink)}
 .divider{height:1px;background:var(--line);margin:1px 0}
 .namein{flex:1 1 auto;background:rgba(255,255,255,.05);border:1px solid var(--line);border-radius:8px;color:var(--tx);
   font-size:11px;padding:8px 11px;min-width:0}
@@ -370,9 +370,9 @@ html[data-theme="light"] .swpill{background:rgba(0,0,0,.03)}
 @keyframes slideIn{from{opacity:0;transform:translateX(20px)}to{opacity:1;transform:none}}
 .toast.out{animation:slideOut .22s ease forwards}
 @keyframes slideOut{to{opacity:0;transform:translateX(20px)}}
-.toast.ok{border-color:rgba(111,214,138,.4)} .toast.ok .i{color:var(--green)}
+.toast.ok{border-color:rgba(111,214,138,.4)} .toast.ok .i{color:var(--green-ink)}
 .toast.info{border-color:color-mix(in srgb,var(--ac) 40%,transparent)} .toast.info .i{color:var(--ac)}
-.toast.err{border-color:rgba(255,107,122,.4)} .toast.err .i{color:var(--red)}
+.toast.err{border-color:rgba(255,107,122,.4)} .toast.err .i{color:var(--red-ink)}
 
 /* ── appearance controls (in the Settings wing pane; the old #tmenu
    popover was retired when customisation moved into the wing) ── */
@@ -607,7 +607,7 @@ html[data-popout] .ph2 .x:hover { background: var(--red); border-color: var(--re
   color:var(--txf);border:1px solid var(--line);background:rgba(255,255,255,.04);flex:0 0 auto;transition:.14s}
 .sbicon:hover{color:var(--ac);border-color:color-mix(in srgb,var(--ac) 40%,transparent);
   background:color-mix(in srgb,var(--ac) 10%,transparent)}
-.sbicon.sbdanger:hover{color:var(--red);border-color:rgba(255,107,122,.45);background:rgba(255,107,122,.12)}
+.sbicon.sbdanger:hover{color:var(--red-ink);border-color:rgba(255,107,122,.45);background:rgba(255,107,122,.12)}
 .sbarrow{width:34px;height:34px;border-radius:9px;display:grid;place-items:center;font-size:16px;line-height:1;
   background:rgba(255,255,255,.05);border:1px solid var(--line);color:var(--txd);flex:0 0 auto;transition:.14s}
 .sbarrow:hover{background:rgba(255,255,255,.11);color:var(--tx)}
@@ -707,9 +707,9 @@ html[data-theme="dark"] .aurora-host i{mix-blend-mode:screen}
 .sbmix{display:flex;align-items:center;gap:7px;padding:6px 12px;border-radius:999px;font-size:11px;font-weight:700;
   border:1px solid transparent;background:rgba(255,255,255,.05);color:var(--txd);transition:.15s;flex:0 0 auto}
 .sbmix .mixled{width:8px;height:8px;border-radius:50%;background:currentColor;box-shadow:0 0 8px currentColor;flex:0 0 auto}
-.sbmix.on{color:var(--green);border-color:rgba(111,214,138,.5);background:rgba(111,214,138,.13)}
+.sbmix.on{color:var(--green-ink);border-color:rgba(111,214,138,.5);background:rgba(111,214,138,.13)}
 .sbmix.on .mixled{animation:pulse 1.6s ease-in-out infinite}
-.sbmix.off{color:var(--red);border-color:rgba(255,107,122,.45);background:rgba(255,107,122,.12)}
+.sbmix.off{color:var(--red-ink);border-color:rgba(255,107,122,.45);background:rgba(255,107,122,.12)}
 .sbmixstate{font-size:9.5px;color:var(--txf)}
 .sbmixnote{font-size:9.5px;color:var(--txf);text-align:right;flex:1 1 auto;min-width:0;overflow:hidden;
   text-overflow:ellipsis;white-space:nowrap}
@@ -834,7 +834,7 @@ html[data-popout] .sbowl{inset:var(--gutter);border-radius:var(--r)}
 .sbp-cnt{font-size:9px;color:var(--txf);border:1px solid var(--line);border-radius:6px;
   padding:0 5px;flex:0 0 auto}
 .sbp-rx{font-size:10px;color:var(--txf);flex:0 0 auto;padding:2px 4px;border-radius:5px}
-.sbp-rx:hover{color:var(--red);background:rgba(255,107,122,.14)}
+.sbp-rx:hover{color:var(--red-ink);background:rgba(255,107,122,.14)}
 .sbp-add{margin-top:9px;flex:0 0 auto;font-size:11px;font-weight:700;padding:9px;border-radius:9px;
   cursor:pointer;color:var(--ac);background:color-mix(in srgb,var(--ac) 9%,transparent);
   border:1px dashed color-mix(in srgb,var(--ac) 40%,transparent)}
@@ -899,7 +899,7 @@ html[data-popout][data-pfview] .pop.show{top:calc(var(--gutter) + 44px) !importa
 
 /* ── 2. EDITOR META / MODE ──────────────────────────────────────────────── */
 .kind{color:var(--ac);border-color:color-mix(in srgb,var(--ac) 35%,transparent)}
-.kind.user{color:var(--violet);border-color:color-mix(in srgb,var(--violet) 35%,transparent)}
+.kind.user{color:var(--violet-ink);border-color:color-mix(in srgb,var(--violet) 35%,transparent)}
 .modebar{display:flex;gap:6px;align-items:center}
 .mbtn{font-size:11px;padding:5px 11px;border-radius:9px;background:var(--s1);border:1px solid var(--line);
   color:var(--txd);cursor:pointer}
@@ -922,8 +922,8 @@ html[data-popout][data-pfview] .pop.show{top:calc(var(--gutter) + 44px) !importa
 .rlv{width:38px;font-size:10.5px;color:var(--txd);text-align:right;flex:0 0 auto}
 .rtog,.rso{font-size:9.5px;padding:3px 8px;border-radius:7px;background:var(--s2);
   border:1px solid var(--line);color:var(--txf);cursor:pointer;flex:0 0 auto}
-.rtog.on{background:rgba(111,214,138,.16);border-color:rgba(111,214,138,.4);color:var(--green)}
-.rso.on{background:rgba(227,178,97,.18);border-color:rgba(227,178,97,.45);color:var(--amber)}
+.rtog.on{background:rgba(111,214,138,.16);border-color:rgba(111,214,138,.4);color:var(--green-ink)}
+.rso.on{background:rgba(227,178,97,.18);border-color:rgba(227,178,97,.45);color:var(--amber-ink)}
 
 /* ── 4. MIX WAVEFORM — trim handles ──────────────────────────────────────── */
 #popClip .waved .bars i{background:linear-gradient(180deg,var(--ac),color-mix(in srgb,var(--ac) 30%,transparent));min-height:2px}
@@ -962,7 +962,7 @@ html[data-popout][data-pfview] .pop.show{top:calc(var(--gutter) + 44px) !importa
 .gv{width:52px;text-align:right;font-size:11.5px;flex:0 0 auto}
 .btn.ghost{background:transparent;color:var(--txf)}
 .btn[disabled]{opacity:.4;cursor:default}
-.btn.on{background:rgba(111,214,138,.18);border-color:rgba(111,214,138,.45);color:var(--green)}
+.btn.on{background:rgba(111,214,138,.18);border-color:rgba(111,214,138,.45);color:var(--green-ink)}
 
 /* ── 6. IN-PAGE MENUS (memory drop-down / export) — NEVER a native select ──
    Built only on click, so nothing here paints at rest. */
@@ -999,7 +999,7 @@ html[data-popout][data-pfview] .pop.show{top:calc(var(--gutter) + 44px) !importa
    see the header note — do not put both classes on one node) */
 .chc{font-size:11px;padding:6px 12px;border-radius:10px;background:var(--s1);
   border:1px solid var(--line);color:var(--txf);cursor:pointer;display:flex;gap:6px;align-items:center}
-.chc.on{background:rgba(111,214,138,.14);border-color:rgba(111,214,138,.42);color:var(--green)}
+.chc.on{background:rgba(111,214,138,.14);border-color:rgba(111,214,138,.42);color:var(--green-ink)}
 .chc .d{width:6px;height:6px;border-radius:50%;background:currentColor}
 
 /* ── 8. EXPORT PLACEMENT AFFORDANCE (reserved for D) ──────────────────────
@@ -1007,7 +1007,7 @@ html[data-popout][data-pfview] .pop.show{top:calc(var(--gutter) + 44px) !importa
    move an existing pad. */
 .padgrid{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}
 .pad.place{border-color:var(--amber);box-shadow:0 0 0 1px var(--amber) inset,0 0 14px -2px rgba(227,178,97,.5)}
-.pad.place::after{content:"place";position:absolute;bottom:5px;font-size:9px;color:var(--amber);letter-spacing:.1em}
+.pad.place::after{content:"place";position:absolute;bottom:5px;font-size:9px;color:var(--amber-ink);letter-spacing:.1em}
 
 /* ══════════════════════════════════════════════════════════════════════════
    CLIP EDITOR REDESIGN (2026-10-19) — v6 mock PORT (region model).
@@ -1022,14 +1022,18 @@ html[data-popout][data-pfview] .pop.show{top:calc(var(--gutter) + 44px) !importa
    `.conf`/`.menu` are HOST window+tabs chrome, kept port-native (the mock models
    the surface, not the OS window). .waved/.trimz/.trimh keep the geometry
    clip.js writes to (they live inside `.wavetrack`). */
-#popClip{--bg:#0B0D11;--win:#12161d;--s1:#161a22;--s2:#1b2029;--s3:#232a35;
- --line:rgba(255,255,255,.07);--line2:rgba(255,255,255,.13);
- /* verifier nit 2: keep #popClip's dark island in sync with :root's text
-    tokens. It previously re-declared the OLD --txf/#5f6774, leaving the clip
-    editor below AA after PF-visual-2. Values are restated (not inherited) so a
-    light-theme document still gets dark-island text on #popClip's dark surfaces. */
- --tx:#D3DAE3;--txd:#A6AFBD;--txf:#8A93A3;--ac:#9CD4F7;--acd:#3DAEE9;
- --amber:#E3B261;--green:#6FD68A;--red:#FF6B7A;--violet:#B18CF7;--r:16px;
+/* PF-visual-12: #popClip used to re-declare the WHOLE palette (a second source
+   of truth that silently drifted from :root and, being restated, never picked up
+   the light theme — it stayed a dark island with no light override). It now only
+   keeps its own --r (the editor is a 16px-radius surface; the app is 17px) and
+   otherwise INHERITS :root/tokens.css. In dark theme every inherited value is
+   byte-identical to the old restatement (verified: --bg/--win/--s1/--s2/--s3,
+   --line/--line2, --tx/--txd/--txf, --ac/--acd, --amber/--green/--red/--violet),
+   so no dark pixel moves; in light theme it correctly becomes a light surface
+   and follows accent switching for the first time. The semantic label colours
+   below use the *-ink tokens, which are base-equal in dark and darkened in
+   light, so the light clip editor keeps AA. */
+#popClip{--r:16px;
  font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Inter,Roboto,sans-serif;color:var(--tx)}
 #popClip .pb{flex:1 1 auto;min-height:0;padding:12px;display:flex;flex-direction:column;gap:10px;background:var(--bg);overflow:hidden}
 #popClip .sec{font-size:9.5px;letter-spacing:.16em;color:var(--txf);text-transform:uppercase;font-weight:700}
@@ -1039,12 +1043,12 @@ html[data-popout][data-pfview] .pop.show{top:calc(var(--gutter) + 44px) !importa
 #popClip .sp{flex:1 1 auto}
 #popClip .chip{font-size:10.5px;padding:3px 9px;border-radius:8px;background:var(--s2);border:1px solid var(--line);color:var(--txd);white-space:nowrap}
 #popClip .chip.kind{color:var(--ac);border-color:color-mix(in srgb,var(--ac) 35%,transparent);cursor:pointer}
-#popClip .chip.kind.user{color:var(--violet);border-color:color-mix(in srgb,var(--violet) 35%,transparent)}
-#popClip .chip.src{color:var(--amber);border-color:color-mix(in srgb,var(--amber) 35%,transparent)}
+#popClip .chip.kind.user{color:var(--violet-ink);border-color:color-mix(in srgb,var(--violet) 35%,transparent)}
+#popClip .chip.src{color:var(--amber-ink);border-color:color-mix(in srgb,var(--amber) 35%,transparent)}
 #popClip .btn{font-size:11px;padding:6px 12px;border-radius:9px;background:var(--s2);border:1px solid var(--line);color:var(--txd);cursor:pointer;transition:.12s}
 #popClip .btn:hover{border-color:var(--line2);color:var(--tx)}
-#popClip .btn.pri{background:linear-gradient(145deg,var(--ac),var(--acd));color:#06121c;border:0;font-weight:700}
-#popClip .btn.dng{color:var(--red);border-color:rgba(255,107,122,.35)}
+#popClip .btn.pri{background:linear-gradient(145deg,var(--ac),var(--acd));color:var(--ac-contrast);border:0;font-weight:700}
+#popClip .btn.dng{color:var(--red-ink);border-color:rgba(255,107,122,.35)}
 #popClip .btn.ghost{background:transparent}
 #popClip .btn.sm{padding:4px 9px;font-size:10px}
 #popClip .rackhead{display:flex;align-items:center;gap:8px;cursor:pointer;user-select:none;flex:0 0 auto}
@@ -1061,8 +1065,8 @@ html[data-popout][data-pfview] .pop.show{top:calc(var(--gutter) + 44px) !importa
 #popClip .rlev{flex:1 1 auto;min-width:100px}
 #popClip .rlv{width:44px;font-size:10px;color:var(--txd);text-align:right;flex:0 0 auto}
 #popClip .rtog,#popClip .rso{font-size:9.5px;font-weight:800;padding:5px 9px;border-radius:7px;background:var(--s3);border:1px solid var(--line);color:var(--txf);cursor:pointer;flex:0 0 auto}
-#popClip .rtog.on{background:rgba(111,214,138,.16);border-color:rgba(111,214,138,.5);color:var(--green)}
-#popClip .rso.on{background:rgba(227,178,97,.18);border-color:rgba(227,178,97,.55);color:var(--amber)}
+#popClip .rtog.on{background:rgba(111,214,138,.16);border-color:rgba(111,214,138,.5);color:var(--green-ink)}
+#popClip .rso.on{background:rgba(227,178,97,.18);border-color:rgba(227,178,97,.55);color:var(--amber-ink)}
 #popClip .usernote{padding:8px 11px;border:1px dashed var(--line2);border-radius:10px;font-size:11px;color:var(--txd);flex:0 0 auto}
 #popClip #usernote{flex:1 1 auto;min-height:0;display:none;flex-direction:column;gap:8px}
 #popClip #usernote.show{display:flex}
@@ -1151,9 +1155,9 @@ html[data-popout][data-pfview] .pop.show{top:calc(var(--gutter) + 44px) !importa
 /* the identity row IS the plain flex row (not the base .row card) */
 #popClip .ed-ident{display:flex;align-items:center;gap:6px;flex:0 0 auto;flex-wrap:wrap;background:none;border:0;border-radius:0;padding:0}
 .btn.sm{font-size:10.5px;font-weight:650;padding:5px 10px;border-radius:8px}
-.chip.src{color:var(--amber);border-color:color-mix(in srgb,var(--amber) 35%,transparent)}
+.chip.src{color:var(--amber-ink);border-color:color-mix(in srgb,var(--amber) 35%,transparent)}
 .chip.kind{color:var(--ac);border-color:color-mix(in srgb,var(--ac) 35%,transparent);cursor:pointer}
-.chip.kind.user{color:var(--violet);border-color:color-mix(in srgb,var(--violet) 35%,transparent)}
+.chip.kind.user{color:var(--violet-ink);border-color:color-mix(in srgb,var(--violet) 35%,transparent)}
 /* single-clip card: the card itself is the flex column; scrow is the row */
 #popClip .usernote{flex:1 1 auto;min-height:0;display:flex;flex-direction:column;gap:8px;justify-content:center}
 #popClip .usernote .scrow{flex:0 0 auto;height:56px;background:var(--s2);border:1px solid var(--line);border-radius:10px;
