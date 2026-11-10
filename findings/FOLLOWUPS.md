@@ -186,6 +186,26 @@ next wave.
 
 ---
 
+### PF-followup-11 — Gate guard: anchor `DEF_RE` (nested defs) + static-scope limits
+- **severity**: low
+- **concern**: analysis
+- **location**: tools/api_smoke.py (`DEF_RE`)
+- **evidence**: Verifier final verdict (`findings/verify/gate-strength.md`):
+  `DEF_RE` matches `def` at any indentation, so a nested `def` inside a bridge
+  method can resolve a ghost slot → a renamed slot could be masked by a nested
+  function of the same name. No live collision today (only `_recover`/`_try`/
+  `_wait_and_create` are nested). Template-literal client paths and bracket
+  bridge calls are also invisible (inherent static scope), and `setattr`/base-class
+  slots are false positives (safe direction).
+- **why**: The guard is the safety net for everything else; a false negative here
+  is the worst class. Low realism, but cheap to tighten.
+- **fix**: Anchor `DEF_RE` to class-body indentation (or parse with `ast`).
+- **gate_risk**: low
+- **needs_runtime**: no
+- **status**: open
+
+---
+
 ### PF-followup-2 — Scalar-param validation must be exhaustive, not per-route
 - **severity**: low
 - **concern**: hardening
