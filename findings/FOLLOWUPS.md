@@ -148,6 +148,24 @@ next wave.
 
 ---
 
+### PF-followup-9 — Output-sync guard residuals (non-blocking, self-healing)
+- **severity**: low
+- **concern**: bug
+- **location**: pulseforge/web/js/panels/soundboard.js, pulseforge/web/js/shell/settings.js (output/main-mix sync guard)
+- **evidence**: Verifier final verdict (`findings/verify/bug-bridge.md`, pass 4):
+  a dropped hydrate discards its sibling `main_mix` field (per-field application
+  would need per-field write markers); a hung write freezes hydrates up to the
+  bounded 5 s AbortController timeout; the exported direct setters bypass
+  `settings.state.out` (no caller today); a stale failed POST can still toast.
+- **why**: Each is transient/self-healing and no reachable correctness bug.
+- **fix**: Split write markers per field if sibling-field application is wanted;
+  have exported setters update the settings state; suppress the stale toast.
+- **gate_risk**: low
+- **needs_runtime**: no
+- **status**: open
+
+---
+
 ### PF-followup-2 — Scalar-param validation must be exhaustive, not per-route
 - **severity**: low
 - **concern**: hardening
