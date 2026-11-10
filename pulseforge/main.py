@@ -2232,12 +2232,12 @@ def main():
     app.setOrganizationName("PulseForge")
     app.setQuitOnLastWindowClosed(False)  # Keep running when window is closed to tray
 
-    # Set application icon
+    # Set application icon (resolve relative to the package; no dev-machine path)
     icon_path = Path(__file__).parent / "Icon.png"
-    if not icon_path.exists():
-        icon_path = Path("/home/snow/.openclaw/workspace/sonar-linux/Icon.png")
     if icon_path.exists():
         app.setWindowIcon(QIcon(str(icon_path)))
+    else:
+        app.setWindowIcon(QIcon.fromTheme("pulseforge"))
 
     bridge = PulseForgeBridge()
 
@@ -2301,13 +2301,10 @@ def main():
 
     # ─── System tray icon ───
     icon_path = Path(__file__).parent / "Icon.png"
-    if not icon_path.exists():
-        # Fallback: check workspace
-        icon_path = Path("/home/snow/.openclaw/workspace/sonar-linux/Icon.png")
-    if not icon_path.exists():
-        icon_path = Path("pulseforge")  # theme icon name
-
-    tray_icon = QIcon(str(icon_path)) if icon_path.suffix == ".png" else QIcon.fromTheme("pulseforge")
+    if icon_path.exists():
+        tray_icon = QIcon(str(icon_path))
+    else:
+        tray_icon = QIcon.fromTheme("pulseforge")
 
     tray = QSystemTrayIcon(tray_icon, app)
     tray.setToolTip("PulseForge — Virtual Audio Mixer")
