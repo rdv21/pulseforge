@@ -291,6 +291,17 @@ class PulseForgeBridge(QObject):
         # Create virtual Audio/Source from stream mix (for OBS/streaming apps)
         pw.create_stream_virtual_source()
 
+        # Sanitize a persisted stream OUTPUT target: it must name a real sink
+        # (see setStreamDevice). A source name here (e.g.
+        # output.pulseforge_stream_input) is a stale bad value whose loopback
+        # would fall back to the default sink and echo the stream mix into the
+        # main mix.
+        bad_stream = self._config.get("devices", {}).get("stream")
+        if bad_stream and not any(s.name == bad_stream for s in pw.list_sinks()):
+            print(f"  Cleanup: clearing invalid stream target '{bad_stream}'")
+            self._config["devices"]["stream"] = None
+            config.save_config(self._config)
+
         # Create loopbacks: game/chat/media/aux → gaming
         gaming_internal = pw._VIRTUAL_SINK_INTERNAL["gaming"]
         existing_loopbacks = pw.list_loopbacks()
@@ -1617,23 +1628,42 @@ class PulseForgeBridge(QObject):
 
     @Slot(int, str)
     def setStreamDevice(self, node_id: int, name: str):
-        """Change the stream output device — reroutes the stream mix to the new sink."""
+        """Change the stream output device — reroutes the stream mix to the new sink.
+
+        `pulseforge_stream` is a SINK, so its output target must ALSO be a sink.
+        The selector, however, is populated from SOURCES (`getStreamDevices`
+        lists capture sources such as `output.pulseforge_stream_input`) because
+        those are what OBS *captures*. Persisting a source here used to arm a
+        broken route: `module-loopback` cannot bind a source output to a source
+        sink, so it silently fell back to the default sink (`pulseforge_gaming`)
+        and summed the stream mix back into the MAIN mix — the reported
+        "double audio". Refuse non-sink targets instead; `None`/`""` clears.
+        """
         stream_internal = pw._VIRTUAL_SINK_INTERNAL.get("stream", "pulseforge_stream")
         stream_monitor = pw.get_sink_monitor_source(stream_internal) or f"{stream_internal}.monitor"
 
-        # Remove old stream → target loopback
-        old_target = self._config.get("devices", {}).get("stream", "")
-        if old_target:
-            for idx, src, sink in pw.list_loopbacks():
-                if src == stream_monitor:
-                    pw.remove_loopback_ramped(idx, ramp_ms=100)
+        # Remove any existing stream → target loopback (there should be at most
+        # one; remove-then-create so a re-select cannot stack).
+        for idx, src, sink in pw.list_loopbacks():
+            if src == stream_monitor:
+                pw.remove_loopback_ramped(idx, ramp_ms=100)
 
-        if name and name != "None" and node_id >= 0:
-            # Create new loopback: stream monitor → target sink
-            pw.create_loopback(stream_monitor, name,
+        # A stream output target must be a real SINK. Reject a source (or any
+        # unknown name) rather than letting module-loopback fall back to the
+        # default sink and echo the stream mix into the main mix.
+        target = name or ""
+        if target == "None":
+            target = ""
+        if target and not any(s.name == target for s in pw.list_sinks()):
+            self.statusMessage.emit(
+                f"Stream target '{target}' is not an output device — ignored")
+            target = ""
+
+        if target:
+            pw.create_loopback(stream_monitor, target,
                                 initial_volume=0.0, ramp_to=1.0, ramp_ms=150)
 
-        self._config["devices"]["stream"] = name if name != "None" else None
+        self._config["devices"]["stream"] = target or None
         config.save_config(self._config)
 
     @Slot(str, str, int)
