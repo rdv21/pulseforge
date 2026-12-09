@@ -86,6 +86,19 @@ class TabLimitReached(Exception):
 #   ~/.local/share/pulseforge/clips/<id>/<channel>.wav   (PF multichannel only)
 SESSION_KEEP = 10
 
+# Fallback channel -> (monitor_source, channels) map used when the recorder
+# source map was never registered (e.g. recording was disabled at boot, so
+# start_all_recording() returned before storing it). Mirrors main.py's startup
+# map exactly, so a capture-wing chip can still start a recorder on demand
+# instead of failing with 'no source known for channel' (R8).
+_DEFAULT_CHANNEL_MONITORS = {
+    "game":  ("pulseforge_game.monitor", 2),
+    "chat":  ("pulseforge_chat.monitor", 2),
+    "media": ("pulseforge_media.monitor", 2),
+    "aux":   ("pulseforge_aux.monitor", 2),
+    "mic":   ("pulseforge.mic.processed", 1),
+}
+
 
 @dataclass
 class SoundSlot:
@@ -695,6 +708,58 @@ class ClipSessionStore:
               f"({len(channels)} ch, {clip.duration:.1f}s)")
         return self._public_entry(manifest, target)
 
+    def update_pf_multichannel_state(self, session_id, clip: "MultiChannelClip") -> Optional[dict]:
+        """Persist the live edit state onto an EXISTING PF session (R3).
+
+        Rewrites only the manifest's edit-state keys (trim/gain/levels/exclude/
+        solo/channel_trims/edited) from ``clip`` — the stems stay exactly where
+        they are and ``seq``/``created``/``name`` are preserved, so saving does
+        not re-order the memory list or evict another entry. The rewrite is
+        crash-safe (temp file inside the entry dir, os.replace). Returns the
+        public entry, or None for an unknown/non-PF id or an empty clip.
+        """
+        if clip is None or not getattr(clip, "buffers", None):
+            return None
+        entry_dir = self._entry_dir(session_id)
+        if entry_dir is None or not entry_dir.is_dir():
+            return None
+        manifest = self._read_manifest(entry_dir)
+        if manifest is None or manifest.get("kind") != self.PF_MULTICHANNEL:
+            return None
+        channels = list(manifest.get("channels", []) or [])
+        if not channels:
+            return None
+        manifest["trim_start"] = float(clip.trim_start)
+        manifest["trim_end"] = float(clip.trim_end)
+        manifest["gain"] = float(clip.gain)
+        manifest["levels"] = {c: clip.level_of(c) for c in channels}
+        manifest["excluded"] = {c: clip.is_excluded(c) for c in channels}
+        manifest["soloed"] = {c: clip.is_soloed(c) for c in channels}
+        manifest["channel_trims"] = {
+            c: [clip.channel_trims[c][0], clip.channel_trims[c][1]]
+            for c in channels if c in clip.channel_trims
+        }
+        manifest["edited"] = self._manifest_edited(manifest)
+        tmp_path = ""
+        try:
+            fd, tmp_path = tempfile.mkstemp(prefix=".manifest-", suffix=".json",
+                                            dir=str(entry_dir))
+            with os.fdopen(fd, "w") as handle:
+                handle.write(json.dumps(manifest, indent=2))
+            os.replace(tmp_path, str(entry_dir / "manifest.json"))
+            tmp_path = ""  # consumed by os.replace
+        except Exception as e:
+            print(f"  Soundboard: session store — state update failed for "
+                  f"{entry_dir.name}: {e}")
+            return None
+        finally:
+            if tmp_path:
+                try:
+                    os.unlink(tmp_path)
+                except Exception:
+                    pass
+        return self._public_entry(manifest, entry_dir)
+
     def save_user_single(self, source_path: str, name: str = "", *,
                          duration: float = 0.0, trim_start: float = 0.0,
                          trim_end: float = None, gain: float = 1.0) -> Optional[dict]:
@@ -729,12 +794,19 @@ class ClipSessionStore:
         tmp = self.root / f".tmp-{session_id}"
         try:
             tmp.mkdir(parents=True, exist_ok=False)
+            # Re-registering an ALREADY-known file (e.g. a pad ✎ re-open) must
+            # NOT bump seq/created: that would jump the entry to the top of the
+            # memory list and could evict the oldest real capture just because a
+            # file was opened for editing. Preserve the original ordering.
+            existing_manifest = existing[0] if existing else None
             manifest = {
                 "id": session_id,
                 "kind": self.USER_SINGLE,
-                "seq": self._next_seq(),
+                "seq": int(existing_manifest.get("seq", 0) or 0) if existing_manifest
+                       else self._next_seq(),
                 "name": (name or "").strip() or path.stem,
-                "created": time.time(),
+                "created": float(existing_manifest.get("created", 0.0) or 0.0)
+                           if existing_manifest else time.time(),
                 "duration": duration,
                 "sample_rate": SAMPLE_RATE,
                 "channels": ["file"],
@@ -919,16 +991,42 @@ class ChannelRecorder:
                 stderr=subprocess.DEVNULL,
             )
 
+            # stop() may have raced us during startup (the 0.5s + up to 1.5s
+            # redirect window) — it would have seen _proc still None and
+            # returned, leaving this process to leak. Bail out here; the
+            # finally clause below terminates the process either way.
+            if not self._running:
+                return
+
             # Wait for pw-cat to create its source-output, then redirect
             time.sleep(0.5)
-            if not self._redirect_to_monitor(target, app_tag):
+            redirected = self._redirect_to_monitor(target, app_tag)
+            if not redirected:
                 # Retry a few times
                 for _ in range(5):
                     time.sleep(0.3)
                     if self._redirect_to_monitor(target, app_tag):
+                        redirected = True
                         break
-                else:
-                    print(f"  ChannelRecorder[{self.channel}]: failed to redirect to {target}")
+            if not redirected:
+                # NEVER keep recording the DEFAULT source (typically the
+                # physical mic) into this channel's ring buffer: a failed
+                # redirect would silently store default-source audio as e.g.
+                # 'game', and capture_all() would persist it as that channel's
+                # stem. Fail the recorder instead of recording the wrong source.
+                print(f"  ChannelRecorder[{self.channel}]: failed to redirect to "
+                      f"{target} — recorder stopped (refusing to capture the "
+                      f"default source)")
+                return
+
+            # Discard whatever the pre-redirect window captured from the
+            # default source (the ~0.5–2s startup audio) so the ring holds only
+            # audio routed from THIS channel's monitor, not stray default-source
+            # frames that would otherwise be frozen into a stem by capture_all().
+            with self._lock:
+                self._buf = bytearray(self._max_samples * 4)
+                self._write_pos = 0
+                self._filled = 0
 
             chunk_size = 480 * self.channels * 4  # 480 frames * Nch * 4 bytes (float32)
             while self._running and self._proc.poll() is None:
@@ -941,6 +1039,22 @@ class ChannelRecorder:
             print(f"  ChannelRecorder[{self.channel}]: capture error: {e}")
         finally:
             self._running = False
+            # R6: always reap the pw-cat process. stop() only terminates a
+            # process it can already see; a stop() that lands during the
+            # startup window (before _proc was set) would otherwise orphan this
+            # process, which keeps holding the monitor source. Terminating here
+            # is idempotent with the normal stop() path (poll() is not None).
+            proc = self._proc
+            if proc is not None:
+                try:
+                    if proc.poll() is None:
+                        proc.terminate()
+                        try:
+                            proc.wait(timeout=2)
+                        except Exception:
+                            proc.kill()
+                except Exception:
+                    pass
 
     def _write_bytes(self, data: bytes):
         """Append raw f32 bytes into the ring buffer (called under self._lock)."""
@@ -1698,8 +1812,18 @@ class SoundboardBackend:
                 return True
             mapping = dict(getattr(self, "_recorder_sources", None) or {})
             if channel not in mapping:
-                print(f"  Soundboard: no source known for channel '{channel}'")
-                return False
+                # Fall back to the built-in registry so a chip can start a
+                # recorder even when recording was disabled at boot (the source
+                # map was never stored). Rejects an unknown channel (R8).
+                fallback = _DEFAULT_CHANNEL_MONITORS.get(channel)
+                if fallback is None:
+                    print(f"  Soundboard: no source known for channel '{channel}'")
+                    return False
+                mapping[channel] = fallback
+                # Remember it so a subsequent startup-map-less call is cheap.
+                self._recorder_sources = dict(
+                    getattr(self, "_recorder_sources", None) or {})
+                self._recorder_sources[channel] = fallback
             source_name, channels = mapping[channel]
             recorder = ChannelRecorder(channel, source_name, channels)
             recorder.start()
@@ -1823,6 +1947,10 @@ class SoundboardBackend:
         clip.trim_end = clip.duration
         with self._lock:
             self._multi_clip = clip
+            # A fresh capture IS the editor subject now; retire any single clip
+            # so clip/info and edit/state (kind=clip) cannot keep answering
+            # with a stale clip the surface is no longer showing (§2.27).
+            self._current_clip = None
         print(f"  Soundboard: captured multi-channel snapshot "
               f"({len(buffers)} channels, {clip.duration:.1f}s)")
         # Remember the capture (SPEC §2.13–2.15). Written whole, once, on
@@ -1942,7 +2070,7 @@ class SoundboardBackend:
         return float(10.0 ** (db / 20.0))
 
     def _mix_sum(self, clip: "MultiChannelClip", names: list, gain: float,
-                 with_ceiling: bool = True) -> Optional[np.ndarray]:
+                 with_ceiling: bool = True, full_span: bool = False) -> Optional[np.ndarray]:
         """Unclamped sample-wise sum of the selected channels' trim windows.
 
         One place owns the "what is the mix" arithmetic so the rendered mix
@@ -1959,9 +2087,15 @@ class SoundboardBackend:
             g *= self._cdbfs_factor()
         segments: list = []
         for name in names:
-            start_s, end_s = clip.channel_trim(name)
-            start = max(0, min(int(start_s * clip.sample_rate), clip.frame_count))
-            end = max(start, min(int(end_s * clip.sample_rate), clip.frame_count))
+            if full_span:
+                # Whole-buffer span (waveform display maps peaks across the
+                # FULL clip duration) — no per-channel/shared trim applied.
+                start = 0
+                end = clip.frame_count
+            else:
+                start_s, end_s = clip.channel_trim(name)
+                start = max(0, min(int(start_s * clip.sample_rate), clip.frame_count))
+                end = max(start, min(int(end_s * clip.sample_rate), clip.frame_count))
             if end <= start:
                 continue
             segment = self._as_stereo(clip.buffers[name][start:end], CHANNELS)
@@ -2200,6 +2334,37 @@ class SoundboardBackend:
             return None
         return self.session_store.load_stems(entry)
 
+    def is_loaded_session(self, session_id: str) -> bool:
+        """True when ``session_id`` is the mix currently loaded in the editor.
+
+        Used by export-with-id to SKIP a redundant reload: reloading would
+        rebuild `_multi_clip` from the stored manifest and throw away the
+        editor's un-saved live edits (R3).
+        """
+        if not session_id:
+            return False
+        with self._lock:
+            return (self._multi_clip is not None
+                    and str(getattr(self, "_loaded_session_id", "")) == str(session_id))
+
+    def persist_loaded_session(self, session_id: str, name: str = "") -> Optional[dict]:
+        """Persist the loaded mix's live edit state back to its session (R3).
+
+        No-op returning None when nothing is loaded or no session id is known.
+        Optionally applies a new display name. Callers resolve the session id
+        from the request (see web_server /clip/export).
+        """
+        sid = str(session_id or "").strip()
+        if not sid:
+            return None
+        with self._lock:
+            clip = self._multi_clip
+        entry = self.session_store.update_pf_multichannel_state(sid, clip)
+        if entry is not None and str(name or "").strip():
+            if self.session_store.rename_session(sid, name):
+                entry["name"] = str(name).strip()
+        return entry
+
     def restore_session(self, session_id: str, make_editable: bool = True) -> Optional[dict]:
         """Load a PF session into the editor and make it re-mixable (SPEC §1).
 
@@ -2427,19 +2592,37 @@ class SoundboardBackend:
 
     def _export_mix_wav(self, samples: np.ndarray, output_path: str,
                         sample_rate: int = SAMPLE_RATE) -> bool:
-        """Write an already-mixed float32 array to a 16-bit PCM WAV file."""
+        """Write an already-mixed float32 array to a 16-bit PCM WAV file.
+
+        Writes to a temp file in the target directory first and os.replace()s it
+        into place, so a crash / disk-full / mid-write failure during an
+        ``overwrite`` can never destroy the existing file (R7): the old bytes
+        survive until the new file is complete.
+        """
+        out = Path(output_path)
+        tmp = ""
         try:
             int_samples = (samples * 32767).clip(-32768, 32767).astype(np.int16)
-            with wave.open(output_path, "w") as wf:
+            fd, tmp = tempfile.mkstemp(
+                prefix=".pf_mix_", suffix=".wav", dir=str(out.parent))
+            os.close(fd)
+            with wave.open(tmp, "w") as wf:
                 wf.setnchannels(samples.shape[1] if samples.ndim == 2 else 1)
                 wf.setsampwidth(2)
                 wf.setframerate(sample_rate)
                 wf.writeframes(int_samples.tobytes())
+            os.replace(tmp, output_path)
+            tmp = ""  # consumed by os.replace
             return True
         except Exception as e:
             print(f"  Soundboard: mix WAV export error: {e}")
             return False
-
+        finally:
+            if tmp:
+                try:
+                    os.unlink(tmp)
+                except Exception:
+                    pass
     def publish_mix(self, channels: list = None, name: str = "",
                     trim_start: float = None, trim_end: float = None,
                     gain: float = None, overwrite: bool = False) -> Optional[str]:
@@ -2471,7 +2654,13 @@ class SoundboardBackend:
         if gain is not None:
             self.set_multi_clip_gain(gain)
 
-        names = [c for c in (channels or clip.channel_list()) if c in clip.buffers]
+        # R1: default to the mix's ACTIVE channels (exclude/solo honoured), not
+        # ALL channels. The docstring promised exclude/solo are respected when
+        # the caller passes no list, but this defaulted to channel_list() — so
+        # the exported WAV included excluded/solo-muted channels that the
+        # preview, meter and waveform all dropped. An explicit list still wins
+        # (the caller named its channels).
+        names = [c for c in (channels or clip.active_channels()) if c in clip.buffers]
         if not names:
             print("  Soundboard: publish_mix — no channels selected")
             return None
@@ -2562,10 +2751,19 @@ class SoundboardBackend:
             clip = self.get_current_clip()
             if not clip:
                 return []
-            trimmed = clip.trimmed_samples
-            if trimmed.size == 0:
+            samples = clip.samples
+            if samples is None or samples.size == 0:
                 return []
-            mono = trimmed.mean(axis=1) if trimmed.ndim == 2 else trimmed
+            # TIME-AXIS FIX: the client draws peaks across the FULL clip
+            # duration (its window model is {0, duration}), so the server must
+            # return FULL-span peaks — the old body measured only the TRIM
+            # window, stretching that slice across the whole waveform after a
+            # reload with a trimmed clip (bars / green keep band / snap targets
+            # all landed at the wrong times). Display normalisation still uses
+            # the TRIM window's max so a quiet kept region stays visible.
+            mono = samples.mean(axis=1) if samples.ndim == 2 else samples
+            trimmed = clip.trimmed_samples
+            win = trimmed.mean(axis=1) if trimmed.ndim == 2 else trimmed
             n = len(mono)
             if n == 0:
                 return []
@@ -2576,7 +2774,9 @@ class SoundboardBackend:
             blocks = mono[:nblocks * chunk].reshape(nblocks, chunk)
             peaks_abs = np.abs(blocks).max(axis=1)
             rms = np.sqrt(np.mean(blocks.astype(np.float64) ** 2, axis=1))
-            top = float(peaks_abs.max()) if peaks_abs.size else 0.0
+            top = float(np.max(np.abs(win))) if win.size else 0.0
+            if top <= 0.0:
+                top = float(peaks_abs.max()) if peaks_abs.size else 0.0
             scale = (1.0 / top) if top > 0.0 else 1.0
             return [{"peak": float(peaks_abs[i]) * scale, "rms": float(rms[i]) * scale}
                     for i in range(nblocks)]
@@ -2593,9 +2793,15 @@ class SoundboardBackend:
         fields read here must be one consistent snapshot.
         """
         names = [c for c in clip.active_channels() if c in clip.buffers]
-        mix = self._mix_sum(clip, names, clip.gain, with_ceiling=True)
+        # TIME-AXIS FIX: the client maps peaks across the FULL clip duration, so
+        # measure the whole span (not the shared trim window) and normalise to
+        # the TRIM window's max so the kept region stays visible. Measuring only
+        # the trim window stretched that slice across the whole waveform after a
+        # reload with a trimmed clip.
+        mix = self._mix_sum(clip, names, clip.gain, with_ceiling=True, full_span=True)
         if mix is None or len(mix) == 0:
             return []
+        ref = self._mix_sum(clip, names, clip.gain, with_ceiling=True)
         mono = mix.mean(axis=1) if mix.ndim == 2 else mix
         n = len(mono)
         if n == 0:
@@ -2607,7 +2813,9 @@ class SoundboardBackend:
         trimmed = mono[:nblocks * chunk].reshape(nblocks, chunk)
         peaks_abs = np.abs(trimmed).max(axis=1)
         rms = np.sqrt(np.mean(trimmed.astype(np.float64) ** 2, axis=1))
-        top = float(peaks_abs.max()) if peaks_abs.size else 0.0
+        top = float(np.max(np.abs(ref))) if ref is not None and ref.size else 0.0
+        if top <= 0.0:
+            top = float(peaks_abs.max()) if peaks_abs.size else 0.0
         scale = (1.0 / top) if top > 0.0 else 1.0
         return [{"peak": float(peaks_abs[i]) * scale, "rms": float(rms[i]) * scale}
                 for i in range(nblocks)]
@@ -2633,9 +2841,10 @@ class SoundboardBackend:
             out: dict = {}
             shared_top = 0.0
             for name in clip.channel_list():
-                start_s, end_s = clip.channel_trim(name)
-                start = max(0, min(int(start_s * clip.sample_rate), clip.frame_count))
-                end = max(start, min(int(end_s * clip.sample_rate), clip.frame_count))
+                # TIME-AXIS FIX: rack rows must map across the FULL clip duration
+                # too, so measure the whole channel buffer (not its trim window).
+                start = 0
+                end = clip.frame_count
                 if end <= start:
                     out[name] = []
                     continue
@@ -2862,7 +3071,17 @@ class SoundboardBackend:
                     if skip > 0 and len(samples) - skip > 0:
                         import copy as _copy
                         export_clip = _copy.copy(clip)
+                        # R4: _export_clip_wav reads `gained_samples`, which
+                        # re-applies the trim window [trim_start:trim_end] to
+                        # `samples`. `samples` here is ALREADY the trimmed
+                        # buffer, so leaving the clip's trim in place sliced it
+                        # AGAIN with full-clip indices (trim 2–7s + 1s seek →
+                        # slice [2s:7s] of a 4s buffer) — wrong audio or none.
+                        # Replace the buffer with the seek-dropped audio and
+                        # neutralise the trim so it is applied exactly once.
                         export_clip.samples = samples[skip:]
+                        export_clip.trim_start = 0.0
+                        export_clip.trim_end = len(export_clip.samples) / clip.sample_rate
                 except Exception:
                     export_clip = clip
             if not self._export_clip_wav(export_clip, tmp_path):
@@ -3028,8 +3247,9 @@ class SoundboardBackend:
 
         # Intermediate trimmed WAV (shared export path — composes with the
         # gain/normalize feature if that feature makes _export_clip_wav
-        # gain-aware; no gain is applied here so overwrite stays consistent
-        # with the existing publish_clip export).
+        # gain-aware). NOTE: _export_clip_wav DOES apply the editor gain
+        # (clip.gained_samples = trimmed × gain) — overwrite bakes the gain in,
+        # matching the preview and publish paths.
         tmp_wav = str(self._config_dir / "_overwrite.wav")
         if not self._export_clip_wav(clip, tmp_wav):
             return False
@@ -3188,30 +3408,47 @@ class SoundboardBackend:
         }
 
     def _encode_clip_mp3(self, clip: "AudioClip", mp3_path: Path) -> bool:
-        """Render the trimmed clip to an MP3 file at mp3_path. Returns success."""
+        """Render the trimmed clip to an MP3 file at mp3_path. Returns success.
+
+        Encodes to a temp file in the target directory then os.replace()s it
+        into place, so an ``overwrite`` that fails mid-encode (ffmpeg error,
+        disk full, crash) cannot destroy the existing file (R7).
+        """
         tmp_wav = str(self._config_dir / "_publish.wav")
         if not self._export_clip_wav(clip, tmp_wav):
             return False
+        out = Path(mp3_path)
+        tmp_out = ""
         try:
+            fd, tmp_out = tempfile.mkstemp(
+                prefix=".pf_mp3_", suffix=out.suffix or ".mp3", dir=str(out.parent))
+            os.close(fd)
             cmd = [
                 "ffmpeg", "-y", "-i", tmp_wav,
                 "-codec:a", "libmp3lame", "-b:a", "192k",
-                str(mp3_path)
+                tmp_out
             ]
             result = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
-            if result.returncode != 0:
+            if result.returncode != 0 or not os.path.exists(tmp_out) \
+                    or os.path.getsize(tmp_out) == 0:
                 print(f"  Soundboard: ffmpeg error: {result.stderr[:200]}")
                 return False
+            os.replace(tmp_out, str(out))
+            tmp_out = ""  # consumed by os.replace
         except Exception as e:
             print(f"  Soundboard: MP3 publish error: {e}")
             return False
         finally:
+            if tmp_out:
+                try:
+                    os.unlink(tmp_out)
+                except Exception:
+                    pass
             try:
                 os.unlink(tmp_wav)
             except Exception:
                 pass
         return True
-
     def publish_clip(self, custom_name: str = "", overwrite: bool = False) -> Optional[str]:
         """Export the current trimmed clip as MP3 to ~/Music/Soundboard REC/.
 

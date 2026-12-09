@@ -402,6 +402,9 @@
         return shape;
       }
       handToEditor(shape);
+      /* R2: the subject is now this file, NOT the previously-opened memory
+         entry — drop the stale id so a later Export does not re-open it. */
+      clearCurrent();
       say("ok", "Opened \"" + (shape.name || String(path).split("/").pop()) + "\"");
       return shape;
     });
@@ -422,6 +425,13 @@
     } catch (e) { /* the editor must never break this surface */ }
     return shape;
   }
+
+  /* clearCurrent() — drop the tracked session id when the editor's subject
+     stops being that memory entry (a fresh capture-mix, an Open file, a
+     Discard). R2: without this, a later Export ships the STALE id and the
+     backend re-opens that entry — baking the current editor's trim onto the
+     WRONG clip and placing it on the pad. */
+  function clearCurrent() { state.currentId = ""; }
 
   /* forget(id) — POST /clip/forget?id=…  The privacy erase (§2.14). */
   function forget(id) {
@@ -952,6 +962,7 @@
     closeMenu: closeMenu,
     closeAll: closeAll,
     currentName: currentName,
+    clearCurrent: clearCurrent,
     onPlaced: onPlaced,
     placeAt: placeAt,
     placementArmed: placementArmed,

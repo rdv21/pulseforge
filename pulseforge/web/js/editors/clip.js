@@ -674,9 +674,23 @@
     return state.mode === "cap" || state.mode === "pf";
   }
 
+  /* R2: drop the tracked memory-session id on a non-memory-load subject change. */
+  function clearSessionRef() {
+    var cs = window.PF && window.PF.clipSessions;
+    if (cs && typeof cs.clearCurrent === "function") {
+      try { cs.clearCurrent(); } catch (e) {}
+    }
+  }
+
   function setMode(mode) {
     var m = (mode === "pf" || mode === "user") ? mode : "cap";
     state.mode = m;
+    /* R2: a subject transition that is NOT loading a memory entry (capture,
+       discard, open-file) must drop the tracked session id, or a later Export
+       re-opens that entry and bakes the current trim onto the wrong clip. A
+       "pf" transition is the memory-load path (clip-sessions.open) and keeps
+       the id it just set. */
+    if (m !== "pf") clearSessionRef();
     var p = pop();
     if (p) {
       var btns = p.querySelectorAll(".modebar .mbtn");
@@ -1054,6 +1068,15 @@
     var rack = p.querySelector("#rack");
     if (!rack || rack.__pfRack) return;
     rack.__pfRack = true;
+    /* R2b: the rack level model range is 0–2 (100%–200%), but the markup ships
+       max="100", so a stored level > 1.0 was silently clamped by the browser
+       (and a subsequent commit wrote 1.0). Lift the cap to match the model. */
+    var rackLevs = rack.querySelectorAll(".rlev, .lev");
+    for (var ri = 0; ri < rackLevs.length; ri++) {
+      var rel = rackLevs[ri];
+      var rin = (String(rel.tagName || "").toLowerCase() === "input") ? rel : rel.querySelector("input");
+      if (rin && rin.getAttribute("max") === "100") rin.setAttribute("max", "200");
+    }
     rack.addEventListener("click", function (e) {
       var t = e.target; if (!t || !t.closest) return;
       var row = t.closest(".rrow"); if (!row) return;
@@ -1200,8 +1223,8 @@
     if (zb) zb.style.width = bPct + "%";
     /* BOTH handles are positioned by `left` and centred with translateX(-50%)
        (see #popClip .trimh in app.css). */
-    if (hl) { hl.style.left = aPct + "%"; hl.style.right = "auto"; hl.setAttribute("aria-valuenow", Math.round(t.start * 100)); }
-    if (hr) { hr.style.left = fracOf(win, t.end) + "%"; hr.style.right = "auto"; hr.setAttribute("aria-valuenow", Math.round(t.end * 100)); }
+    if (hl) { hl.style.left = aPct + "%"; hl.style.right = "auto"; hl.setAttribute("aria-valuemin", "0"); hl.setAttribute("aria-valuemax", String(Math.round(dur * 100))); hl.setAttribute("aria-valuenow", Math.round(t.start * 100)); }
+    if (hr) { hr.style.left = fracOf(win, t.end) + "%"; hr.style.right = "auto"; hr.setAttribute("aria-valuemin", "0"); hr.setAttribute("aria-valuemax", String(Math.round(dur * 100))); hr.setAttribute("aria-valuenow", Math.round(t.end * 100)); }
     var t0 = byId("t0"), t1 = byId("t1"), t2 = byId("t2");
     if (t0) t0.textContent = "\u25b6 " + t.start.toFixed(2) + " s";
     if (t1) t1.textContent = Math.max(0, t.end - t.start).toFixed(2) + " s selected";
@@ -1339,7 +1362,9 @@
     /* Truthful drivers only: the signal is live during playback, and the subject
        reports clipping (clip/info `clipping`). Avoids the self-normalised
        "always lit" artifact. */
-    var on = !!state.playheadOn || !!(state.clip && state.clip.clipping === true);
+    var on = !!state.playheadOn
+      || !!(state.clip && state.clip.clipping === true)
+      || !!(state.mix && state.mix.clipping === true);
     led.classList.toggle("on", on);
     state.clipLevel = on;
   }
@@ -2270,6 +2295,17 @@
     if (!t || !t.closest || !t.closest("#popClip")) return;
     if (!t.tagName || String(t.tagName).toLowerCase() !== "input" || t.type !== "range") return;
     if (t.id === "mixGain") { paintGain(t.value); updateMix(); return; }
+    /* #usernote "Clip level" — a single-clip control with no id of its own.
+       It was UNWIRED (nothing read it), so dragging it did nothing. Route it
+       to the SAME subject-scoped gain commit as #mixGain, painting its own
+       "100%" readout live. */
+    if (t.closest("#usernote")) {
+      var lb = t.parentNode && t.parentNode.querySelector(".rlv");
+      if (lb) lb.textContent = Math.round(clamp(numArg(t.value, 100), 0, 200)) + "%";
+      state.gain = clamp(numArg(t.value, 100), 0, 200) / 100;
+      updateMix();
+      return;
+    }
   }
 
   function onRange(e) {
@@ -2277,13 +2313,21 @@
     if (!t || !t.closest || !t.closest("#popClip")) return;
     if (!t.tagName || String(t.tagName).toLowerCase() !== "input" || t.type !== "range") return;
     if (t.id === "mixGain") { gainCommit(t.value); return; }
+    /* #usernote "Clip level" commit (see onInput). One write on release. */
+    if (t.closest("#usernote")) { gainCommit(t.value); return; }
     var v = parseFloat(t.value);
     if (!isFinite(v)) return;
-    /* Legacy Limiter row (the frozen TEMPLATE still ships it). The ceiling rides
-       the doc now; mix/trim stays present-keys-only for the fallback path. */
+    /* Legacy Limiter row (the frozen TEMPLATE still ships it). The ceiling
+       rides the doc now; mix/trim stays present-keys-only for the fallback
+       path. The slider is a 0..100 headroom amount whose full-scale maps to
+       0 dB and whose zero maps to the bottom of the ceiling range (−24 dB), so
+       the write carries a real dB value (the old `v/100` posted a linear 0..2
+       into a dB field, which set_mix_ceiling clamped to 0 dB — i.e. no ceiling
+       at all, at every position). */
     if (t.closest(".fgrid")) {
-      if (haveDoc()) { writeDoc({ ceiling_db: clamp(v / 100, 0, 2) }); return; }
-      mixTrim({ ceiling: clamp(v / 100, 0, 2) });
+      var cdb = Math.round((v / 100) * 24 - 24);   /* 0→−24 dB, 100→0 dB */
+      if (haveDoc()) { writeDoc({ ceiling_db: cdb }); return; }
+      mixTrim({ ceiling: cdb });
       return;
     }
   }

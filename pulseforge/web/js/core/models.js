@@ -207,6 +207,11 @@
       trimStart: num(d.trim_start, 0),
       trimEnd: num(d.trim_end, num(d.duration, 0)),
       gain: num(d.gain, 1),
+      /* carry the mix clipping flag + output peak so the editor's LED can light
+         from the SERVER's summed-output truth (get_multi_clip_info provides
+         them; this mapper used to drop them, so the LED never lit for a mix). */
+      clipping: !!d.clipping,
+      outputPeak: num(d.output_peak, 0),
       /* R2 follow-up: per-channel mix state so the rack hydrates from the
          loaded clip (levels/excluded/soloed) instead of the resting markup. */
       levels: (d.levels && typeof d.levels === "object") ? d.levels : {},

@@ -1598,13 +1598,19 @@ class WebServer:
 
         if path == "/api/soundboard/channel/start" and method == "POST":
             channel = params.get("channel", "")
-            bridge.startChannelRecording(channel)
-            return {"status": "ok"}
+            # R8: report the ACTUAL result. The old body always answered
+            # {"status":"ok"}, so a failed start (e.g. no source known because
+            # recording was disabled at boot) looked successful while the chip
+            # silently did nothing.
+            started = bool(bridge.startChannelRecording(channel))
+            return {"status": "ok" if started else "error",
+                    "recording": started}
 
         if path == "/api/soundboard/channel/stop" and method == "POST":
             channel = params.get("channel", "")
-            bridge.stopChannelRecording(channel)
-            return {"status": "ok"}
+            stopped = bool(bridge.stopChannelRecording(channel))
+            return {"status": "ok" if stopped else "error",
+                    "recording": False}
 
         if path == "/api/soundboard/channel/recording" and method == "GET":
             channel = params.get("channel", "")
@@ -2461,7 +2467,18 @@ class WebServer:
 
             # Optional: open the named session first, so export acts on the
             # clip the caller identified rather than on stale editor state.
-            if clip_id:
+            # R3: do NOT reload when the identified session is ALREADY the
+            # loaded mix — a reload rebuilds it from the stored manifest and
+            # silently discards the editor's un-saved live edits (level /
+            # exclude / solo / gain) right before writing the file.
+            already = False
+            checker = getattr(sb, "is_loaded_session", None)
+            if clip_id and callable(checker):
+                try:
+                    already = bool(checker(clip_id))
+                except Exception:
+                    already = False
+            if clip_id and not already:
                 self._open_clip_session(sb, bridge, clip_id)
 
             mix_loaded = sb.get_multi_clip_info().get("available", False)
@@ -2551,6 +2568,20 @@ class WebServer:
                     self._nudge_soundboard_slots()
                     placed = {"page": page, "index": index}
 
+            # R3: after a successful write, persist the editor's live edit state
+            # back onto the SOURCE session so the memory entry reflects the
+            # trim/gain/level/exclude/solo that were just exported (before, the
+            # loaded session always re-opened at its capture-time state and
+            # `edited` stayed False). Best-effort: a store failure never fails
+            # the export.
+            if out_path and mix_loaded:
+                persister = getattr(sb, "persist_loaded_session", None)
+                if callable(persister):
+                    try:
+                        persister(clip_id, name)
+                    except Exception:
+                        pass
+
             result = {"path": out_path, "placed": placed}
             if not out_path:
                 # Both publish paths funnel their collision state through the
@@ -2564,6 +2595,10 @@ class WebServer:
                 result["conflict"] = conflict or {
                     "reason": "export produced no file (nothing written)"
                 }
+            # publish_mix() applies the caller's trim/gain to the LIVE snapshot as
+            # an export side-effect, so other surfaces must re-read or they keep
+            # showing the pre-export state.
+            self._nudge_editor()
             return result
 
         if path == "/api/clip/trim" and method == "POST":
