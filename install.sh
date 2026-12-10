@@ -38,6 +38,25 @@ for arg in "$@"; do
   esac
 done
 
+# ── 0. Running as root via `sudo ./install.sh`? ────────────────
+# If invoked with sudo but WITHOUT --system, everything below would resolve
+# $HOME to /root and quietly install into /root/.local — no launcher on the
+# user's PATH and no visible error. That looks exactly like "install.sh does
+# nothing". Detect it and either honour the intent (system install) or bail
+# with a usable message.
+if [ "$(id -u)" -eq 0 ] && [ "$SYSTEM_INSTALL" -eq 0 ]; then
+  echo "" >&2
+  echo "!! You are running this as root (sudo), but --system was not given." >&2
+  echo "   Without --system the install would land in /root/.local and be" >&2
+  echo "   invisible to your normal user." >&2
+  echo "" >&2
+  echo "   Pick one:" >&2
+  echo "     ./install.sh --system      # install for all users (sudo)" >&2
+  echo "     ./install.sh               # install for YOUR user (no sudo)" >&2
+  echo "" >&2
+  exit 2
+fi
+
 if [ "$SYSTEM_INSTALL" -eq 1 ]; then
   APP_DIR="/usr/local/lib/pulseforge"
   BIN_DIR="/usr/local/bin"
@@ -107,7 +126,7 @@ VENV_PY="$VENV/bin/python"
 if [ -n "$SUDO" ]; then VENV_PY="$SUDO $VENV_PY"; fi
 
 echo "==> Upgrading pip inside the venv"
-$VENV_PY -m pip install --quiet --upgrade pip
+$VENV_PY -m pip install --progress-bar off --upgrade pip
 
 # ── 3. Install PulseForge into the venv ────────────────────────────────────
 echo "==> Installing PulseForge (this pulls PySide6 + numpy on first run)"
@@ -117,7 +136,10 @@ echo "==> Installing PulseForge (this pulls PySide6 + numpy on first run)"
 # the ENTIRE install — leaving a bare venv and no working app. Verified live:
 # on Fedora 45 `--ai` produced "Could not find a version that satisfies the
 # requirement onnxruntime>=1.17" and the core package was never installed.
-if ! $VENV_PY -m pip install --quiet "$SCRIPT_DIR"; then
+#
+# NOT --quiet: a silent step that takes 2 minutes and prints nothing reads as
+# "install.sh does nothing". Show pip's progress instead.
+if ! $VENV_PY -m pip install --progress-bar off "$SCRIPT_DIR"; then
   echo "!! Core install failed — see the pip output above" >&2
   exit 1
 fi
@@ -125,7 +147,7 @@ fi
 AI_OK=0
 if [ "$WITH_AI" -eq 1 ]; then
   echo "==> Installing AI denoise (onnxruntime)"
-  if $VENV_PY -m pip install --quiet "onnxruntime>=1.17"; then
+  if $VENV_PY -m pip install --progress-bar off "onnxruntime>=1.17"; then
     AI_OK=1
   else
     cat >&2 <<'EOF'
