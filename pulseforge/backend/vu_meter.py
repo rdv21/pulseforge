@@ -17,6 +17,7 @@ from typing import Callable
 import numpy as np
 
 from . import pipewire_ctl as pw
+from . import pwcat
 from .process_manager import get_manager
 
 
@@ -99,7 +100,7 @@ class MonitorProcess:
             self._proc = subprocess.Popen(
                 [
                     "pw-cat", "--record",
-                    "--raw",  # stdout WAV framing emits garbage on PipeWire 1.6.x
+                    *pwcat.raw_flags(),  # [] on old PipeWire; header stripped below
                     "--format", "f32",
                     "--rate", "48000",
                     "--channels", "1",
@@ -166,12 +167,16 @@ class MonitorProcess:
             return
 
         chunk_size = 1024 * 4  # 1024 float32 samples
+        stripper = pwcat.HeaderStripper()  # drop the WAV header on old PipeWire
 
         while self._running and self._proc.poll() is None:
             try:
                 data = self._proc.stdout.read(chunk_size)
                 if not data:
                     break
+                data = stripper.feed(data)
+                if not data:
+                    continue
                 count = len(data) // 4
                 if count > 0:
                     # Zero-copy numpy reduction (PF-perf-3): the old path

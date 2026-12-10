@@ -24,6 +24,8 @@ import os
 import tempfile
 import numpy as np
 from pathlib import Path
+
+from . import pwcat
 from typing import Optional
 from dataclasses import dataclass, field
 
@@ -981,7 +983,7 @@ class ChannelRecorder:
                     "--format", "f32",
                     "--rate", str(SAMPLE_RATE),
                     "--channels", str(self.channels),
-                    "--container", "raw",
+                    *pwcat.raw_flags(),  # [] on old PipeWire; header stripped below
                     "--latency", "480",
                     "-P", f"application.name={app_tag}",
                     "-P", f"node.name={app_tag}",
@@ -1029,10 +1031,14 @@ class ChannelRecorder:
                 self._filled = 0
 
             chunk_size = 480 * self.channels * 4  # 480 frames * Nch * 4 bytes (float32)
+            stripper = pwcat.HeaderStripper()  # drop the WAV header on old PipeWire
             while self._running and self._proc.poll() is None:
                 data = self._proc.stdout.read(chunk_size)
                 if not data:
                     break
+                data = stripper.feed(data)
+                if not data:
+                    continue
                 with self._lock:
                     self._write_bytes(data)
         except Exception as e:

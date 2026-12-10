@@ -18,6 +18,7 @@ from typing import Optional
 
 from . import dsp
 from . import pipewire_ctl as pw
+from . import pwcat
 from .deepvqe import DeepVQEDenoiser
 from .process_manager import get_manager
 
@@ -34,6 +35,13 @@ BUFFER_BYTES = BUFFER_SAMPLES * CHANNELS * 4  # float32 = 4 bytes
 # now runs ONCE per DSP block (SAMPLE_RATE/BUFFER_SAMPLES = 100/s) at the
 # equivalent factor (~60 reads/s worth), and `get_peak_vu()` is a pure read.
 PEAK_VU_DECAY = 0.95 ** (60.0 / (SAMPLE_RATE / BUFFER_SAMPLES))
+
+
+# pw-cat unframed-stdout compatibility (--raw is PipeWire >= 1.2 only;
+# older pw-cat frames stdout as WAV). Shared with the VU meters and
+# channel recorders — see backend/pwcat.py.
+_pw_cat_raw_flags = pwcat.raw_flags
+
 
 # Capture-side garbage clamp. Hardware mic signal never approaches this
 # magnitude; anything larger (or non-finite) is uninitialized graph memory
@@ -202,7 +210,7 @@ class NativeMicChain:
         # Start capture: pw-cat --record from hardware mic
         capture_cmd = [
             "pw-cat", "--record",
-            "--raw",  # stdout WAV framing emits garbage on PipeWire 1.6.x; raw is clean
+            *_pw_cat_raw_flags(),  # --raw only on PipeWire >= 1.2
             "--format", "f32",
             "--rate", str(SAMPLE_RATE),
             "--channels", str(CHANNELS),
@@ -254,7 +262,7 @@ class NativeMicChain:
             self._capture_proc = subprocess.Popen(
                 [
                     "pw-cat", "--record",
-                    "--raw",  # stdout WAV framing emits garbage on PipeWire 1.6.x
+                    *_pw_cat_raw_flags(),  # --raw only on PipeWire >= 1.2
                     "--format", "f32",
                     "--rate", str(SAMPLE_RATE),
                     "--channels", str(CHANNELS),
@@ -476,7 +484,7 @@ class NativeMicChain:
             self._capture_proc = subprocess.Popen(
                 [
                     "pw-cat", "--record",
-                    "--raw",  # stdout WAV framing emits garbage on PipeWire 1.6.x
+                    *_pw_cat_raw_flags(),  # --raw only on PipeWire >= 1.2
                     "--format", "f32",
                     "--rate", str(SAMPLE_RATE),
                     "--channels", str(CHANNELS),
@@ -536,6 +544,9 @@ class NativeMicChain:
         # Silence counter for source kick
         _silence_count = 0
         _kicked = False
+        # Old PipeWire frames stdout as WAV, so the first bytes are a RIFF
+        # header; strip it before the DSP ever sees it (no-op when raw).
+        _stripper = pwcat.HeaderStripper()
 
         while self._running:
             try:
@@ -547,8 +558,19 @@ class NativeMicChain:
                         break
 
                 data = self._capture_proc.stdout.read(BUFFER_BYTES)
-                if not data or len(data) < BUFFER_BYTES:
+                if not data:
                     print("  NativeMicChain: capture stream ended, restarting...")
+                    if not self._restart_capture():
+                        break
+                    continue
+
+                # ── WAV-header strip (PipeWire < 1.2 has no --raw) ──
+                data = _stripper.feed(data)
+                if not data:
+                    continue
+
+                if len(data) < BUFFER_BYTES:
+                    print("  NativeMicChain: short capture block, restarting...")
                     if not self._restart_capture():
                         break
                     continue
@@ -727,7 +749,7 @@ class NativeMicChain:
             self._capture_proc = subprocess.Popen(
                 [
                     "pw-cat", "--record",
-                    "--raw",  # stdout WAV framing emits garbage on PipeWire 1.6.x
+                    *_pw_cat_raw_flags(),  # --raw only on PipeWire >= 1.2
                     "--format", "f32",
                     "--rate", str(SAMPLE_RATE),
                     "--channels", str(CHANNELS),
