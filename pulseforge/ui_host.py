@@ -181,10 +181,39 @@ def _show_main(controller) -> None:
 # ─── environment ──────────────────────────────────────────────────────────────
 
 def prepare_env(mode: str) -> None:
-    """Reproduce exactly what pf-redesign/spike/run.py does, before Qt loads."""
+    """Pick a Qt platform that exists here, before Qt loads.
+
+    This used to force Wayland unconditionally:
+
+        os.environ.setdefault("QT_QPA_PLATFORM", "wayland")
+        os.environ.pop("DISPLAY", None)   # pure Wayland
+
+    which is correct on a Wayland session but fatal on an X11-only desktop:
+    deleting DISPLAY leaves Qt with no way to reach the X server, so startup
+    dies with 'qt.qpa.xcb: could not connect to display' / 'Could not load the
+    Qt platform plugin "xcb"'. Verified on Linux Mint 22.3, whose Cinnamon
+    session is Xorg (no WAYLAND_DISPLAY at all).
+
+    Respect an explicit QT_QPA_PLATFORM; otherwise prefer a live Wayland
+    socket and fall back to X11 rather than destroying DISPLAY.
+    """
     os.environ["QTWEBENGINE_DISABLE_SANDBOX"] = "1"
-    os.environ.setdefault("QT_QPA_PLATFORM", "wayland")
-    os.environ.pop("DISPLAY", None)  # pure Wayland
+    if not os.environ.get("QT_QPA_PLATFORM"):
+        runtime = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+        wayland_ok = False
+        wl = os.environ.get("WAYLAND_DISPLAY", "")
+        if wl and os.path.exists(os.path.join(runtime, wl)):
+            wayland_ok = True
+        else:
+            try:
+                for entry in sorted(os.listdir(runtime)):
+                    if entry.startswith("wayland-") and not entry.endswith(".lock"):
+                        os.environ["WAYLAND_DISPLAY"] = entry
+                        wayland_ok = True
+                        break
+            except OSError:
+                pass
+        os.environ["QT_QPA_PLATFORM"] = "wayland" if wayland_ok else "xcb"
     if mode == "nogpu":
         os.environ["QTWEBENGINE_CHROMIUM_FLAGS"] = "--disable-gpu --disable-gpu-compositing"
 

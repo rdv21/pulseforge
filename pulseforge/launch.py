@@ -51,6 +51,48 @@ _QML_ARGV = ("--qml", "--qml-ui", "--legacy-qml")
 _TRUTHY = ("1", "true", "yes", "on")
 
 
+def _ensure_qt_platform():
+    """Pick a Qt platform plugin that actually exists on this system.
+
+    ``pulseforge.sh`` does this for the shell path, but every other entry point
+    -- the ``pip`` console script, a ``.desktop`` Exec line, an installed venv
+    launcher -- calls this module directly and used to inherit Qt's guess. On an
+    X11-only desktop (Linux Mint ships Cinnamon on Xorg) Qt still selects
+    ``wayland`` and dies at startup with:
+
+        Failed to create wl_display (No such file or directory)
+        qt.qpa.plugin: Could not load the Qt platform plugin "wayland"
+        This application failed to start because no Qt platform plugin could
+        be initialized.
+
+    Verified on Linux Mint 22.3 (X11, no WAYLAND_DISPLAY). Do not override an
+    explicit user choice, and never hardcode a socket name: prefer an inherited
+    value, else the lowest-numbered live wayland socket, else xcb.
+    """
+    if os.environ.get("QT_QPA_PLATFORM"):
+        return
+    runtime = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+
+    def _live(name):
+        return os.path.exists(os.path.join(runtime, name))
+
+    wl = os.environ.get("WAYLAND_DISPLAY", "")
+    if wl and _live(wl):
+        os.environ["QT_QPA_PLATFORM"] = "wayland"
+        return
+    try:
+        for entry in sorted(os.listdir(runtime)):
+            if entry.startswith("wayland-") and not entry.endswith(".lock"):
+                os.environ["WAYLAND_DISPLAY"] = entry
+                os.environ["QT_QPA_PLATFORM"] = "wayland"
+                return
+    except OSError:
+        pass
+    # No usable Wayland socket: X11 if we have a display, else let Qt decide.
+    if os.environ.get("DISPLAY"):
+        os.environ["QT_QPA_PLATFORM"] = "xcb"
+
+
 def _select_ui(argv):
     """Return ``"host"`` or ``"qml"`` and drop the consumed tokens from *argv*."""
     explicit = None
@@ -294,6 +336,7 @@ def _run_host(argv):
 
 
 def main():
+    _ensure_qt_platform()   # must run BEFORE anything imports PySide6
     if _select_ui(sys.argv) == "qml":
         _run_qml()
         return
