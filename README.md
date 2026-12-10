@@ -60,29 +60,53 @@ never a silent clobber
 
 ## Screenshots
 
-### Mixer
+### Main mixer
 
-Channel strips with independent volume + stream faders, VU meters, and app routing.
+Six channel strips — Master (Main + Stream), Game, Chat, Media, Aux, and Mic —
+with independent volume + stream faders, VU meters, and app routing.
 
-![PulseForge mixer](docs/images/mixer.jpg)
-
-### Mic processing
-
-AI denoise, adaptive NR, noise gate, high-pass, 8-band parametric EQ with live spectrum, multiband compressor, and limiter. Advanced stages are grouped under an **Advanced** tab.
-
-![Mic settings](docs/images/mic-settings.jpg)
+![PulseForge main mixer](docs/images/mixer.jpg)
 
 ### Soundboard
 
 3 pages × 3×3 grid of assignable sound slots with always-on channel recording.
 
-![Soundboard](docs/images/soundboard.jpg)
+![Soundboard wing](docs/images/soundboard.jpg)
+
+![Soundboard pop-out](docs/images/soundboard-popout.jpg)
+
+### Capture & clips
+
+Live 15 s ring buffer over every channel; freeze a synchronised snapshot and open
+it in the editor.
+
+![Capture wing](docs/images/capture.jpg)
 
 ### Clip editor
 
-Capture from any channel, trim with draggable handles, preview, and publish to MP3.
+Mix the captured channels, trim with draggable handles, preview, and publish to
+MP3 or place straight onto a soundboard pad.
 
 ![Clip editor](docs/images/clip-editor.jpg)
+
+### Mic processing
+
+The mic chain — AI denoise, adaptive NR, noise gate, high-pass, 8-band parametric
+EQ with live spectrum, multiband compressor, and limiter.
+
+![Mic wing](docs/images/mic-wing.jpg)
+
+![Mic settings](docs/images/mic-settings.jpg)
+
+Advanced stages are grouped under an **Advanced** tab.
+
+![Mic settings — advanced](docs/images/mic-settings-advanced.jpg)
+
+### App routing
+
+Drag an application onto a channel strip to route it.
+
+![App routing](docs/images/routing.jpg)
 
 ---
 
