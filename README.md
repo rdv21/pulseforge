@@ -119,9 +119,9 @@ Drag an application onto a channel strip to route it.
 | **PipeWire ≥ 1.0** | Audio routing backbone | Pre-installed on most modern distros |
 | **WirePlumber** | Session manager for PipeWire | Usually installed alongside PipeWire |
 | **Python 3.11+** | Runtime | `python3 --version` to check |
-| **PySide6 (Qt 6)** | UI framework | `pip install PySide6` |
-| **numpy** | DSP math | `pip install numpy` |
-| **onnxruntime** | AI denoise (DeepVQE model) | `pip install '.[ai]'` (or `pip install onnxruntime`) |
+| **PySide6 (Qt 6)** | UI framework | installed automatically by `./install.sh` (or a venv) |
+| **numpy** | DSP math | installed automatically by `./install.sh` (or a venv) |
+| **onnxruntime** | AI denoise (DeepVQE model) | `./install.sh --ai` (or `pip install '.[ai]'`) |
 | **ffmpeg** | Soundboard MP3 publish (required system package) | `sudo pacman -S ffmpeg` / `sudo apt install ffmpeg` / `sudo dnf install ffmpeg` |
 
 ### Install system libraries
@@ -138,30 +138,61 @@ sudo dnf install pipewire wireplumber ffmpeg
 
 **Ubuntu / Debian (24.04+):**
 ```bash
-sudo apt install pipewire wireplumber ffmpeg
+sudo apt install pipewire wireplumber ffmpeg python3-venv python3-full
 ```
+(`python3-venv` is what lets `./install.sh` build its environment.)
 
 ### Install PulseForge
 
-#### Option A: From source (recommended for now)
+> **If `pip install .` stops with `error: externally-managed-environment`**, that is
+> PEP 668 — Arch/CachyOS, Ubuntu 23.04+, Debian 12+ and Fedora 38+ all forbid pip
+> from writing into the OS Python. **Do not use `--break-system-packages`** (it can
+> break system packages). Use the installer below, or a virtual environment.
+
+#### Option A: The installer (recommended)
 
 ```bash
 git clone https://github.com/rdv21/pulseforge.git
 cd pulseforge
-pip install .
+./install.sh            # user install → ~/.local (no sudo)
+# ./install.sh --ai     # also install onnxruntime for AI denoise
+# ./install.sh --system # system-wide to /usr/local (sudo)
 ```
 
-AI denoise (DeepVQE) is an optional extra — install it with
-`pip install '.[ai]'` (pulls in `onnxruntime`). `ffmpeg` is a required system
-package for soundboard MP3 publish/trim; install it via your package manager
-(see [Prerequisites](#prerequisites)).
+`install.sh` creates a virtual environment (the correct PEP 668 fix), installs
+PulseForge into it, and puts a `pulseforge` launcher on your `PATH` — so you never
+hit the error and never touch the system Python. It also checks for the required
+system packages (`pipewire`, `pw-cat`, `ffmpeg`) and tells you exactly what to
+install if any are missing. Remove it later with `./install.sh --uninstall`.
+
+AI denoise (DeepVQE) is an optional extra — install it with `--ai` (pulls in
+`onnxruntime`). `ffmpeg` is a required system package for soundboard MP3
+publish/trim; install it via your package manager (see [Prerequisites](#prerequisites)).
 
 Then launch with:
 ```bash
 pulseforge
 ```
 
-#### Option B: Run without installing
+#### Option B: Manual virtual environment
+
+If you prefer to manage it yourself, this is the same fix without the wrapper:
+
+```bash
+git clone https://github.com/rdv21/pulseforge.git
+cd pulseforge
+python3 -m venv .venv                 # --system-site-packages to reuse distro PySide6/numpy
+. .venv/bin/activate
+pip install .                          # optional: pip install '.[ai]'
+python -m pulseforge.launch
+```
+
+On Debian/Ubuntu the venv module is packaged separately:
+`sudo apt install python3-venv python3-full`.
+
+#### Option C: Run without installing at all
+
+Works only where the distro already provides PySide6 + numpy (e.g. Arch/CachyOS):
 
 ```bash
 git clone https://github.com/rdv21/pulseforge.git
@@ -169,7 +200,7 @@ cd pulseforge
 ./pulseforge.sh
 ```
 
-#### Option C: System-wide install with .desktop entry
+#### Option D: System-wide install with .desktop entry (packagers / root)
 
 ```bash
 git clone https://github.com/rdv21/pulseforge.git
@@ -177,7 +208,9 @@ cd pulseforge
 sudo make install
 ```
 
-This installs the app, desktop entry, and icon system-wide. Launch from your application menu or terminal.
+This copies the package into the system site-packages, installs the desktop entry
+and icon. It assumes the Python dependencies are already present system-wide and
+does **not** go through pip, so it is not affected by PEP 668.
 
 ---
 
