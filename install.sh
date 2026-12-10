@@ -21,19 +21,44 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
 cd "$SCRIPT_DIR"
 
+usage() {
+  cat <<'USAGE'
+PulseForge installer
+
+  ./install.sh                 install for YOUR user (~/.local, no sudo)
+  ./install.sh --ai            ... plus onnxruntime for AI denoise
+  ./install.sh --all           same as --ai (every optional extra)
+  ./install.sh --system        install for ALL users (/usr/local, needs sudo)
+  ./install.sh --uninstall     remove the venv and launcher
+  ./install.sh --help          show this text
+
+Do NOT prefix with sudo unless you pass --system.
+USAGE
+}
+
 WITH_AI=0
 SYSTEM_INSTALL=0
 UNINSTALL=0
 for arg in "$@"; do
   case "$arg" in
     --ai)        WITH_AI=1 ;;
+    # --all = every optional extra (currently just AI denoise). Given as a
+    # convenience because '--all' is the obvious thing to type and its absence
+    # used to abort the whole script with a one-line error that scrolled away.
+    --all)       WITH_AI=1 ;;
     --system)    SYSTEM_INSTALL=1 ;;
     --uninstall) UNINSTALL=1 ;;
     -h|--help)
-      sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'
+      usage
       exit 0 ;;
     *)
-      echo "Unknown option: $arg (try --help)" >&2
+      echo "" >&2
+      echo "!! Unknown option: $arg" >&2
+      echo "" >&2
+      usage >&2
+      echo "" >&2
+      echo "   Nothing was installed. Re-run with one of the options above." >&2
+      echo "" >&2
       exit 2 ;;
   esac
 done
