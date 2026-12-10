@@ -112,13 +112,44 @@ command -v pipewire  >/dev/null 2>&1 || missing+=("pipewire")
 command -v pw-cat    >/dev/null 2>&1 || missing+=("pipewire-tools (pw-cat)")
 command -v ffmpeg    >/dev/null 2>&1 || missing+=("ffmpeg")
 
+# Qt >= 6.5 needs libxcb-cursor to load the xcb platform plugin. Without it an
+# X11 desktop (Linux Mint, many others) fails at startup with:
+#   qt.qpa.plugin: From 6.5.0, xcb-cursor0 or libxcb-cursor0 is needed to load
+#   the Qt xcb platform plugin.
+#   Could not load the Qt platform plugin "xcb" ...
+# Only relevant when the app will actually run on X11, so check only if there is
+# no live Wayland socket. Verified missing on a fresh Linux Mint 22.3.
+xcb_cursor_missing=()
+_have_wayland=0
+for _s in "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"/wayland-*; do
+  case "$_s" in *".lock") continue ;; esac
+  [ -S "$_s" ] && { _have_wayland=1; break; }
+done
+if [ "$_have_wayland" -eq 0 ] && [ -n "${DISPLAY:-}" ]; then
+  if ! ldconfig -p 2>/dev/null | grep -q "libxcb-cursor\.so"; then
+    xcb_cursor_missing=(libxcb-cursor0)
+  fi
+fi
+unset _s _have_wayland
+
+if [ "${#xcb_cursor_missing[@]}" -gt 0 ]; then
+  echo "" >&2
+  echo "!! Missing libxcb-cursor (required by Qt >= 6.5 for the X11 plugin):" >&2
+  echo "     Ubuntu/Debian/Mint: sudo apt install libxcb-cursor0" >&2
+  echo "     Fedora           : sudo dnf install xcb-util-cursor" >&2
+  echo "     Arch/CachyOS     : sudo pacman -S xcb-util-cursor" >&2
+  echo "" >&2
+  read -r -p "   Continue without it? The window will not open on X11. [y/N] " _ans || _ans=n
+  case "$_ans" in [yY]*) : ;; *) exit 1 ;; esac
+fi
+
 if [ "${#missing[@]}" -gt 0 ]; then
   echo "" >&2
   echo "!! Missing system packages: ${missing[*]}" >&2
   echo "   Install them with your package manager first, e.g." >&2
-  echo "     Arch/CachyOS : sudo pacman -S pipewire wireplumber ffmpeg"
-  echo "     Ubuntu/Debian: sudo apt install pipewire wireplumber ffmpeg python3-venv"
-  echo "     Fedora       : sudo dnf install pipewire wireplumber ffmpeg"
+  echo "     Arch/CachyOS : sudo pacman -S pipewire wireplumber ffmpeg xcb-util-cursor" >&2
+  echo "     Ubuntu/Debian: sudo apt install pipewire wireplumber ffmpeg python3-venv libxcb-cursor0" >&2
+  echo "     Fedora       : sudo dnf install pipewire wireplumber ffmpeg xcb-util-cursor" >&2
   echo "" >&2
   # python3 is fatal; the audio tools can be installed after, but the app needs them.
   printf '%s\n' "${missing[@]}" | grep -qx "python3" && exit 1
