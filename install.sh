@@ -110,10 +110,32 @@ echo "==> Upgrading pip inside the venv"
 $VENV_PY -m pip install --quiet --upgrade pip
 
 # ── 3. Install PulseForge into the venv ────────────────────────────────────
-EXTRAS=""
-[ "$WITH_AI" -eq 1 ] && EXTRAS="[ai]"
-echo "==> Installing PulseForge${EXTRAS} (this pulls PySide6 + numpy on first run)"
-$VENV_PY -m pip install --quiet "$SCRIPT_DIR${EXTRAS}"
+echo "==> Installing PulseForge (this pulls PySide6 + numpy on first run)"
+# Core install is its own step and MUST succeed. The AI extra is installed
+# separately afterwards: onnxruntime publishes wheels only up to CPython 3.14,
+# so on a newer interpreter (Fedora 45 ships 3.15) `pip install .[ai]` aborts
+# the ENTIRE install — leaving a bare venv and no working app. Verified live:
+# on Fedora 45 `--ai` produced "Could not find a version that satisfies the
+# requirement onnxruntime>=1.17" and the core package was never installed.
+if ! $VENV_PY -m pip install --quiet "$SCRIPT_DIR"; then
+  echo "!! Core install failed — see the pip output above" >&2
+  exit 1
+fi
+
+AI_OK=0
+if [ "$WITH_AI" -eq 1 ]; then
+  echo "==> Installing AI denoise (onnxruntime)"
+  if $VENV_PY -m pip install --quiet "onnxruntime>=1.17"; then
+    AI_OK=1
+  else
+    cat >&2 <<'EOF'
+!! onnxruntime could not be installed for this Python interpreter.
+   onnxruntime ships wheels only up to CPython 3.14; this system's python3 is
+   newer, so AI denoise is unavailable here. PulseForge itself is installed and
+   works — every non-AI stage (gate, HPF, EQ, comp, limiter) is unaffected.
+EOF
+  fi
+fi
 
 # ── 4. Launcher wrapper on PATH ────────────────────────────────────────────
 echo "==> Writing launcher $WRAPPER"
