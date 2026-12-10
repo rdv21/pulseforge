@@ -145,9 +145,12 @@ sudo apt install pipewire wireplumber ffmpeg python3-venv python3-full
 ### Install PulseForge
 
 > **If `pip install .` stops with `error: externally-managed-environment`**, that is
-> PEP 668 — Arch/CachyOS, Ubuntu 23.04+, Debian 12+ and Fedora 38+ all forbid pip
-> from writing into the OS Python. **Do not use `--break-system-packages`** (it can
-> break system packages). Use the installer below, or a virtual environment.
+> PEP 668 — Arch/CachyOS, Ubuntu 23.04+ and Debian 12+ mark the system Python as
+> externally managed. **Do not use `--break-system-packages`** (it can break system
+> packages). Use the installer below, or a virtual environment.
+>
+> (Fedora does *not* enforce PEP 668 on its system Python — `pip install .` works
+> there and installs into `~/.local`. The installer handles both cases.)
 
 #### Option A: The installer (recommended)
 

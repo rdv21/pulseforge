@@ -1,7 +1,7 @@
 #!/bin/bash
 # PulseForge installer — one command, works on distros that mark the system
-# Python as externally managed (PEP 668: Arch/CachyOS, Ubuntu 23.04+, Debian 12+,
-# Fedora 38+).
+# Python as externally managed (PEP 668: Arch/CachyOS, Ubuntu 23.04+, Debian 12+).
+# Fedora does not enforce PEP 668, but the venv installer is harmless there too.
 #
 # Why this exists: `pip install .` fails on those distros with
 #     error: externally-managed-environment
