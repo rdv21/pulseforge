@@ -87,9 +87,15 @@
     if (typeof QWebChannel !== "undefined") { doConnect(); return; }
     if (typeof qt === "undefined") return;
     var s = document.createElement("script");
-    s.src = "qrc:///qtwebchannel/qwebchannel.js";
+    /* The page is served over http://127.0.0.1:8765/ (Chromium blocks the
+       cross-scheme qrc:// load: "Not allowed to load local resource"), so the
+       QtWebChannel client is VENDORED into the served web tree instead. Loaded
+       relative to index.html, exactly like the other shell scripts. */
+    s.src = "js/vendor/qwebchannel.js";
     s.onload = doConnect;
-    s.onerror = function () {};
+    s.onerror = function () {
+      notify("Window controls unavailable: could not load the desktop bridge client", "error");
+    };
     document.head.appendChild(s);
   }
   /* ARITY MATTERS with QWebChannel: a call whose argument count does not match
@@ -111,13 +117,16 @@
   /* ── window controls ───────────────────────────────────────────────────── */
   function minimize() {
     if (bridgeCall("hide")) return true;
-    notify("Minimize to tray is available in the desktop app", "info");
+    /* Reached ONLY when the host bridge is not linked — this IS the desktop app,
+       so the old "available in the desktop app" wording was misleading. Say what
+       actually went wrong instead. */
+    notify("Window controls unavailable: desktop bridge not connected", "error");
     return false;
   }
   /* The owner decided the ✕ ALSO minimizes to tray (audio keeps running).
      Quit lives on the tray icon's right-click menu in the host. */
   function close() { return minimize(); }
-  function quit() { if (!bridgeCall("quit")) notify("Quit is available in the desktop app", "info"); }
+  function quit() { if (!bridgeCall("quit")) notify("Window controls unavailable: desktop bridge not connected", "error"); }
 
   /* ── pop-out OS windows (host bridge) ────────────────────────────────────
      Chromium cannot create a second top-level OS window, so the editors ask the

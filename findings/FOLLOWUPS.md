@@ -335,3 +335,68 @@ next wave.
 - **gate_risk**: low
 - **needs_runtime**: no
 - **status**: open
+
+---
+
+### PF-followup-18 — Misleading toast + y=1080 secondary-screen question (same pass as the bridge fix)
+- **severity**: low
+- **concern**: ux
+- **location**: pulseforge/web/js/shell/window.js (`minimize`/`quit` toast)
+- **evidence**: The old fallback read "Minimize to tray is available in the
+  desktop app" — printed *in the desktop app*, so it read as false. Fixed in the
+  same pass as PF-bug-19 to "Window controls unavailable: desktop bridge not
+  connected" (and the same for `quit`), which states the real failure.
+- **why**: A message that contradicts the context trains the user to ignore it.
+- **fix**: done in this pass (window.js).
+- **gate_risk**: low
+- **needs_runtime**: no
+- **status**: closed
+
+---
+
+### PF-bug-19 — Desktop bridge never connects: QtWebChannel client loaded from `qrc://` on an http page
+- **severity**: high
+- **concern**: functionality
+- **location**: pulseforge/web/js/shell/window.js:90 (injected src); added pulseforge/web/js/vendor/qwebchannel.js
+- **evidence**: The page runs from `http://127.0.0.1:8765/` and injected the
+  QtWebChannel client with `src="qrc:///qtwebchannel/qwebchannel.js"`. Chromium
+  blocks that cross-scheme load — the journal shows, once per window,
+  `Not allowed to load local resource: qrc:///qtwebchannel/qwebchannel.js`
+  (4x/launch). `QWebChannel`/`qt` therefore stay undefined → `state.bridge`
+  stays null → every `PF.shell.window` bridgeCall silently returns false. The
+  host logs `bridge.<name>` for every call (ui_host.py `_note`); a whole run's
+  journal contains **zero** `bridge.` lines. Symptoms: titlebar Minimize/Close
+  no-op (+ misleading toast), the wing opens in the DOM (`dom_wing=1`) but the
+  OS window never grows (geometry stays 936x538), pop-outs can't be created.
+- **fix**: Vendor `/usr/share/qt6/webchannel/qwebchannel.js` into the served
+  tree as `pulseforge/web/js/vendor/qwebchannel.js` (served by `_serve_static`;
+  `.js` already in the MIME map) and inject that origin-relative path instead.
+  Proven: the served file returns 200/`application/javascript`/16054 B and
+  defines `QWebChannel`; the served `window.js` now injects
+  `js/vendor/qwebchannel.js` with zero `qrc://` refs. Simulated old-vs-new
+  inject: `qrc://` → BLOCKED (exact journal error); `js/vendor/...` → LOADED.
+- **why**: Without a linked bridge the entire frameless affordance set is dead.
+- **gate_risk**: low
+- **needs_runtime**: yes — the running instance (PID 43403) booted on the
+  pre-fix page and has no reload route; a relaunch is required for the live app
+  to pick it up (not performed: one shared running instance, owner in use).
+- **status**: fixed (code + served artifact); live verification pending relaunch
+
+---
+
+### PF-note-20 — main window spawns at y=1080 on DP-1: INTENDED, not off-screen
+- **severity**: info
+- **concern**: n/a
+- **location**: pulseforge/ui_host.py (~995 screen log), QML geometry
+- **evidence**: Startup log: `screen DP-1 2752x1152 @ 0,1080 [primary]` and
+  `screen DP-2 1920x1080 @ 457,0`. DP-1 is the PRIMARY and its origin is
+  y=1080 (DP-2 sits above it at y=0..1080). So a main window at y=1080 lands at
+  the top-left of the primary screen — fully on-screen. The host also documents
+  that Wayland clients cannot position themselves (xdg-shell has no move
+  request), so KWin places the window; the y value is a request, logged for
+  diagnostics only. Not a bug; no change needed.
+- **why**: Prevents a future "off-screen window" wild goose chase.
+- **fix**: none.
+- **gate_risk**: none
+- **needs_runtime**: no
+- **status**: closed
