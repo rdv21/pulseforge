@@ -30,5 +30,26 @@ Cap: **5 concurrent children** (maxChildrenPerAgent=5).
 - Pixel gate = environmentally stale (template fails its own goldens 12/12). NOT re-baselining.
 - Visual verification = direct render + structural compare, evidence PNGs.
 
+## Wave 3 — hardening (done)
+- **Backend hardening agent** degenerated into an output loop (delivery failed, wrote NOTHING — verified aec.py unchanged). It DID surface 3 real defects, which the control brain fixed:
+  - AEC allocated the ~7.9 MB NLMS regressor matrix TWICE per 10 ms block → fixed (reuse `_X_buf`).
+  - `main.getMicSettings` was stale (missing new fields, wrong defaults, wrong units) → rewritten.
+- **UI hardening agent** found + fixed **4 HIGH dead-control bugs** (the `#popMic` sliders/toggles never committed — a test-only green). DOM 102/102, gate green.
+
+## Wave 4 — verification (done)
+- **Independent verification agent** (refute-style): confirmed chain order, D-5, DSP math, non-finite safety, routes, UI wiring, AEC, efficiency. **Refuted / found:**
+  - **D1 (HIGH): the mic compressor stage was silently dropped from `_process_loop`** (enabled by default, routes/UI present, but no `.process()` call). → **FIXED** by the control brain (restored `mb_compressor`/`compressor` calls).
+  - **D2 (MED): test-lab stub returned raw 0..1 for deepvqe.strength/ambient_nr.level** vs the real bridge's ×100 → **FIXED** (stub + integration test aligned to the real units).
+  - **D3 (LOW): EQ UI still 8 bands, no filter-type selector** → delegated to `w4-ui-gaps`.
+  - **D4 (LOW): gate.release has no UI control** → delegated to `w4-ui-gaps`.
+  - Stale comments refuted (mbcomp "reachable" — was true only after the D1 fix; "rows rest at default" — only gain does).
+- **Control-brain live probe**: every mic GET route 200; every new route POST round-trips a non-default value; EQ band `type` persists; test-lab boot green.
+
+## Known remaining gaps (documented, not bugs)
+- DeepVQE hop still 480 (PLAN recommended 512 for Sonar fidelity).
+- QML `MicSettingsWindow.qml` not updated (retired path; out of scope).
+- Template mirror lives at the workspace root `pf-redesign/pulseforge-ui.html` (outside the build repo, so unversioned).
+- Repo pixel gate is environmentally stale (template fails its own goldens 12/12) — not re-baselined.
+
 ## Base ref
 - `fa828de` (live repo HEAD) → clone; campaign commits: `324f7b3`, `321a7eb`, `2f3635e`.

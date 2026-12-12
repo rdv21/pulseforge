@@ -85,9 +85,11 @@ def test_settings_payload_has_all_fields_in_route_units(server):
     s = _get(base + "/api/mic/settings")
     for f in REQUIRED_FIELDS:
         assert f in s, f"settings missing field {f!r}"
-    # 0..1 fields must NOT be pre-scaled by 100 (the SCALE_IN pitfall).
-    assert 0.0 <= s["deepvqe"]["strength"] <= 1.0
-    assert 0.0 <= s["ambient_nr"]["level"] <= 1.0
+    # Units (matching the REAL bridge + the client's SCALE_IN): deepvqe.strength
+    # and ambient_nr.level are 0..100; gain/impact_nr/vol_stab are route units 0..1.
+    assert 0.0 <= s["deepvqe"]["strength"] <= 100.0
+    assert 0.0 <= s["ambient_nr"]["level"] <= 100.0
+    assert 0.0 <= s["gain"] <= 1.0
     assert 0.0 <= s["impact_nr"]["aggressiveness"] <= 1.0
     assert 0.0 <= s["vol_stab"]["level"] <= 1.0
 

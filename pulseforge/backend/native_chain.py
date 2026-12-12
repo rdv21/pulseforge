@@ -724,11 +724,23 @@ class NativeMicChain:
                     block = np.zeros_like(block)
 
                 # volume stabilizer — the default mic dynamics stage (D-3).
-                # (mbcomp, the legacy mic dynamics stage, defaults OFF and is
-                # NOT in the D-2 order; it stays reachable only via its own
-                # enabled flag for users who opt back in.)
                 if self.vol_stab is not None:
                     block = self.vol_stab.process(block)
+                    if not np.all(np.isfinite(block)):
+                        block = np.zeros_like(block)
+
+                # Legacy mic compressor: the single-band CompressorProcessor is
+                # the mic dynamics fallback (D-3); MultibandCompressor defaults
+                # OFF on the mic (Sonar reserves MB for render) and is reachable
+                # only when explicitly enabled. Both were in the pre-campaign
+                # chain and MUST stay callable, or the enabled compressor (and
+                # its routes/UI) would silently process nothing.
+                if self.mb_compressor is not None and self.mb_compressor.enabled:
+                    block = self.mb_compressor.process(block)
+                    if not np.all(np.isfinite(block)):
+                        block = np.zeros_like(block)
+                elif self.compressor is not None and getattr(self.compressor, "enabled", True):
+                    block = self.compressor.process(block)
                     if not np.all(np.isfinite(block)):
                         block = np.zeros_like(block)
 

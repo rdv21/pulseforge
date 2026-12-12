@@ -78,8 +78,19 @@ class StubBridge:
                     "volume": float(self._mic.get("volume", 1.0))}
 
     def getMicSettings(self):
+        """Return mic settings in the SAME units as the real bridge
+        (main.getMicSettings): `deepvqe.strength` and `ambient_nr.level` are
+        sent 0..100 (the client applies SCALE_IN 0.01); `gain`,
+        `impact_nr.aggressiveness` and `vol_stab.level` stay in route units
+        (0..1). Serving raw 0..1 for strength/level here made UI hydration
+        against the lab paint denoise=1 / ambient=0 instead of 90 / 40."""
         with self._lock:
-            return copy.deepcopy(self._mic)
+            d = copy.deepcopy(self._mic)
+        dv = d.setdefault("deepvqe", {})
+        anr = d.setdefault("ambient_nr", {})
+        dv["strength"] = int(round(float(dv.get("strength", 0.9)) * 100))
+        anr["level"] = int(round(float(anr.get("level", 0.4)) * 100))
+        return d
 
     def setMicProcessingEnabled(self, enabled):
         with self._lock:
