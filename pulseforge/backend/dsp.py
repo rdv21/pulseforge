@@ -210,22 +210,31 @@ class GateProcessor:
             self._update_auto_threshold(rms)
 
         # Gate state machine — RMS-based with true hysteresis + hold timer.
-        # Open when the level crosses the open threshold; once open, stay open
-        # (subject to the hold timer) until it falls BELOW the close threshold.
+        # Open when the level crosses the open threshold; once open, STAY open
+        # while the level is at or above the close threshold (open − hysteresis),
+        # regardless of the hold timer. The hold timer only delays closing when
+        # the level has ALREADY dropped below the close threshold, so brief dips
+        # below close do not chatter the gate. (D-7: "stay open until the level
+        # drops a further hysteresis_db below the open point".)
         if rms > self.threshold:
             self._gate_open = True
             self._target_gain = 1.0
             self._hold_counter = self._hold_samples
-        elif not self._gate_open or rms <= self._close_threshold:
-            # Never opened, or dropped through the hysteresis band — close.
-            self._gate_open = False
+        elif not self._gate_open:
+            # Never opened — stay closed.
             self._target_gain = self.range
             self._hold_counter = 0
+        elif rms > self._close_threshold:
+            # Open and inside the hysteresis band — hold open; the level has
+            # not fallen below the close point, so hysteresis keeps it open.
+            self._target_gain = 1.0
+            self._hold_counter = self._hold_samples
         elif self._hold_counter > 0:
-            # Inside the hysteresis band (open, above close) — hold.
+            # Below the close threshold but still within the hold window —
+            # keep the gate open for the remaining hold time.
             self._hold_counter -= len(block)
         else:
-            # Hold expired — close.
+            # Below close and hold expired — close.
             self._gate_open = False
             self._target_gain = self.range
         # Choose ramp speed based on direction (open vs close)

@@ -48,7 +48,7 @@ def test_gate_opens_on_loud_and_closes_on_quiet_with_hysteresis():
     gate = dsp.GateProcessor(threshold_db=-50.0, hysteresis_db=3.0,
                              attack_ms=5.0, hold_ms=0.0, release_ms=5.0,
                              range_db=-40.0)
-    quiet_amp = 10.0 ** (-60.0 / 20.0)          # ~-63 dB RMS, below close point
+    quiet_amp = 10.0 ** (-72.0 / 20.0)          # ~-75 dB RMS, BELOW the close point (-65 dB)
     loud_amp = 10.0 ** (-30.0 / 20.0)           # ~-33 dB RMS, well above open
     quiet_rms = quiet_amp / np.sqrt(2.0)
     loud_rms = loud_amp / np.sqrt(2.0)

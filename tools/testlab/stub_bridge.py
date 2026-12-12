@@ -90,6 +90,11 @@ class StubBridge:
         anr = d.setdefault("ambient_nr", {})
         dv["strength"] = int(round(float(dv.get("strength", 0.9)) * 100))
         anr["level"] = int(round(float(anr.get("level", 0.4)) * 100))
+        # The real bridge (main.getMicSettings) serves `compressor.ratio` (the UI
+        # reads that key), while the config stores the ratio under `amount`.
+        comp = d.setdefault("compressor", {})
+        if "ratio" not in comp:
+            comp["ratio"] = comp.get("amount", 3.0)
         return d
 
     def setMicProcessingEnabled(self, enabled):
