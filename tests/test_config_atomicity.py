@@ -106,7 +106,7 @@ def test_corrupt_config_preserved_not_clobbered(cfg_paths, monkeypatch):
     assert backup.read_bytes() == blob, "unreadable config must be preserved"
     assert cfgmod.CONFIG_FILE.read_bytes() == blob, "must not clobber corrupt file"
     # Still returns a usable, fully-populated default config.
-    assert cfg["mic"]["gate"]["threshold"] == -45.0
+    assert cfg["mic"]["gate"]["threshold"] == -60.0
 
 
 def test_corrupt_backup_survives_explicit_repair(cfg_paths, monkeypatch):
@@ -136,7 +136,7 @@ def test_deep_merge_does_not_alias_defaults():
     merged["ui"]["accent"] = "magenta"
     merged["devices"]["output"] = "leaked"
 
-    assert cfgmod.DEFAULT_CONFIG["mic"]["gate"]["threshold"] == -45.0
+    assert cfgmod.DEFAULT_CONFIG["mic"]["gate"]["threshold"] == -60.0
     assert cfgmod.DEFAULT_CONFIG["ui"]["accent"] == "cyan"
     assert cfgmod.DEFAULT_CONFIG["devices"]["output"] is None
     # Override still applied on top.

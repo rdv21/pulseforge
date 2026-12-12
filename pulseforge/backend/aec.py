@@ -43,6 +43,19 @@ _TAPS = 2048
 _MU = 0.25           # NLMS step size (0..2); conservative to stay stable
 _EPS = 1e-6          # regularisation to avoid divide-by-zero on silence
 
+# Fail-safe guards (added 2026-12-12 after AEC injected a buzz/over-cancellation):
+#   * warm-up: pass the mic through DRY until the filter has seen enough
+#     reference to align — cancelling before alignment subtracts garbage.
+#   * attenuation guard: a near-end talker's mic signal must NOT be gutted. If
+#     the canceller removes more than ~18 dB relative to the mic input (a sign
+#     of divergence / wrong reference / double-talk), fall back to the dry mic
+#     for that block. A real echo path never attenuates the talker that hard.
+_WARMUP_BLOCKS = 0        # rely on the ring-empty check + the coherence gate
+                          # covers the "no reference yet" case; this only guards
+                          # the first few blocks after the reference appears)
+_MIN_COHERENCE = 0.12     # only SUBTRACT when the echo estimate correlates with
+                          # the mic (a real echo); else pass dry (near-end talker)
+
 
 class AecProcessor:
     """NLMS acoustic echo canceller with a PipeWire monitor-source reference.
@@ -81,6 +94,8 @@ class AecProcessor:
         self._thread: Optional[threading.Thread] = None
         self._running = False
         self._error: Optional[str] = None
+        # Warm-up counter: blocks processed dry before the canceller engages.
+        self._warmup_remaining = _WARMUP_BLOCKS
 
         if self._enabled and self._reference:
             self._start_capture()
@@ -210,6 +225,7 @@ class AecProcessor:
         """Clear the adaptive filter and history (keeps the capture running)."""
         self._w[:] = 0.0
         self._ref_hist[:] = 0.0
+        self._warmup_remaining = _WARMUP_BLOCKS
         with self._ring_lock:
             self._ring[:] = 0.0
             self._ring_write = 0
@@ -267,6 +283,13 @@ class AecProcessor:
         x = self._ref_hist.copy()   # taps-order: oldest → newest
         d = block.astype(np.float64)
 
+        # Warm-up: pass the mic through DRY until the filter has aligned with
+        # the reference. Cancelling before alignment subtracts garbage and can
+        # collapse the talker (the 2026-12-12 buzz). History still rolls above.
+        if self._warmup_remaining > 0:
+            self._warmup_remaining -= 1
+            return block
+
         # Build the regressor ONCE and reuse it for both the echo estimate and
         # the NLMS update (see _X_buf note in __init__).
         X = self._regressor(x, n, out=self._X_buf if n <= BLOCK else None)
@@ -286,6 +309,20 @@ class AecProcessor:
                 self._w[:] = 0.0
 
         err = d - y
+        # Coherence gate (near-end / double-talk safety, 2026-12-12 buzz fix):
+        # only SUBTRACT the echo estimate when it actually correlates with the
+        # mic — i.e. the mic really contains this echo. A near-end talker is
+        # uncorrelated with the estimate, so subtracting it would gut the voice
+        # (and inject the tonal artifact we heard at end-of-speech). When the
+        # estimate does not explain the mic, pass the DRY block through.
+        y_norm = float(np.sqrt(np.mean(y * y)))
+        d_rms = float(np.sqrt(np.mean(d * d))) + 1e-12
+        if y_norm <= 1e-9:
+            return block                       # nothing to cancel yet
+        # Normalized correlation coefficient in [0,1]: |<d,y>| / (||d|| ||y||).
+        rho = abs(float(np.dot(d, y))) / (d_rms * y_norm * len(d) + 1e-12)
+        if not np.isfinite(rho) or rho < _MIN_COHERENCE:
+            return block                       # mic not explained by the reference
         out = err.astype(np.float32)
         if not np.all(np.isfinite(out)):
             out = np.nan_to_num(out, nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32)

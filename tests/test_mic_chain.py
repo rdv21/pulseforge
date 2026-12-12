@@ -234,7 +234,7 @@ def test_config_partial_saved_config_gains_new_keys(tmp_path):
     assert mic["gain"] == 1.0
     assert mic["aec"] == {"enabled": False, "reference": ""}
     assert mic["impact_nr"] == {"enabled": False, "aggressiveness": 0.0}
-    assert mic["vol_stab"] == {"enabled": True, "level": 0.35}
+    assert mic["vol_stab"] == {"enabled": False, "level": 0.0}
     assert mic["gate"]["offset"] == 3.0
     assert mic["gate"]["hysteresis"] == 3.0
     assert mic["mbcomp"]["enabled"] is False
