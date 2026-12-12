@@ -170,7 +170,73 @@ Every brief carries: read this file first; the design docs; exact owned files; t
 your tests pass then run `make gate`"; report honestly what was missing; stop-and-report if blocked; no
 commits; scratch-only live probes; the project prohibitions (native select, config isolation, two-source).
 
-## 10. Decisions log
+## 11. Frozen interfaces (agents MUST match these exactly)
+
+### 11.1 DSP processor protocol (`pulseforge/backend/dsp.py`)
+
+Every processor exposes:
+```python
+class X:
+    def __init__(self, enabled: bool = True, **params): ...
+    def set_enabled(self, enabled: bool) -> None: ...
+    def process(self, block: np.ndarray) -> np.ndarray: ...   # (480,) float32 in/out, stateful across calls
+    def reset(self) -> None: ...                              # clear filter/envelope state
+    def set_params(self, **kw) -> None: ...                   # live param updates (clip/validate inside)
+```
+Blocks are `np.float32`, length `BUFFER_SAMPLES=480`, mono. Processors MUST be robust to non-finite
+input (never let a NaN/Inf propagate into filter state — mirror the existing `np.isfinite` guard).
+
+Classes (existing ones are extended, not rewritten from scratch):
+- `GateProcessor` — add `hysteresis_db` (close threshold = threshold − hysteresis) and `auto_threshold`
+  offset default `3.0`.
+- `EQProcessor` — 10 bands; each band `{freq, gain, q, type}`; `type` ∈
+  `{"PeakingEQ","LowShelf","HighShelf","LowPass","HighPass","BandPass","Notch","AllPass"}`;
+  implement the RBJ cookbook coefficients for the non-peaking types. `set_bands(list[dict])`.
+- `BiquadHighPass` — unchanged (discrete HPF stage kept).
+- `CompressorProcessor` — unchanged single-band (also the MB per-band engine).
+- `AmbientNoiseReduction` — unchanged; `level` 0..1.
+- `LimiterProcessor` — unchanged (kept as safety).
+- `MultibandCompressor` — unchanged (default OFF on mic now).
+- `CaptureGain` — NEW; linear gain, `process` multiplies.
+- `VolumeStabilizer` — NEW; slow gain-riding compressor (long attack/release, low ratio). Params:
+  `level` 0..1 (maps to an internal target range).
+- `ImpactNoiseReduction` — NEW; FFT-domain transient/impulse suppressor. Param: `aggressiveness` 0..1.
+
+### 11.2 AEC (`pulseforge/backend/aec.py`, NEW)
+```python
+class AecProcessor:
+    def __init__(self, enabled: bool = False, reference: str = "", sample_rate: int = 48000): ...
+    def set_enabled(self, enabled: bool) -> None: ...
+    def set_reference(self, reference: str) -> None: ...     # PipeWire monitor source name; "" = none
+    def process(self, block: np.ndarray) -> np.ndarray: ...  # reads its own reference capture internally
+    def reset(self) -> None: ...
+    def available(self) -> bool: ...                          # False if it cannot run (no ref / dep)
+```
+When `enabled` is False or no reference, `process` is a passthrough and `available()` is False. It must
+never block the mic loop; capture the reference in a background thread.
+
+### 11.3 Bridge methods (`pulseforge/main.py`, `PulseForgeBridge`)
+
+Must exist (exact names), each persisting via `config.save_config`:
+`getMicState`, `getMicSettings`, `setMicProcessingEnabled`, `setMicMonitor`, `setMicVolume`,
+`setMicMute`, `setMicStream`, `setMicGain`, `getDeepvqeStatus`, `setDeepvqeEnabled`,
+`setDeepvqeStrength`, `setGateEnabled`, `setGateThreshold`, `setGateRange`, `setGateAutoThreshold`,
+`setGateOffset`, `setGateAttack`, `setGateHold`, `setGateRelease`, `setGateHysteresis`,
+`setHpfEnabled`, `setHpfFreq`, `setAmbientNrEnabled`, `setAmbientNrLevel`, `setImpactNrEnabled`,
+`setImpactNrAggressiveness`, `setVolStabEnabled`, `setVolStabLevel`, `getAecStatus`, `setAecEnabled`,
+`setAecReference`, `setMbCompEnabled`, `setLimiterEnabled`, `setLimiterCeiling`, `setCompEnabled`,
+`setCompThreshold`, `setCompRatio`, `setCompMakeup`, `getEqBands`, `setEqEnabled`, `setEqBand`,
+`getEqPresets`, `loadEqPreset`, `saveEqPreset`.
+
+`setEqBand(idx, freq, gain, q, type)` — `type` defaults to `"PeakingEQ"`.
+
+### 11.4 Chain API (`pulseforge/backend/native_chain.py`, `NativeMicChain`)
+
+`_process_loop` order (D-2). Passthrough setters mirror the bridge. `set_eq_bands(list[dict])` accepts up
+to 10 bands with `type`. The DNN↔legacy-NR exclusion (D-5) is enforced IN THE LOOP: when
+`self._deepvqe.enabled`, `ambient_nr` and `impact_nr` are bypassed regardless of their own enabled flag.
+
+## 12. Decisions log
 
 - **2026-12-12** — Config isolation added (`PULSEFORGE_CONFIG_DIR`) so the copy never reads the live
   config. Committed to the build copy.
