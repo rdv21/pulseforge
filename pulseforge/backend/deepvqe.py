@@ -56,9 +56,16 @@ class DeepVQEDenoiser:
     """
 
     def __init__(self, model_path: Optional[str] = None, strength: float = 0.7,
-                 enabled: bool = True):
+                 enabled: bool = True, tail_preserve: float = 0.5):
         self._model_path = str(model_path or _MODEL_PATH)
         self._strength = float(np.clip(strength, 0.0, 1.0))
+        # Tail preservation (2026-12-12): the model thins the voice body at the
+        # end of a sentence (decaying envelope). When the input block is a tail
+        # (short-term level well below the running peak), blend back toward the
+        # DRY spectrum so the natural body survives. 0 = off, 1 = fully dry at
+        # the quietest tail. Default 0.6.
+        self._tail_preserve = float(np.clip(tail_preserve, 0.0, 1.0))
+        self._env_peak = 0.0
         self.enabled = bool(enabled)
 
         self._session = None
@@ -144,6 +151,9 @@ class DeepVQEDenoiser:
     def set_strength(self, strength: float):
         self._strength = float(np.clip(strength, 0.0, 1.0))
 
+    def set_tail_preserve(self, value: float):
+        self._tail_preserve = float(np.clip(value, 0.0, 1.0))
+
     def set_enabled(self, enabled: bool):
         self.enabled = bool(enabled)
 
@@ -183,12 +193,22 @@ class DeepVQEDenoiser:
             self._state = {name: v for name, v in zip(self._state_names, outs[1:])}
 
             s = self._strength
-            if s >= 0.999:
+            # Tail-aware blend: scale the wet amount down as the input decays
+            # below the running peak, so end-of-sentence body is not stripped.
+            blk_rms = float(np.sqrt(np.mean(np.asarray(block, dtype=np.float64) ** 2)))
+            self._env_peak = max(blk_rms, self._env_peak * 0.995)
+            rel = blk_rms / (self._env_peak + 1e-9)
+            # rel ~1 during speech, <1 as it decays; ramp 0..1 across 0.20..0.55
+            # (wide enough that a decaying tail — even over a noise floor —
+            # falls below 0.55 and gets some dry blended back).
+            tail_gain = float(np.clip((rel - 0.35) / 0.35, 0.0, 1.0))
+            eff_s = s * (1.0 - self._tail_preserve * (1.0 - tail_gain))
+            if eff_s >= 0.999:
                 blended = wet * MAKEUP
-            elif s <= 0.001:
+            elif eff_s <= 0.001:
                 blended = spec
             else:
-                blended = (1.0 - s) * spec + s * (wet * MAKEUP)
+                blended = (1.0 - eff_s) * spec + eff_s * (wet * MAKEUP)
 
             frame = np.fft.irfft(blended, n=N_FFT)               # [1024]
             self._ola += frame * _W

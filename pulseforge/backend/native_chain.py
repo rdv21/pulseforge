@@ -1014,10 +1014,13 @@ class NativeMicChain:
 
     # ─── DeepVQE AI denoiser ──────────────────────────────────────
 
-    def set_deepvqe(self, strength: float = None, enabled: bool = None):
-        """Set AI denoiser strength (0.0-1.0) and/or enable state."""
+    def set_deepvqe(self, strength: float = None, enabled: bool = None,
+                    tail_preserve: float = None):
+        """Set AI denoiser strength (0.0-1.0), enable state, and/or tail preserve."""
         if strength is not None:
             self._deepvqe.set_strength(max(0.0, min(1.0, strength)))
+        if tail_preserve is not None:
+            self._deepvqe.set_tail_preserve(max(0.0, min(1.0, tail_preserve)))
         if enabled is not None:
             self._deepvqe.set_enabled(enabled)
 

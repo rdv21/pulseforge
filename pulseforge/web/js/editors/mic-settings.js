@@ -74,6 +74,7 @@
   var RANGE_MAP = {
     "/api/mic/gain":                     function (r) { return clamp(r / 100, 0, 1); },                 /* 100 -> 1.0 linear */
     "/api/mic/deepvqe/strength":         function (r) { return clamp(r / 100, 0, 1); },                 /* 90 -> 0.90 */
+    "/api/mic/deepvqe/tail_preserve":   function (r) { return clamp(r / 100, 0, 1); },                 /* 50 -> 0.50 */
     "/api/mic/ambient_nr/level":         function (r) { return clamp(r / 100, 0, 1); },                 /* 40 -> 0.40 */
     "/api/mic/impact_nr/aggressiveness": function (r) { return clamp(r / 100, 0, 1); },                 /* 0 -> 0.0 */
     "/api/mic/vol_stab/level":           function (r) { return clamp(r / 100, 0, 1); },                 /* 0 -> 0.0 */
@@ -103,6 +104,7 @@
   var RANGE_INV = {
     "/api/mic/gain":                     function (v) { return v * 100; },
     "/api/mic/deepvqe/strength":         function (v) { return v * 100; },
+    "/api/mic/deepvqe/tail_preserve":   function (v) { return v * 100; },
     "/api/mic/ambient_nr/level":         function (v) { return v * 100; },
     "/api/mic/impact_nr/aggressiveness": function (v) { return v * 100; },
     "/api/mic/vol_stab/level":           function (v) { return v * 100; },
@@ -148,6 +150,7 @@
   var RANGE_FMT = {
     "/api/mic/gain":                     function (raw) { return Math.round(raw) + "%"; },
     "/api/mic/deepvqe/strength":         function (raw) { return Math.round(raw) + "%"; },
+    "/api/mic/deepvqe/tail_preserve":   function (raw) { return Math.round(raw) + "%"; },
     "/api/mic/ambient_nr/level":         function (raw) { return Math.round(raw) + "%"; },
     "/api/mic/impact_nr/aggressiveness": function (raw) { return Math.round(raw) + "%"; },
     "/api/mic/vol_stab/level":           function (raw) { return Math.round(raw) + "%"; },
@@ -193,6 +196,7 @@
     switch (route) {
       case "/api/mic/gain":              return pick(d.gain, 1.0);
       case "/api/mic/deepvqe/strength":  return pick(dv.strength, 90);
+      case "/api/mic/deepvqe/tail_preserve": return pick(dv.tail_preserve, 0.5);
       case "/api/mic/ambient_nr/level":  return pick(anr.level, 40);
       case "/api/mic/impact_nr/aggressiveness": return pick(inp.aggressiveness, 0.0);
       case "/api/mic/vol_stab/level":    return pick(vs.level, 0.0);
@@ -239,6 +243,7 @@
     "gain":                    { route: "/api/mic/gain", kind: "range" },
     "deepvqe.enabled":         { route: "/api/mic/deepvqe/enabled", kind: "switch" },
     "deepvqe.strength":        { route: "/api/mic/deepvqe/strength", kind: "range" },
+    "deepvqe.tail_preserve":   { route: "/api/mic/deepvqe/tail_preserve", kind: "range" },
     "gate.enabled":            { route: "/api/mic/gate/enabled", kind: "switch" },
     "gate.threshold":          { route: "/api/mic/gate/threshold", kind: "range" },
     "gate.range":              { route: "/api/mic/gate/range", kind: "range" },

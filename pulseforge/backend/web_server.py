@@ -2829,6 +2829,11 @@ class WebServer:
             bridge.setDeepvqeStrength(strength)
             return {"status": "ok"}
 
+        if path == "/api/mic/deepvqe/tail_preserve" and method == "POST":
+            value = self._float_param(params, "value", 0.5)
+            bridge.setDeepvqeTailPreserve(value)
+            return {"status": "ok"}
+
         # ─── Gate ───
         if path == "/api/mic/gate/enabled" and method == "POST":
             enabled = params.get("enabled", "false").lower() == "true"

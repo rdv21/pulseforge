@@ -81,7 +81,7 @@ DEFAULT_CONFIG = {
         # 12.0); `hysteresis` is the close-below-open margin in dB (D-7).
         "gate":      {"threshold": -60.0, "enabled": False, "attack": 25.0, "hold": 300.0, "release": 200.0, "range": -25.0, "auto_threshold": False, "offset": 3.0, "hysteresis": 3.0},
         "eq":        {"enabled": True, "bands": []},  # populated from preset (up to 10 bands w/ type)
-        "deepvqe":   {"enabled": True, "strength": 0.9},  # AI denoiser (ONNX); ON by default (D-2), Sonar mix 0.9
+        "deepvqe":   {"enabled": True, "strength": 0.9, "tail_preserve": 0.5},  # AI denoiser (ONNX); ON by default; tail_preserve keeps end-of-sentence body
         "aec":       {"enabled": False, "reference": ""},  # opt-in echo canceller (Sonar default: off), "" = no reference
         "hpf":       {"enabled": True, "freq": 80.0},  # high-pass (rumble/plosives)
         "ambient_nr": {"enabled": False, "level": 0.35},  # spectral NR (Sonar default OFF; DeepVQE supersedes it anyway)

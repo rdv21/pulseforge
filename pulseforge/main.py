@@ -461,6 +461,7 @@ class PulseForgeBridge(QObject):
         self._mic_chain.set_deepvqe(
             strength=dv_cfg.get("strength", 0.9),
             enabled=dv_cfg.get("enabled", True),
+            tail_preserve=dv_cfg.get("tail_preserve", 0.5),
         )
 
         # Adaptive ambient NR
@@ -1337,7 +1338,17 @@ class PulseForgeBridge(QObject):
             "available": dv.available,
             "enabled": dv_cfg.get("enabled", False),
             "strength": int(dv_cfg.get("strength", 0.7) * 100),
+            "tail_preserve": dv_cfg.get("tail_preserve", 0.5),
         }
+
+    @Slot(float)
+    def setDeepvqeTailPreserve(self, value: float):
+        """Set tail preservation (0..1) — blends the dry mic back at the quiet
+        end of a sentence so the voice body is not thinned out."""
+        value = max(0.0, min(1.0, value))
+        self._mic_chain.set_deepvqe(tail_preserve=value)
+        self._config.setdefault("mic", {}).setdefault("deepvqe", {})["tail_preserve"] = value
+        config.save_config(self._config)
 
     @Slot(float)
     def setDeepvqeStrength(self, strength: float):
