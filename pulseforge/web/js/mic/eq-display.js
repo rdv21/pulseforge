@@ -1,4 +1,4 @@
-/* PulseForge mic/eq-display.js — the 8-band parametric EQ display.
+/* PulseForge mic/eq-display.js — the 10-band parametric EQ display.
 
    A faithful web port of the GOOD old QML widget
    (pulseforge/qml/components/ParametricEQ.qml). Owner: feature A.
@@ -10,7 +10,9 @@
      · VOCAL ZONE annotations SUB / F0 / BODY / BITE / BRIL / AIR
      · the response curve is the SUM OF BELL FILTERS (bellResponse), sampled
        log-uniformly — not a polyline through the 8 handles
-     · 8 draggable points (drag = gain, wheel = Q, double-click = reset)
+     · 10 draggable points (drag = gain, wheel = Q, double-click = reset);
+       clicking a point SELECTS it so the editor's per-band TYPE control
+       (`setBandType`) knows which band it edits
      · a LIVE mic spectrum drawn behind the curve, exponentially smoothed
        (smoothFactor 0.7) and tinted brighter when the energy is concentrated
        in the vocal range (85 Hz – 4 kHz, >60 % of total power)
@@ -21,12 +23,26 @@
    renders. The spectrum animates with requestAnimationFrame ONLY while it is
    enabled AND still settling; it stops on its own the moment it converges.
 
-   Registers: PF.mic.eqDisplay = { mount, ZONES, EQ_FREQS, GRID_FREQS, WARP } */
+   The band set carries a per-band FILTER TYPE (CAMPAIGN D-6): `setBands`
+   preserves `b.type` and `inst.setBandType(idx,type)` updates it without a
+   commit (the editor posts it). Ignored visually (the curve is still the sum of
+   bell responses of the gains); carried so the commit path is faithful.
+
+   Registers: PF.mic.eqDisplay = { mount, ZONES, EQ_FREQS, FILTER_TYPES,
+                                  DEFAULT_TYPE, GRID_FREQS, WARP } */
 (function () {
   "use strict";
 
   var SVGNS = "http://www.w3.org/2000/svg";
-  var VERSION = "A2";
+  var VERSION = "A3";
+
+  /* The full RBJ filter-type set the DSP accepts (CAMPAIGN D-6 / §11.1). Order
+     matches the reference enum intent; the first is the default. */
+  var FILTER_TYPES = [
+    "PeakingEQ", "LowShelf", "HighShelf", "LowPass",
+    "HighPass", "BandPass", "Notch", "AllPass"
+  ];
+  var DEFAULT_TYPE = "PeakingEQ";
 
   function el(tag, attrs) {
     var n = document.createElementNS(SVGNS, tag);
@@ -52,8 +68,10 @@
   var GRID_FREQS = [60, 100, 200, 500, 1000, 2000, 4000, 8000, 12000];
   var GRID_DB = [-12, -6, 0, 6, 12];
 
-  /* Backend band set (GET /api/mic/eq/bands) — the resting shape before a read. */
-  var EQ_FREQS = [60, 100, 200, 500, 1500, 3000, 6000, 10000];
+  /* Backend band set (GET /api/mic/eq/bands) — the resting shape before a read.
+     10 bands (Sonar defaults, dsp-params §4): a 10-node editor even before the
+     first read so the display is complete at rest. */
+  var EQ_FREQS = [60, 100, 200, 500, 1000, 1500, 3000, 6000, 10000, 16000];
 
   var WARP = 0.7;          /* QML freqWarp: <1 expands lows/mids, squeezes highs */
   var CURVE_N = 224;       /* curve samples (QML used 256) */
@@ -66,7 +84,7 @@
 
   function defaultBands() {
     var out = [];
-    for (var i = 0; i < EQ_FREQS.length; i++) out.push({ freq: EQ_FREQS[i], gain: 0, q: 1 });
+    for (var i = 0; i < EQ_FREQS.length; i++) out.push({ freq: EQ_FREQS[i], gain: 0, q: 1, type: DEFAULT_TYPE });
     return out;
   }
   function fmtFreq(f) { return f >= 1000 ? (f / 1000) + "k" : String(Math.round(f)); }
@@ -106,7 +124,7 @@
         ? function (id) { return window.cancelAnimationFrame(id); } : null);
 
     var inst = { id: opts.id || "eq", W: W, H: H, version: VERSION };
-    var bands = [], points = [], commitFn = null;
+    var bands = [], points = [], commitFn = null, selectFn = null, selected = -1;
     var specOn = true, specFreq = [], specTarget = [], specShown = [];
     var rafId = 0, voice = false, unsub = null, destroyed = false;
 
@@ -254,6 +272,9 @@
     }
 
     /* ── setters ─────────────────────────────────────────────────────────── */
+    function applyPointSel() {
+      for (var i = 0; i < points.length; i++) points[i].classList.toggle("sel", i === selected);
+    }
     function syncPoints() {
       if (points.length !== bands.length) {
         while (gPts.firstChild) gPts.removeChild(gPts.firstChild);
@@ -267,6 +288,10 @@
         }
       }
     }
+    function normType(t) {
+      var s = String(t == null ? "" : t);
+      return (FILTER_TYPES.indexOf(s) >= 0) ? s : DEFAULT_TYPE;
+    }
     inst.setBands = function (list) {
       var src = list || [];
       bands = [];
@@ -275,7 +300,8 @@
         bands.push({
           freq: num(b.freq, EQ_FREQS[i] || 1000),
           gain: num(b.gain, 0),
-          q: num(b.q, 1)
+          q: num(b.q, 1),
+          type: normType(b.type)
         });
       }
       syncPoints();
@@ -285,20 +311,42 @@
     inst.bands = function () {
       var out = [];
       for (var i = 0; i < bands.length; i++) {
-        out.push({ freq: bands[i].freq, gain: bands[i].gain, q: bands[i].q });
+        out.push({ freq: bands[i].freq, gain: bands[i].gain, q: bands[i].q, type: bands[i].type });
       }
       return out;
     };
     /* one band, no commit — for a caller that already posted the change itself */
-    inst.setBand = function (idx, freq, gain, q) {
+    inst.setBand = function (idx, freq, gain, q, type) {
       if (idx < 0 || idx >= bands.length) return inst;
       var b = bands[idx];
       if (freq != null && isFinite(parseFloat(freq))) b.freq = parseFloat(freq);
       if (gain != null && isFinite(parseFloat(gain))) b.gain = parseFloat(gain);
       if (q != null && isFinite(parseFloat(q))) b.q = parseFloat(q);
+      if (type != null) b.type = normType(type);
       redraw();
       return inst;
     };
+    /* Per-band FILTER TYPE (D-6). No commit: the editor owns the POST so the
+       type never posts twice (the display already commits gains on gesture). */
+    inst.setBandType = function (idx, type) {
+      if (idx < 0 || idx >= bands.length) return inst;
+      bands[idx].type = normType(type);
+      return inst;
+    };
+    inst.bandType = function (idx) {
+      return (idx >= 0 && idx < bands.length) ? bands[idx].type : DEFAULT_TYPE;
+    };
+    /* The band the user last touched (drag/wheel/dbl-click/click). Defaults to
+       band 0 so the editor's TYPE control always has a target. */
+    inst.selected = function () { return selected; };
+    inst.select = function (idx) {
+      if (idx == null || idx < 0 || idx >= bands.length) return inst;
+      selected = idx;
+      applyPointSel();
+      if (selectFn) { try { selectFn(idx); } catch (e) {} }
+      return inst;
+    };
+    inst.onSelect = function (fn) { selectFn = fn; return inst; };
     /* 0..1 normalized, 0 = TOP = +maxDb (the window.__eqA/__eqB contract) */
     inst.setLevels = function (levels) {
       if (!levels || !levels.length) return inst;
@@ -361,6 +409,7 @@
       host.innerHTML = "";
       points = [];
       bands = [];
+      selected = -1;
     };
 
     /* ── gestures: drag = gain · wheel = Q · double-click = reset ────────── */
@@ -375,6 +424,10 @@
       c.addEventListener("pointerdown", function (e) {
         dragging = true;
         c.classList.add("on");
+        /* a touch/click on a node SELECTS it (the TYPE control edits `selected`) */
+        selected = i;
+        applyPointSel();
+        if (selectFn) { try { selectFn(i); } catch (x) {} }
         if (e && e.preventDefault) e.preventDefault();
         if (c.setPointerCapture && e && e.pointerId != null) {
           try { c.setPointerCapture(e.pointerId); } catch (x) {}
@@ -403,6 +456,9 @@
       c.addEventListener("wheel", function (e) {
         if (e && e.preventDefault) e.preventDefault();
         if (!bands[i]) return;
+        selected = i;
+        applyPointSel();
+        if (selectFn) { try { selectFn(i); } catch (x) {} }
         var q = (bands[i].q || 1) + ((e && e.deltaY < 0) ? 0.2 : -0.2);   /* QML step */
         bands[i].q = clamp(Math.round(q * 10) / 10, 0.3, 6.0);
         if (commitFn) commitFn(i, bands[i].freq, bands[i].gain, bands[i].q);
@@ -437,6 +493,8 @@
     mount: mount,
     ZONES: ZONES,
     EQ_FREQS: EQ_FREQS,
+    FILTER_TYPES: FILTER_TYPES,
+    DEFAULT_TYPE: DEFAULT_TYPE,
     GRID_FREQS: GRID_FREQS,
     WARP: WARP
   };

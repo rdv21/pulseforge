@@ -321,6 +321,18 @@ html[data-theme="light"] .eq{background:rgba(0,0,0,.05)}
 .eqline{fill:none;stroke:var(--ac);stroke-width:2}
 .eqpt{fill:var(--win);stroke:var(--ac);stroke-width:2;cursor:ns-resize;touch-action:none}
 .eqpt.on{fill:#fff;stroke:var(--ac)}
+/* selected band node (D-6): the per-band Band/Type control targets it. */
+.eqpt.sel{stroke:var(--ac);stroke-width:3;fill:#fff}
+/* per-band Band + TYPE control under the EQ display — two custom .rtmenu
+   buttons (NEVER a native <select>; §1.9). */
+.eqctl{margin-top:2px}
+.eqctl .sl{align-items:center}
+.eqctl-btn{display:flex;align-items:center;gap:7px;min-width:0;flex:1 1 auto;padding:6px 10px;border-radius:9px;
+  background:rgba(0,0,0,.24);border:1px solid var(--line);color:var(--txd);font:inherit;font-size:11px;cursor:pointer;transition:.14s}
+html[data-theme="light"] .eqctl-btn{background:rgba(0,0,0,.03)}
+.eqctl-btn:hover{border-color:color-mix(in srgb,var(--ac) 45%,transparent);color:var(--tx)}
+.eqctl-btn .eqctl-v{flex:1 1 auto;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;text-align:left}
+.eqctl-btn .eqctl-c{flex:0 0 auto;color:var(--txf);font-size:9px}
 /* ── wing: sound-effects placeholder (not wired yet) ── */
 .soon{font-size:8px;font-weight:700;letter-spacing:.6px;color:var(--txf);border:1px solid var(--line);border-radius:6px;padding:1px 5px;margin-left:4px}
 .fxlist{display:flex;flex-direction:column;gap:5px}

@@ -321,6 +321,7 @@ function main() {
     "ambient_nr.level", "impact_nr.aggressiveness", "vol_stab.level", "gate.offset",
     "gate.hysteresis", "mbcomp.enabled", "limiter.ceiling", "eq.enabled",
     "gate.range", "gate.attack", "gate.hold",
+    "gate.release",
     "comp.threshold", "comp.makeup", "aec.enabled",
   ];
   // gate.threshold intentionally appears twice (Simple toggle+slider AND the
@@ -330,7 +331,8 @@ function main() {
     const n = ALL.filter((x) => x.attrs && x.attrs["data-c"] === k).length;
     ok(n === (DUP_OK[k] || 1), "control data-c=\"" + k + "\" exists " + (DUP_OK[k] || 1) + "×", "count=" + n);
   }
-  for (const id of ["aecRef", "aecStatus", "micGain", "micEqA", "eqPreset", "btnPresetSave"]) {
+  for (const id of ["aecRef", "aecStatus", "micGain", "micEqA", "eqPreset", "btnPresetSave",
+                    "eqBandBtn", "eqTypeBtn"]) {
     ok(!!documentStub.getElementById(id), "id #" + id + " exists");
   }
   // no duplicate ids anywhere
@@ -419,9 +421,47 @@ function main() {
   driveRange("gate.attack", 10, "/api/mic/gate/attack", "25");
   driveRange("gate.hold", 15, "/api/mic/gate/hold", "300");
   driveRange("comp.ratio", 4, "/api/mic/comp/ratio", "3");
+  // D4: gate Release slider (advanced / GATE — FULL) → /api/mic/gate/release?value=
+  driveRange("gate.release", 19.2, "/api/mic/gate/release", "200.08");
 
   // AEC reference field (commit on change, trim + skip unchanged)
   expectPost("AEC reference field", "/api/mic/aec/reference", { reference: "sink.monitor", __fn: () => { const f = documentStub.getElementById("aecRef"); f.value = "sink.monitor"; change(f); } });
+
+  // ── D6: the EQ commit path sends `type` (band->idx WIRE rename, type passes
+  //        through). The type default is PeakingEQ.
+  expectPost("EQ band type = PeakingEQ (default)", "/api/mic/eq/band",
+    { idx: "0", freq: "120", gain: "3", q: "1", type: "PeakingEQ",
+      __fn: () => E.setEqBand(0, 120, 3, 1, "PeakingEQ") });
+  expectPost("EQ band type = HighShelf", "/api/mic/eq/band",
+    { idx: "4", freq: "8000", gain: "-2", q: "0.7", type: "HighShelf",
+      __fn: () => E.setEqBand(4, 8000, -2, 0.7, "HighShelf") });
+  // the mounted EQ is 10 bands and exposes the full type set
+  ok(E.FILTER_TYPES && E.FILTER_TYPES.length === 8 && E.FILTER_TYPES.indexOf("Notch") >= 0,
+     "editor exports the 8-type filter set (PeakingEQ…AllPass)", JSON.stringify(E.FILTER_TYPES));
+  eq(E.DEFAULT_TYPE, "PeakingEQ", "editor default filter type is PeakingEQ");
+  eq(E.EQ_FREQS.length, 10, "editor EQ_FREQS is 10 bands");
+
+  // the TYPE control uses the app's custom in-page menu (NEVER a native <select>)
+  ok(!!documentStub.getElementById("eqTypeBtn"), "TYPE control is a button (not a native <select>)");
+  ok(!!documentStub.getElementById("eqBandBtn"), "Band control is a button (not a native <select>)");
+  // driving the Band menu selects a band and repaints the TYPE button label
+  E.mountEq();
+  const typeBtn = documentStub.getElementById("eqTypeBtn");
+  typeBtn.querySelector(".eqctl-v").textContent = "PeakingEQ";
+  // direct commit path (what a menu pick calls): sends the selected band
+  fetchCalls.length = 0;
+  E.commitBandType("BandPass");
+  const ctb = fetchCalls[fetchCalls.length - 1];
+  ok(ctb && ctb.url.split("?")[0] === "/api/mic/eq/band" && params(ctb.url).type === "BandPass",
+     "commitBandType posts the chosen type on the band route", ctb && ctb.url);
+  ok(typeBtn.querySelector(".eqctl-v").textContent === "BandPass",
+     "commitBandType paints the TYPE button label", typeBtn.querySelector(".eqctl-v").textContent);
+  // the Band menu opens an in-page .rtmenu listbox with one row per band
+  const bandBtn = documentStub.getElementById("eqBandBtn");
+  E.openBandMenu(bandBtn);
+  const menu = docRoot.children.filter((n) => n._cls.indexOf("rtmenu") >= 0)[0] || null;
+  ok(!!menu, "Band dropdown opens an in-page .rtmenu (no native popup)");
+  E.closeEqMenu();
 
   // every slider PAINTS .rv on input and WRITES on change
   fetchCalls.length = 0;
@@ -513,6 +553,8 @@ function main() {
   eq(slider("vol_stab.level").value, "55", "hydrate: vol_stab 0.55 -> 55");
   eq(slider("impact_nr.aggressiveness").value, "45", "hydrate: impact 0.45 -> 45");
   eq(slider("hpf.freq").value, "51", "hydrate: hpf 120 Hz -> raw 50.5 (rounded)");
+  // D4: gate release 450 ms -> raw (450-10)/9.9 = 44.4 -> 44
+  eq(slider("gate.release").value, "44", "hydrate: gate release 450 ms -> slider 44");
   eq(slider("ambient_nr.level").value, "66", "hydrate: ambient NR 66%");
 
   // non-default switches painted on/off

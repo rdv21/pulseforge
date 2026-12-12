@@ -71,6 +71,7 @@
      mbcomp             POST /api/mic/mbcomp/enabled             {enabled}
      limiter            POST /api/mic/limiter/{enabled,ceiling}
      eq                 POST /api/mic/eq/{enabled,band}  ·  GET /api/mic/eq/bands
+                        (band carries idx/freq/gain/q/TYPE — D-6)
      eq presets (LIVE)  GET  /api/mic/eq/preset/list -> {presets,current}
                         POST /api/mic/eq/preset/save ?name=<n>
                         POST /api/mic/eq/preset/load ?name=<n>
@@ -135,8 +136,15 @@
     "/api/mic/limiter/ceiling":          function (v) { return (v + 12) / 0.6; }
   };
 
-  /* 8-band centres — the backend's own band set (GET /api/mic/eq/bands). */
-  var EQ_FREQS = [60, 100, 200, 500, 1500, 3000, 6000, 10000];
+  /* 10-band centres — the backend's own band set (GET /api/mic/eq/bands). */
+  var EQ_FREQS = [60, 100, 200, 500, 1000, 1500, 3000, 6000, 10000, 16000];
+
+  /* The RBJ filter-type set the DSP accepts (CAMPAIGN D-6). The first is the
+     default; the editor's per-band TYPE control commits one of these. */
+  var FILTER_TYPES = [
+    "PeakingEQ", "LowShelf", "HighShelf", "LowPass",
+    "HighPass", "BandPass", "Notch", "AllPass"
+  ];
 
   /* The simulator chain order (CAMPAIGN D-2) — read-only text shown by the
      AEC / Chain-order chip; never a route. */
@@ -356,8 +364,10 @@
      `#micEqA` and owned by editors/mic-settings.js. These two helpers are kept
      as the module's route surface — `setEqBand` is what the wing's PROFILE
      bundle writes its curve through, `loadEq` is the exported read. */
-  function setEqBand(idx, freq, gain, q) {
-    return post("/api/mic/eq/band", { band: idx, freq: freq, gain: gain, q: q }, "EQ band " + (idx + 1));
+  function setEqBand(idx, freq, gain, q, type) {
+    var t = type || "PeakingEQ";
+    return post("/api/mic/eq/band",
+      { band: idx, freq: freq, gain: gain, q: q, type: t }, "EQ band " + (idx + 1));
   }
 
   function setEqEnabled(enabled) {
@@ -733,6 +743,7 @@
     CHAIN_ORDER: CHAIN_ORDER,
     RANGE_MAP: RANGE_MAP,
     RANGE_FMT: RANGE_FMT,
-    RANGE_INV: RANGE_INV
+    RANGE_INV: RANGE_INV,
+    FILTER_TYPES: FILTER_TYPES
   };
 })();

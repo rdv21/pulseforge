@@ -1,0 +1,31 @@
+<!DOCTYPE html><html><head><meta charset="utf-8"><style>body{margin:0;background:#111}
+iframe{width:1400px;height:900px;border:0;opacity:.15}
+pre{position:fixed;top:0;left:0;right:0;font:12px monospace;color:#0f0;background:#000;padding:8px;z-index:9;white-space:pre-wrap}
+</style></head><body>
+<iframe id="f" src="../../pulseforge/web/index.html"></iframe>
+<pre id="out">…</pre><script>
+function params(u){var q=u.indexOf('?'),o={};if(q<0)return o;u.slice(q+1).split('&').forEach(function(kv){var i=kv.indexOf('=');o[decodeURIComponent(kv.slice(0,i))]=decodeURIComponent(kv.slice(i+1));});return o;}
+function run(){
+ var fr=document.getElementById('f'),w=fr.contentWindow,d=fr.contentDocument;
+ var OUT={calls:[],type:null,release:null};
+ var of=w.fetch;w.fetch=function(u,o){OUT.calls.push({url:String(u),method:(o&&o.method)||'GET'});return of.apply(this,arguments);};
+ var E=w.PF.editors['mic-settings'];
+ E.mountEq(); E.setTab('adv', d.querySelector('.mtab[data-mt="adv"]'));
+ // 1) real document click on the TYPE button opens the in-page .rtmenu; pick Notch
+ var typeBtn=d.getElementById('eqTypeBtn');
+ typeBtn.dispatchEvent(new w.MouseEvent('click',{bubbles:true}));
+ var menu=d.body.querySelector('.rtmenu[aria-label="Filter type"]');
+ var items=menu?menu.querySelectorAll('.rtitem'):[];
+ OUT.menuOpened=!!menu; OUT.menuItems=items.length;
+ var notch=null; for(var i=0;i<items.length;i++){ if(items[i].textContent.indexOf('Notch')>=0) notch=items[i]; }
+ if(notch) notch.dispatchEvent(new w.MouseEvent('click',{bubbles:true}));
+ // 2) real range change on the GATE — FULL Release slider
+ var relBlk=d.querySelector('[data-c="gate.release"]');
+ var rsl=relBlk.querySelector('input[type="range"]'); rsl.value='50';
+ rsl.dispatchEvent(new w.Event('change',{bubbles:true}));
+ OUT.type=OUT.calls.filter(function(c){return c.url.indexOf('/api/mic/eq/band')>=0;}).map(function(c){return c.url;});
+ OUT.release=OUT.calls.filter(function(c){return c.url.indexOf('/api/mic/gate/release')>=0;}).map(function(c){return c.url;});
+ document.getElementById('out').textContent=JSON.stringify(OUT);
+}
+w_load=window.addEventListener('load',run);
+</script></body></html>

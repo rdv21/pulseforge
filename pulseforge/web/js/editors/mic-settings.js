@@ -120,8 +120,21 @@
     "/api/mic/limiter/ceiling":          function (v) { return (v + 12) / 0.6; }
   };
 
-  /* 8-band centres — the backend's own band set (GET /api/mic/eq/bands). */
-  var EQ_FREQS = [60, 100, 200, 500, 1500, 3000, 6000, 10000];
+  /* 10-band centres — the backend's own band set (GET /api/mic/eq/bands). */
+  var EQ_FREQS = [60, 100, 200, 500, 1000, 1500, 3000, 6000, 10000, 16000];
+
+  /* The RBJ filter-type set the DSP accepts (CAMPAIGN D-6 / §11.1). Order is
+     the reference enum intent; the first is the default. The per-band TYPE
+     control commits one of these through setEqBand(idx,freq,gain,q,type). */
+  var FILTER_TYPES = [
+    "PeakingEQ", "LowShelf", "HighShelf", "LowPass",
+    "HighPass", "BandPass", "Notch", "AllPass"
+  ];
+  var DEFAULT_TYPE = "PeakingEQ";
+  function normType(t) {
+    var s = String(t == null ? "" : t);
+    return (FILTER_TYPES.indexOf(s) >= 0) ? s : DEFAULT_TYPE;
+  }
 
   /* The simulator chain order (CAMPAIGN D-2) — read-only text shown by the
      AEC / Chain-order chip; never a route. */
@@ -258,7 +271,7 @@
     return (k && CKey[k]) || null;
   }
 
-  var state = { bound: false, eq: [], eqInst: null, presetCurrent: PRESET_CUSTOM, aecRef: null };
+  var state = { bound: false, eq: [], eqInst: null, clip: false, eqBand: 0, presetCurrent: PRESET_CUSTOM, aecRef: null, eqMenu: null, eqMenuKind: null };
 
   /* ── core accessors (tolerant) ─────────────────────────────────────────── */
   function toasts() { return (window.PF && window.PF.shell && window.PF.shell.toasts) || (window.PF && window.PF.toasts) || null; }
@@ -578,10 +591,13 @@
     return true;
   }
 
-  /* ── 8-band EQ display (frozen PF.mic.eqDisplay API; gestures are its own) ──
+  /* ── 10-band EQ display (frozen PF.mic.eqDisplay API; gestures are its own) ──
      This module no longer draws the EQ. js/mic/eq-display.js owns the grid,
      zones, curve, points and (feature D) the live spectrum, and commits a band
      change through inst.onCommit(idx,freq,gain,q) -> POST /api/mic/eq/band.
+     D-6: the display is now 10 bands and each band carries a FILTER TYPE; the
+     editor adds a per-band Band/Type control (custom `.rtmenu`, never a native
+     <select>) that commits the type with the chosen band's freq/gain/q.
      Mount/consume defensively: if PF.mic.eqDisplay is absent (feature A not
      landed) the window degrades to a no-op instance instead of throwing. */
   function eqApi() {
@@ -592,7 +608,9 @@
     var inst = {};
     var n = function () { return inst; };
     inst.setBands = n; inst.setLevels = n; inst.setSpectrum = n;
-    inst.setSpectrumEnabled = n; inst.onCommit = n;
+    inst.setSpectrumEnabled = n; inst.onCommit = n; inst.onSelect = n;
+    inst.setBand = n; inst.setBandType = n; inst.bands = function () { return []; };
+    inst.selected = function () { return -1; }; inst.select = n; inst.bandType = function () { return DEFAULT_TYPE; };
     inst.destroy = function () {};
     return inst;
   }
@@ -601,19 +619,28 @@
     var host = eqHost();
     if (!host) return null;
     var a = eqApi();
-    if (!a || typeof a.mount !== "function") { state.eqInst = noopInst(); return state.eqInst; }
+    if (!a || typeof a.mount !== "function") { state.eqInst = noopInst(); syncEqControls(); return state.eqInst; }
     var inst = null;
     try {
       inst = a.mount(host, {
-        id: "eqA", bands: 8, freqMin: 60, freqMax: 12000,
-        minDb: -12, maxDb: 12, a11yLabel: "8-band parametric EQ"
+        id: "eqA", bands: 10, freqMin: 20, freqMax: 20000,
+        minDb: -12, maxDb: 12, a11yLabel: "10-band parametric EQ"
       });
     } catch (e) { inst = null; }
     if (!inst) inst = noopInst();
     if (typeof inst.onCommit === "function") {
-      try { inst.onCommit(function (idx, freq, gain, q) { setEqBand(idx, freq, gain, q); }); } catch (e) {}
+      try {
+        inst.onCommit(function (idx, freq, gain, q) {
+          setEqBand(idx, freq, gain, q, inst.bandType ? inst.bandType(idx) : DEFAULT_TYPE);
+        });
+      } catch (e) {}
+    }
+    /* a node click/scroll SELECTS a band — reflect it in the Band+Type control */
+    if (typeof inst.onSelect === "function") {
+      try { inst.onSelect(function (idx) { state.eqBand = idx; syncEqControls(); }); } catch (e) {}
     }
     state.eqInst = inst;
+    syncEqControls();
     return inst;
   }
   /* Push a band set (from GET /api/mic/eq/bands) into the display. */
@@ -621,7 +648,139 @@
     state.eq = bands || [];
     var inst = state.eqInst || mountEq();
     if (inst && typeof inst.setBands === "function") { try { inst.setBands(state.eq); } catch (e) {} }
+    syncEqControls();
     return state.eq;
+  }
+
+  /* ── per-band Band + TYPE control (D-6) ─────────────────────────────────
+     Two custom in-page `.rtmenu` dropdowns under the EQ display:
+       Band  — which of the 10 bands the TYPE applies to (also driven by a node
+               click/scroll through inst.onSelect);
+       Type  — the RBJ filter type for that band.
+     NEVER a native <select> (its popup cannot open in the live host — §1.9).
+     Choosing a type commits setEqBand(idx, <band's freq/gain/q>, type) so the
+     whole band is sent in one POST (the wire default is PeakingEQ). */
+  function eqBandBtn() { return document.getElementById("eqBandBtn"); }
+  function eqTypeBtn() { return document.getElementById("eqTypeBtn"); }
+
+  function clampBandIdx(i) {
+    var n = (state.eq && state.eq.length) ? state.eq.length : EQ_FREQS.length;
+    n = Math.max(1, Math.min(10, n));
+    var k = parseInt(i, 10);
+    if (!isFinite(k)) k = 0;
+    return Math.max(0, Math.min(n - 1, k));
+  }
+  function eqBandLabel(i) { return "Band " + (i + 1); }
+  function currentBandType() {
+    var b = state.eq[state.eqBand];
+    if (b && b.type) return normType(b.type);
+    var inst = state.eqInst;
+    if (inst && typeof inst.bandType === "function") {
+      try { return normType(inst.bandType(state.eqBand)); } catch (e) { /* fall through */ }
+    }
+    return DEFAULT_TYPE;
+  }
+  /* Paint the two buttons from the current selection (no I/O). */
+  function syncEqControls() {
+    if (state.eq && state.eq.length) state.eqBand = clampBandIdx(state.eqBand);
+    var bb = eqBandBtn();
+    if (bb) {
+      var lab = bb.querySelector(".eqctl-v");
+      if (lab) lab.textContent = eqBandLabel(state.eqBand);
+      bb.setAttribute("aria-label", "EQ band: " + eqBandLabel(state.eqBand));
+    }
+    var tb = eqTypeBtn();
+    if (tb) {
+      var t = currentBandType();
+      var tl = tb.querySelector(".eqctl-v");
+      if (tl) tl.textContent = t;
+      tb.setAttribute("aria-label", "Filter type: " + t);
+    }
+  }
+
+  function closeEqMenu() {
+    if (state.eqMenu && state.eqMenu.parentNode) state.eqMenu.parentNode.removeChild(state.eqMenu);
+    state.eqMenu = null;
+    state.eqMenuKind = null;
+  }
+  function placeEqMenu(el, anchor) {
+    var r = (anchor && anchor.getBoundingClientRect) ? anchor.getBoundingClientRect() : null;
+    if (!r || !el.style) return;
+    var w = Math.max(120, Math.round(r.width || 160));
+    var left = Math.max(6, Math.min(r.left || 6, (window.innerWidth || 1200) - w - 6));
+    el.style.width = w + "px";
+    el.style.left = left + "px";
+    var top = (r.bottom || 0) + 4;
+    if (top + 260 > (window.innerHeight || 800)) top = Math.max(6, (r.top || 0) - 264);
+    el.style.top = top + "px";
+  }
+  /* Build a `.rtmenu` listbox of {value,label} items, marking `cur`. */
+  function buildEqMenu(anchor, ariaLabel, items, cur, onPick) {
+    closeEqMenu();
+    var m = document.createElement("div");
+    m.className = "rtmenu";
+    m.setAttribute("role", "listbox");
+    m.setAttribute("aria-label", ariaLabel);
+    for (var i = 0; i < items.length; i++) {
+      var it = document.createElement("div");
+      it.className = "rtitem" + (items[i].value === cur ? " on" : "");
+      it.setAttribute("role", "option");
+      it.setAttribute("aria-selected", items[i].value === cur ? "true" : "false");
+      var nm = document.createElement("span"); nm.className = "rn"; nm.textContent = items[i].label;
+      it.appendChild(nm);
+      if (items[i].value === cur) { var ck = document.createElement("span"); ck.className = "rck"; ck.textContent = "\u2713"; it.appendChild(ck); }
+      (function (value) {
+        it.addEventListener("click", function (e) {
+          if (e.stopPropagation) e.stopPropagation();
+          if (e.preventDefault) e.preventDefault();
+          closeEqMenu();
+          onPick(value);
+        });
+      })(items[i].value);
+      m.appendChild(it);
+    }
+    document.body.appendChild(m);
+    state.eqMenu = m;
+    placeEqMenu(m, anchor);
+    return m;
+  }
+  function openBandMenu(anchor) {
+    var items = [];
+    var n = (state.eq && state.eq.length) ? Math.min(10, state.eq.length) : EQ_FREQS.length;
+    for (var i = 0; i < n; i++) items.push({ value: String(i), label: eqBandLabel(i) });
+    state.eqMenuKind = "band";
+    return buildEqMenu(anchor, "EQ band", items, String(state.eqBand), function (v) {
+      state.eqBand = clampBandIdx(v);
+      if (state.eqInst && typeof state.eqInst.select === "function") { try { state.eqInst.select(state.eqBand); } catch (e) {} }
+      syncEqControls();
+    });
+  }
+  function openTypeMenu(anchor) {
+    var items = [];
+    for (var i = 0; i < FILTER_TYPES.length; i++) items.push({ value: FILTER_TYPES[i], label: FILTER_TYPES[i] });
+    state.eqMenuKind = "type";
+    return buildEqMenu(anchor, "Filter type", items, currentBandType(), function (v) {
+      commitBandType(v);
+    });
+  }
+  /* Commit the TYPE for the selected band: send the band's freq/gain/q too, so
+     the whole band is written in one POST (never a type-less band). */
+  function commitBandType(type) {
+    var t = normType(type);
+    var idx = clampBandIdx(state.eqBand);
+    var inst = state.eqInst;
+    var b = null;
+    if (inst && typeof inst.bands === "function") {
+      try { b = (inst.bands() || [])[idx]; } catch (e) { b = null; }
+    }
+    if (!b) b = state.eq[idx] || { freq: EQ_FREQS[idx] || 1000, gain: 0, q: 0.7071 };
+    if (inst && typeof inst.setBandType === "function") { try { inst.setBandType(idx, t); } catch (e) {} }
+    /* mirror the type into state.eq so the button label stays correct even when
+       the display is a no-op instance (feature A absent). */
+    if (!state.eq[idx]) state.eq[idx] = { freq: b.freq, gain: b.gain, q: b.q, type: t };
+    else state.eq[idx].type = t;
+    syncEqControls();
+    return setEqBand(idx, b.freq, b.gain, b.q, t);
   }
   /* Quiet re-read of the live bands (WS nudge). */
   function refreshEq() {
@@ -642,8 +801,9 @@
     });
   }
 
-  function setEqBand(idx, freq, gain, q) {
-    return post("/api/mic/eq/band", { band: idx, freq: freq, gain: gain, q: q },
+  function setEqBand(idx, freq, gain, q, type) {
+    var t = normType(type || DEFAULT_TYPE);
+    return post("/api/mic/eq/band", { band: idx, freq: freq, gain: gain, q: q, type: t },
       "EQ band " + (idx + 1));
   }
 
@@ -734,12 +894,20 @@
     if (t && t.closest && (t.closest(".rtmenu") || t.closest("#eqPreset"))) return;
     closePresetMenu();
   }
+  /* EQ Band/Type menu click-away (kept separate from the preset menu). */
+  function onEqDocDown(e) {
+    if (!state.eqMenu) return;
+    var t = e.target;
+    if (t && t.closest && (t.closest(".rtmenu") || t.closest("#eqBandBtn") || t.closest("#eqTypeBtn"))) return;
+    closeEqMenu();
+  }
   function onPresetKey(e) {
-    if (!presetMenu) return;
+    if (!presetMenu && !state.eqMenu) return;
     if (e.key === "Escape") {
       if (e.preventDefault) e.preventDefault();
       if (e.stopPropagation) e.stopPropagation();
       closePresetMenu();
+      closeEqMenu();
     }
   }
   function clearChildren(el) {
@@ -1004,6 +1172,20 @@
     /* the consolidated preset Save is OURS (the sibling ignores it) */
     var save = t.closest("#btnPresetSave");
     if (save) { swallow(e); savePreset(); return; }
+    /* EQ per-band Band/Type dropdowns (D-6) — OURS; use the in-page menu, not
+       a native <select>. */
+    var bandBtn = t.closest("#eqBandBtn");
+    if (bandBtn) {
+      swallow(e);
+      if (state.eqMenu && state.eqMenuKind === "band") { closeEqMenu(); return; }
+      openBandMenu(bandBtn); return;
+    }
+    var typeBtn = t.closest("#eqTypeBtn");
+    if (typeBtn) {
+      swallow(e);
+      if (state.eqMenu && state.eqMenuKind === "type") { closeEqMenu(); return; }
+      openTypeMenu(typeBtn); return;
+    }
     /* The AEC group + the EQ toggle are handled here explicitly (this editor
        owns `#popMic`); every other stage toggle falls through to the commit
        below. */
@@ -1110,6 +1292,7 @@
     /* the preset dropdown opens an in-page menu (see openPresetMenu) */
     document.addEventListener("mousedown", onPresetDown, true);
     document.addEventListener("mousedown", onPresetDocDown, false);
+    document.addEventListener("mousedown", onEqDocDown, false);
     document.addEventListener("keydown", onPresetKey, true);
     /* track the AEC field while the user edits so a WS refresh never clobbers
        an in-progress reference edit. */
@@ -1142,6 +1325,14 @@
     savePreset: savePreset,
     onPresetChange: onPresetChange,
     mountEq: mountEq,
+    syncEqControls: syncEqControls,
+    openBandMenu: openBandMenu,
+    openTypeMenu: openTypeMenu,
+    commitBandType: commitBandType,
+    closeEqMenu: closeEqMenu,
+    onEqDocDown: onEqDocDown,
+    DEFAULT_TYPE: DEFAULT_TYPE,
+    FILTER_TYPES: FILTER_TYPES,
     applyState: applyState,
     applySettings: applySettings,
     applyAec: applyAec,

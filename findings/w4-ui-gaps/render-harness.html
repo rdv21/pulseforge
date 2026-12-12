@@ -1,0 +1,29 @@
+<!DOCTYPE html><html><head><meta charset="utf-8"><title>shot</title>
+<style>html,body{margin:0}iframe{width:1400px;height:1000px;border:0}</style></head>
+<body><iframe id="f" src="../../pulseforge/web/index.html"></iframe>
+<script>
+window.addEventListener('load', function(){
+  var fr=document.getElementById('f'), d=fr.contentDocument, w=fr.contentWindow;
+  var p=new URLSearchParams(location.search).get('shot')||'simple';
+  setTimeout(function(){
+    var pop=d.getElementById('popMic'); if(pop){pop.classList.add('show');pop.style.top='4px';pop.style.right='40px';pop.style.left='auto';}
+    try{ w.PF.editors['mic-settings'].setTab(p); }catch(e){}
+    // give the EQ 10 bands + a non-default type so the new controls are visible
+    try{
+      var inst = w.PF.editors['mic-settings'].mountEq();
+      if(inst && inst.setBands){
+        inst.setBands([
+          {freq:60,gain:2,q:0.7,type:'PeakingEQ'},{freq:100,gain:-3,q:1,type:'PeakingEQ'},
+          {freq:200,gain:1,q:1,type:'PeakingEQ'},{freq:500,gain:0,q:0.7,type:'PeakingEQ'},
+          {freq:1000,gain:4,q:1.2,type:'PeakingEQ'},{freq:1500,gain:2,q:1,type:'PeakingEQ'},
+          {freq:3000,gain:-2,q:1,type:'HighShelf'},{freq:6000,gain:3,q:0.7,type:'PeakingEQ'},
+          {freq:10000,gain:-4,q:1,type:'PeakingEQ'},{freq:16000,gain:5,q:0.7,type:'HighShelf'}
+        ]);
+        if(inst.select) inst.select(6);
+      }
+      w.PF.editors['mic-settings'].syncEqControls();
+    }catch(e){}
+    ['popClip','popSb'].forEach(function(id){var e=d.getElementById(id);if(e)e.classList.remove('show');});
+  }, 500);
+});
+</script></body></html>
