@@ -22,6 +22,29 @@ from . import pwcat
 from .deepvqe import DeepVQEDenoiser
 from .process_manager import get_manager
 
+# ── New Sonar-aligned DSP stages — imported DEFENSIVELY ──────────────────────
+# CaptureGain / VolumeStabilizer / ImpactNoiseReduction (dsp.py) and the AEC
+# processor (aec.py) are added by a concurrent workstream. Importing them
+# WITHOUT this guard would make the whole module unimportable (and break every
+# mic test) until that workstream lands. `None` means "class not available yet";
+# each stage is then simply skipped in _process_loop. See CAMPAIGN §11.1 / §11.2.
+try:
+    from .dsp import CaptureGain, ImpactNoiseReduction, VolumeStabilizer
+except Exception:  # pragma: no cover - depends on the concurrent DSP workstream
+    CaptureGain = None
+try:
+    from .dsp import ImpactNoiseReduction
+except Exception:  # pragma: no cover
+    ImpactNoiseReduction = None
+try:
+    from .dsp import VolumeStabilizer
+except Exception:  # pragma: no cover
+    VolumeStabilizer = None
+try:
+    from .aec import AecProcessor
+except Exception:  # pragma: no cover - aec.py is added concurrently
+    AecProcessor = None
+
 # Audio settings
 SAMPLE_RATE = 48000
 CHANNELS = 1  # Hardware mic is mono — capture mono, process mono, output mono
@@ -136,8 +159,39 @@ class NativeMicChain:
     """Python-native mic processing chain."""
 
     def __init__(self):
-        self.gate = dsp.GateProcessor()
+        # Chain order is the FROZEN D-2 order (CAMPAIGN §2):
+        #   sanitizer -> capture gain -> param EQ -> AEC -> DeepVQE
+        #     -> [ambient NR + impact NR] -> gate -> volume stabilizer
+        #     -> limiter -> VU/spectrum
+        # The processors below are constructed in an order that reads
+        # top-to-bottom with the loop; the loop is the authority on execution.
+
+        # Capture pre-gain (NEW; skipped when the class is not available yet).
+        self.capture_gain = CaptureGain(1.0) if CaptureGain is not None else None
+
         self.eq = dsp.EQProcessor()
+
+        # Adaptive echo canceller (NEW, opt-in; skipped when aec.py is absent).
+        self.aec = AecProcessor() if AecProcessor is not None else None
+
+        # DeepVQE AI denoiser — supersedes legacy NR when enabled (D-5).
+        self._deepvqe = DeepVQEDenoiser(strength=0.9, enabled=True)
+
+        # Legacy NR (only reach the signal when DeepVQE is OFF — see D-5):
+        self.ambient_nr = dsp.AmbientNoiseReduction(level=0.4, enabled=True)
+        self.impact_nr = (ImpactNoiseReduction(aggressiveness=0.0, enabled=False)
+                          if ImpactNoiseReduction is not None else None)
+
+        # Gate — hysteresis + auto mode (D-7).
+        self.gate = dsp.GateProcessor()
+
+        # Volume stabilizer — the default mic dynamics stage (D-3).
+        self.vol_stab = (VolumeStabilizer(level=0.0, enabled=False)
+                         if VolumeStabilizer is not None else None)
+
+        # ── Legacy / optional stages kept for continuity ──
+        # HPF stays a discrete stage (the `hpf` route/keys keep working); the
+        # multiband compressor defaults OFF on the mic but stays available.
         self.emi_filter = dsp.EMIFilter(fundamental_hz=240.0, num_harmonics=2, bin_radius=1)
 
         # Tonal noise notch filters — removes line noise / coil whine / USB EMI
@@ -148,22 +202,18 @@ class NativeMicChain:
             block_size=BUFFER_SAMPLES,
         )
 
-        # DeepVQE — AI speech denoiser (ONNX, runs on CPU/GPU).
-        self._deepvqe = DeepVQEDenoiser(strength=0.7, enabled=False)
-
-        # Adaptive ambient NR (FFT spectral subtraction) — steady room tone.
-        self.ambient_nr = dsp.AmbientNoiseReduction(level=0.4, enabled=True)
-
         # High-pass filter — removes rumble/plosives/handling.
         self.hpf = dsp.BiquadHighPass(freq=90.0, q=0.707)
         self._hpf_enabled = True
 
-        # Compression: multiband with the single-band CompressorProcessor
-        # kept as the fallback engine (used per-band too).
-        self.mb_compressor = dsp.MultibandCompressor(enabled=True)
+        # Compression: multiband (default OFF on the mic) with the single-band
+        # CompressorProcessor kept as the fallback engine (used per-band too).
+        self.mb_compressor = dsp.MultibandCompressor(enabled=False)
         self.compressor = dsp.CompressorProcessor()
 
-        # Output limiter — catches compressor makeup + EQ boosts.
+        # Output limiter — catches compressor makeup + EQ boosts (D-4: KEPT as
+        # the final safety stage; a deliberate divergence from Sonar's render
+        # path, which has no makeup/EQ-boost on the mic).
         self.limiter = dsp.LimiterProcessor(ceiling_db=-1.0, enabled=True)
 
         self._capture_proc = None
@@ -621,41 +671,74 @@ class NativeMicChain:
                     block = np.nan_to_num(np.asarray(block, dtype=np.float32),
                                           nan=0.0, posinf=0.0, neginf=0.0)
 
-                # ── Processing chain ──
-                # AI denoise → adaptive NR → gate → HPF → EQ → comp → limiter
+                # ── Processing chain — FROZEN Sonar-aligned D-2 order ──
+                # sanitizer (above) -> capture gain -> param EQ -> AEC
+                #   -> DeepVQE -> [ambient NR + impact NR] -> gate
+                #   -> volume stabilizer -> limiter -> VU/spectrum
+                #
+                # D-5 (CAMPAIGN §2): the AI denoiser SUPERSEDES legacy NR. When
+                # DeepVQE is enabled, ambient_nr + impact_nr are bypassed in the
+                # LOOP regardless of their own enabled flag — mirrors Sonar's
+                # `!noiseCanceling && legacy`. This is a chain-level gate, not
+                # merely a UI one.
+                dnn_on = bool(getattr(self._deepvqe, "enabled", False))
+
+                # capture gain (first DSP stage after the sanitizer)
+                if self.capture_gain is not None:
+                    block = self.capture_gain.process(block)
+                    if not np.all(np.isfinite(block)):
+                        block = np.zeros_like(block)
+
+                # parametric EQ (10-band, full filter set)
+                block = self.eq.process(block)
+                if not np.all(np.isfinite(block)):
+                    block = np.zeros_like(block)
+
+                # AEC — opt-in; only runs when the processor exists, is enabled
+                # and has a usable reference (aec.process is a passthrough
+                # otherwise, so calling it unconditionally is safe).
+                if self.aec is not None:
+                    block = self.aec.process(block)
+                    if not np.all(np.isfinite(block)):
+                        block = np.zeros_like(block)
+
+                # DeepVQE AI denoise
                 block = self._deepvqe.process(block)
                 if not np.all(np.isfinite(block)):
                     block = np.zeros_like(block)
 
-                # adaptive ambient NR (steady room tone / hiss)
-                block = self.ambient_nr.process(block)
-                if not np.all(np.isfinite(block)):
-                    block = np.zeros_like(block)
+                # legacy NR — ambient + impact. Bypassed entirely when DeepVQE
+                # is on (D-5); otherwise each respects its own enabled flag.
+                if not dnn_on:
+                    block = self.ambient_nr.process(block)
+                    if not np.all(np.isfinite(block)):
+                        block = np.zeros_like(block)
+                    if self.impact_nr is not None:
+                        block = self.impact_nr.process(block)
+                        if not np.all(np.isfinite(block)):
+                            block = np.zeros_like(block)
 
-                # gate AFTER denoise (gate post-NR, not the raw signal)
+                # gate AFTER denoise/NR (post-NR signal, not the raw capture)
                 block = self.gate.process(block)
                 if not np.all(np.isfinite(block)):
                     block = np.zeros_like(block)
 
-                # high-pass filter (rumble / plosives)
+                # volume stabilizer — the default mic dynamics stage (D-3).
+                # (mbcomp, the legacy mic dynamics stage, defaults OFF and is
+                # NOT in the D-2 order; it stays reachable only via its own
+                # enabled flag for users who opt back in.)
+                if self.vol_stab is not None:
+                    block = self.vol_stab.process(block)
+                    if not np.all(np.isfinite(block)):
+                        block = np.zeros_like(block)
+
+                # HPF stays a discrete stage (kept per D-6), after dynamics.
                 if self._hpf_enabled:
                     block = self.hpf.process(block)
                     if not np.all(np.isfinite(block)):
                         block = np.zeros_like(block)
 
-                block = self.eq.process(block)
-                if not np.all(np.isfinite(block)):
-                    block = np.zeros_like(block)
-
-                # compression — multiband preferred, single-band fallback
-                if self.mb_compressor.enabled:
-                    block = self.mb_compressor.process(block)
-                else:
-                    block = self.compressor.process(block)
-                if not np.all(np.isfinite(block)):
-                    block = np.zeros_like(block)
-
-                # output limiter (last line of defence before output)
+                # output limiter (last line of defence before output — D-4)
                 block = self.limiter.process(block)
                 if not np.all(np.isfinite(block)):
                     block = np.zeros_like(block)
@@ -828,7 +911,8 @@ class NativeMicChain:
     def set_gate(self, threshold_db: float = None, enabled: bool = None,
                  attack_ms: float = None, hold_ms: float = None,
                  release_ms: float = None, range_db: float = None,
-                 auto_threshold: bool = None, offset_db: float = None):
+                 auto_threshold: bool = None, offset_db: float = None,
+                 hysteresis_db: float = None):
         if threshold_db is not None:
             self.gate.set_threshold(threshold_db)
         if enabled is not None:
@@ -845,18 +929,76 @@ class NativeMicChain:
             self.gate.set_auto_threshold(auto_threshold)
         if offset_db is not None:
             self.gate.set_offset_db(offset_db)
+        if hysteresis_db is not None:
+            # `hysteresis_db` is new (D-7); older GateProcessor builds without
+            # it are tolerated so this module keeps loading mid-rollout.
+            try:
+                self.gate.set_hysteresis(hysteresis_db)
+            except AttributeError:
+                pass
 
-    def set_eq_band(self, idx: int, freq: float, gain_db: float, q: float):
-        self.eq.set_band(idx, freq, gain_db, q)
+    # ── Passthrough setters (mirror the bridge; CAMPAIGN §11.4) ──
+
+    def set_gain(self, gain: float = None):
+        """Capture pre-gain (linear 0..1). No-op when CaptureGain is absent."""
+        if self.capture_gain is not None and gain is not None:
+            self.capture_gain.set_params(gain=gain)
+
+    def set_aec(self, enabled: bool = None, reference: str = None):
+        """Adaptive echo canceller — no-op when aec.py is not present yet."""
+        if self.aec is None:
+            return
+        if enabled is not None:
+            self.aec.set_enabled(enabled)
+        if reference is not None:
+            self.aec.set_reference(reference)
+
+    def set_impact_nr(self, aggressiveness: float = None, enabled: bool = None):
+        """Transient/impulse suppression — no-op when the class is absent."""
+        if self.impact_nr is None:
+            return
+        if enabled is not None:
+            self.impact_nr.set_enabled(enabled)
+        if aggressiveness is not None:
+            self.impact_nr.set_params(aggressiveness=aggressiveness)
+
+    def set_vol_stab(self, level: float = None, enabled: bool = None):
+        """Volume stabilizer — no-op when the class is absent."""
+        if self.vol_stab is None:
+            return
+        if enabled is not None:
+            self.vol_stab.set_enabled(enabled)
+        if level is not None:
+            self.vol_stab.set_params(level=level)
+
+    def set_gate_hysteresis(self, hysteresis_db: float):
+        if hysteresis_db is not None:
+            try:
+                self.gate.set_hysteresis(hysteresis_db)
+            except AttributeError:
+                pass
+
+    def set_eq_band(self, idx: int, freq: float, gain_db: float, q: float,
+                    band_type: str = "PeakingEQ"):
+        # `band_type` is new (D-6); older EQProcessor builds take 4 args.
+        try:
+            self.eq.set_band(idx, freq, gain_db, q, band_type)
+        except TypeError:
+            self.eq.set_band(idx, freq, gain_db, q)
 
     def set_eq_enabled(self, enabled: bool):
         self.eq.set_enabled(enabled)
 
     def set_eq_bands(self, bands: list[dict], enabled: bool = None):
+        """Apply up to 10 bands, each {freq, gain, q, type} (D-6)."""
         if enabled is not None:
             self.eq.set_enabled(enabled)
-        for i, b in enumerate(bands[:8]):
-            self.eq.set_band(i, b['freq'], b['gain'], b['q'])
+        for i, b in enumerate(bands[:10]):
+            btype = b.get('type', 'PeakingEQ')
+            try:
+                self.eq.set_band(i, b['freq'], b['gain'], b['q'], btype)
+            except TypeError:
+                self.eq.set_band(i, b['freq'], b['gain'], b['q'])
 
     # ─── DeepVQE AI denoiser ──────────────────────────────────────
 

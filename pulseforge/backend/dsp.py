@@ -31,6 +31,19 @@ def _linear_to_db(lin: float) -> float:
     return 20.0 * np.log10(max(lin, 1e-10))
 
 
+def _sanitize_block(block: np.ndarray) -> np.ndarray:
+    """Return a float32 copy with non-finite input replaced by 0.
+
+    Finite values (however large) are preserved untouched — only NaN/Inf are
+    neutralised, so bit-exact pass-through paths are unaffected. Envelope/RMS
+    math that could overflow on huge finite input is computed in float64 and
+    guarded at the call site instead.
+    """
+    if not np.all(np.isfinite(block)):
+        return np.nan_to_num(block, nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32)
+    return block
+
+
 # ─── Gate ──────────────────────────────────────────────────────────
 
 class GateProcessor:
@@ -43,12 +56,20 @@ class GateProcessor:
 
     def __init__(self, threshold_db: float = -35.0, enabled: bool = True,
                  attack_ms: float = 25.0, hold_ms: float = 300.0, release_ms: float = 200.0,
-                 range_db: float = -25.0, auto_threshold: bool = False, offset_db: float = 12.0):
+                 range_db: float = -25.0, auto_threshold: bool = False, offset_db: float = 3.0,
+                 hysteresis_db: float = 3.0):
         # RMS-based detection: speech RMS is ~12dB below peak, so lower
         # the RMS threshold by 12dB to match the same perceptual opening point.
         self._rms_offset_db = -12.0
         self._threshold_db = threshold_db
         self.threshold = _db_to_linear(threshold_db + self._rms_offset_db)
+        # Hysteresis (D-7): a SEPARATE close threshold = open threshold - hyst.
+        # Without it a signal hovering on the threshold flips open/closed every
+        # block (chatter); with it the gate stays open until the level drops a
+        # further hysteresis_db below the open point.
+        self._hysteresis_db = float(hysteresis_db)
+        self._close_threshold = _db_to_linear(
+            threshold_db + self._rms_offset_db - float(hysteresis_db))
         self._gate_open = False
         self.enabled = enabled
         # Auto-threshold: track the noise floor and open at
@@ -75,20 +96,33 @@ class GateProcessor:
         self._gain_curve = np.empty(480, dtype=np.float32)
         self._indices = np.arange(480, dtype=np.float32)
 
+    def _recompute_thresholds(self):
+        """Recompute the open/close thresholds from the current params."""
+        if self._auto_threshold:
+            open_db = self._floor_db + self._offset_db + self._rms_offset_db
+        else:
+            open_db = self._threshold_db + self._rms_offset_db
+        self.threshold = _db_to_linear(open_db)
+        self._close_threshold = _db_to_linear(open_db - self._hysteresis_db)
+
     def set_threshold(self, threshold_db: float):
         self._threshold_db = threshold_db
-        self.threshold = _db_to_linear(threshold_db + self._rms_offset_db)
+        self._recompute_thresholds()
+
+    def set_hysteresis(self, hysteresis_db: float):
+        """Close-threshold offset below the open threshold (dB, >=0)."""
+        self._hysteresis_db = max(0.0, float(hysteresis_db))
+        self._recompute_thresholds()
 
     def set_auto_threshold(self, auto: bool):
         """Enable adaptive noise-floor tracking (threshold = floor + offset)."""
         self._auto_threshold = bool(auto)
-        if not auto:
-            # revert to the manual threshold
-            self.threshold = _db_to_linear(self._threshold_db + self._rms_offset_db)
+        self._recompute_thresholds()
 
     def set_offset_db(self, offset_db: float):
         """How far above the tracked noise floor the gate opens (dB)."""
         self._offset_db = float(offset_db)
+        self._recompute_thresholds()
 
     def _update_auto_threshold(self, rms: float):
         """Track the noise floor with fast-down / slow-up asymmetry."""
@@ -100,8 +134,7 @@ class GateProcessor:
             # signal is louder — let the floor creep up slowly
             self._floor_db += 0.003 * (rms_db - self._floor_db)
         self._floor_db = max(-100.0, min(0.0, self._floor_db))
-        eff_db = self._floor_db + self._offset_db + self._rms_offset_db
-        self.threshold = _db_to_linear(eff_db)
+        self._recompute_thresholds()
 
     def set_enabled(self, enabled: bool):
         self.enabled = enabled
@@ -126,28 +159,74 @@ class GateProcessor:
         self._release_ms = release_ms
         self._release_samples = max(1, int(release_ms * 0.001 * SAMPLE_RATE))
 
+    def reset(self):
+        """Clear envelope/hold state (the filter gains, floor tracker)."""
+        self._gain = self.range
+        self._target_gain = self.range
+        self._hold_counter = 0
+        self._gate_open = False
+        self._floor_db = -80.0
+        self._recompute_thresholds()
+
+    def set_params(self, **kw) -> None:
+        """Live parameter updates (clipped/validated inside)."""
+        if "threshold" in kw and kw["threshold"] is not None:
+            self.set_threshold(float(np.clip(kw["threshold"], -60.0, -10.0)))
+        if "hysteresis" in kw and kw["hysteresis"] is not None:
+            self.set_hysteresis(kw["hysteresis"])
+        if "range" in kw and kw["range"] is not None:
+            self.set_range(kw["range"])
+        if "attack" in kw and kw["attack"] is not None:
+            self.set_attack(kw["attack"])
+        if "hold" in kw and kw["hold"] is not None:
+            self.set_hold(kw["hold"])
+        if "release" in kw and kw["release"] is not None:
+            self.set_release(kw["release"])
+        if "auto_threshold" in kw and kw["auto_threshold"] is not None:
+            self.set_auto_threshold(kw["auto_threshold"])
+        if "offset" in kw and kw["offset"] is not None:
+            self.set_offset_db(kw["offset"])
+        if "enabled" in kw and kw["enabled"] is not None:
+            self.set_enabled(kw["enabled"])
+
     def process(self, block: np.ndarray) -> np.ndarray:
         if not self.enabled:
             return block
 
-        # Block-level RMS detection (more robust than peak for gate decisions)
-        rms = float(np.sqrt(np.mean(block ** 2)))
-        peak = float(np.max(np.abs(block)))
+        # Never let non-finite input poison the detector state (envelope, hold,
+        # auto floor).
+        block = _sanitize_block(block)
+
+        # Block-level RMS detection (more robust than peak for gate decisions).
+        # Computed in float64: squaring a huge finite block in float32 would
+        # overflow to inf and poison the state.
+        x64 = block.astype(np.float64)
+        rms = float(np.sqrt(np.mean(x64 * x64)))
+        if not np.isfinite(rms):
+            rms = 0.0
+        peak = float(np.max(np.abs(x64)))
 
         if self._auto_threshold:
             self._update_auto_threshold(rms)
 
-        # Gate state machine — RMS-based with hold timer
+        # Gate state machine — RMS-based with true hysteresis + hold timer.
+        # Open when the level crosses the open threshold; once open, stay open
+        # (subject to the hold timer) until it falls BELOW the close threshold.
         if rms > self.threshold:
+            self._gate_open = True
             self._target_gain = 1.0
             self._hold_counter = self._hold_samples
+        elif not self._gate_open or rms <= self._close_threshold:
+            # Never opened, or dropped through the hysteresis band — close.
+            self._gate_open = False
+            self._target_gain = self.range
+            self._hold_counter = 0
         elif self._hold_counter > 0:
-            # Still in hold period
+            # Inside the hysteresis band (open, above close) — hold.
             self._hold_counter -= len(block)
-            if self._hold_counter < 0:
-                self._hold_counter = 0
         else:
-            # Below threshold, hold expired — close
+            # Hold expired — close.
+            self._gate_open = False
             self._target_gain = self.range
         # Choose ramp speed based on direction (open vs close)
         if self._target_gain > self._gain:
@@ -531,49 +610,273 @@ class BiquadPeak:
         return np.stack([out_l, out_r], axis=1)
 
 
-# ─── EQ (8-band) ───────────────────────────────────────────────────
+# ─── RBJ Cookbook Biquad (full EQ filter-type set) ─────────────────
+
+# Sonar's FilterType set (see sonar-mic-analysis/sonar/dsp-params.md §4). The
+# enum-ish string keys are the wire/UI names; the DSP implements each as an
+# RBJ cookbook biquad. ``PeakingEQ`` reuses ``BiquadPeak`` for bit-compat with
+# the legacy EQ path.
+EQ_FILTER_TYPES = (
+    "PeakingEQ", "LowShelf", "HighShelf", "LowPass", "HighPass",
+    "BandPass", "Notch", "AllPass",
+)
+# FilterType wire value → index (0=ByPass … mirrors the native enum order), kept
+# for potential config round-trips; the DSP resolves by name.
+_EQ_TYPE_ORDER = ("PeakingEQ", "LowShelf", "HighShelf", "LowPass", "HighPass",
+                  "BandPass", "Notch", "AllPass")
+
+# Sonar ranges (UI-verified): f 20…20000 Hz, gain −12…+12 dB, Q 0.5…10.
+EQ_FREQ_MIN, EQ_FREQ_MAX = 20.0, 20000.0
+EQ_GAIN_MIN, EQ_GAIN_MAX = -12.0, 12.0
+EQ_Q_MIN, EQ_Q_MAX = 0.5, 10.0
+
+
+def _rbj_coeffs(ftype: str, f0: float, gain_db: float, q: float,
+                sr: float = SAMPLE_RATE):
+    """Return normalised (b0,b1,b2,a1,a2) for one RBJ cookbook biquad.
+
+    ``ftype`` ∈ EQ_FILTER_TYPES. Frequencies are clamped to (0, Nyquist); Q to
+    a safe positive floor. All math is float64; the caller narrows to float32.
+    """
+    if ftype not in EQ_FILTER_TYPES:
+        ftype = "PeakingEQ"
+    # Keep f0 strictly inside (0, Nyquist) at 48 kHz to avoid degenerate tan().
+    f0 = float(np.clip(f0, 1.0, sr * 0.4999))
+    q = float(max(q, 0.1))
+    w0 = 2.0 * np.pi * f0 / sr
+    cw = np.cos(w0)
+    sw = np.sin(w0)
+    alpha = sw / (2.0 * q)
+    A = 10.0 ** (gain_db / 40.0)   # amplitude for shelving/peaking
+
+    if ftype == "PeakingEQ":
+        b0 = 1.0 + alpha * A
+        b1 = -2.0 * cw
+        b2 = 1.0 - alpha * A
+        a0 = 1.0 + alpha / A
+        a1 = -2.0 * cw
+        a2 = 1.0 - alpha / A
+    elif ftype == "LowShelf":
+        sqA = np.sqrt(A)
+        b0 = A * ((A + 1) - (A - 1) * cw + 2 * sqA * alpha)
+        b1 = 2 * A * ((A - 1) - (A + 1) * cw)
+        b2 = A * ((A + 1) - (A - 1) * cw - 2 * sqA * alpha)
+        a0 = (A + 1) + (A - 1) * cw + 2 * sqA * alpha
+        a1 = -2 * ((A - 1) + (A + 1) * cw)
+        a2 = (A + 1) + (A - 1) * cw - 2 * sqA * alpha
+    elif ftype == "HighShelf":
+        sqA = np.sqrt(A)
+        b0 = A * ((A + 1) + (A - 1) * cw + 2 * sqA * alpha)
+        b1 = -2 * A * ((A - 1) + (A + 1) * cw)
+        b2 = A * ((A + 1) + (A - 1) * cw - 2 * sqA * alpha)
+        a0 = (A + 1) - (A - 1) * cw + 2 * sqA * alpha
+        a1 = 2 * ((A - 1) - (A + 1) * cw)
+        a2 = (A + 1) - (A - 1) * cw - 2 * sqA * alpha
+    elif ftype == "LowPass":
+        b0 = (1.0 - cw) / 2.0
+        b1 = 1.0 - cw
+        b2 = (1.0 - cw) / 2.0
+        a0 = 1.0 + alpha
+        a1 = -2.0 * cw
+        a2 = 1.0 - alpha
+    elif ftype == "HighPass":
+        b0 = (1.0 + cw) / 2.0
+        b1 = -(1.0 + cw)
+        b2 = (1.0 + cw) / 2.0
+        a0 = 1.0 + alpha
+        a1 = -2.0 * cw
+        a2 = 1.0 - alpha
+    elif ftype == "BandPass":
+        # Constant 0 dB peak gain (RBJ "BPF (constant 0 dB peak gain)").
+        b0 = alpha
+        b1 = 0.0
+        b2 = -alpha
+        a0 = 1.0 + alpha
+        a1 = -2.0 * cw
+        a2 = 1.0 - alpha
+    elif ftype == "Notch":
+        b0 = 1.0
+        b1 = -2.0 * cw
+        b2 = 1.0
+        a0 = 1.0 + alpha
+        a1 = -2.0 * cw
+        a2 = 1.0 - alpha
+    else:  # AllPass
+        b0 = 1.0 - alpha
+        b1 = -2.0 * cw
+        b2 = 1.0 + alpha
+        a0 = 1.0 + alpha
+        a1 = -2.0 * cw
+        a2 = 1.0 - alpha
+
+    if not np.isfinite(a0) or a0 == 0.0:
+        return 1.0, 0.0, 0.0, 0.0, 0.0
+    return b0 / a0, b1 / a0, b2 / a0, a1 / a0, a2 / a0
+
+
+class BiquadFilter:
+    """Generic Direct-Form-I RBJ biquad for any EQ filter type.
+
+    Same vectorised feed-forward + tight recursive-loop execution as
+    ``BiquadPeak``. Skipped (identity passthrough) only while it is *exactly*
+    unity and its delay line is consistent, mirroring ``BiquadPeak``'s
+    click-free bypass.
+    """
+
+    def __init__(self, freq: float, gain_db: float, q: float, ftype: str = "PeakingEQ",
+                 sample_rate: int = SAMPLE_RATE):
+        self._type = ftype if ftype in EQ_FILTER_TYPES else "PeakingEQ"
+        self._set_params(freq, gain_db, q, sample_rate)
+        self._x1 = self._x2 = self._y1 = self._y2 = 0.0
+        self._ff_buf = np.empty(480, dtype=np.float32)
+        self._out_buf = np.empty(480, dtype=np.float32)
+
+    def _set_params(self, freq: float, gain_db: float, q: float, sr: int):
+        b0, b1, b2, a1, a2 = _rbj_coeffs(self._type, freq, gain_db, q, sr)
+        self._b0 = np.float32(b0)
+        self._b1 = np.float32(b1)
+        self._b2 = np.float32(b2)
+        self._a1 = np.float32(a1)
+        self._a2 = np.float32(a2)
+        self._unity = bool(
+            self._b0 == 1.0 and self._b1 == self._a1 and self._b2 == self._a2)
+
+    def set_params(self, freq: float, gain_db: float, q: float, ftype: str = None):
+        if ftype is not None and ftype in EQ_FILTER_TYPES:
+            self._type = ftype
+        self._set_params(freq, gain_db, q, SAMPLE_RATE)
+
+    def reset(self):
+        self._x1 = self._x2 = self._y1 = self._y2 = 0.0
+
+    def _process_channel(self, block: np.ndarray, state: tuple) -> tuple:
+        b0, b1, b2 = self._b0, self._b1, self._b2
+        a1, a2 = self._a1, self._a2
+        x1, x2, y1, y2 = state
+        blen = len(block)
+
+        # Exact identity while gain == 0 dB AND the delay line is consistent.
+        if self._unity and x1 == y1 and x2 == y2:
+            if blen > 0:
+                x1n, y1n = block[-1], float(block[-1])
+            else:
+                x1n, y1n = x1, y1
+            if blen > 1:
+                x2n, y2n = block[-2], float(block[-2])
+            else:
+                x2n, y2n = x1, y2
+            return block, (x1n, x2n, y1n, y2n)
+
+        if blen > len(self._ff_buf):
+            self._ff_buf = np.empty(blen, dtype=np.float32)
+            self._out_buf = np.empty(blen, dtype=np.float32)
+        ff = self._ff_buf[:blen]
+        np.multiply(block, b0, out=ff)
+        ff[1:] += b1 * block[:-1]
+        if blen > 1:
+            ff[2:] += b2 * block[:-2]
+        ff[0] += b1 * x1 + b2 * x2
+        if blen > 1:
+            ff[1] += b2 * x1
+
+        out = self._out_buf[:blen]
+        for i in range(blen):
+            y = ff[i] - a1 * y1 - a2 * y2
+            out[i] = y
+            y2 = y1
+            y1 = y
+        return out, (block[-1] if blen > 0 else x1,
+                     block[-2] if blen > 1 else x1,
+                     float(out[-1]) if blen > 0 else y1,
+                     float(out[-2]) if blen > 1 else y2)
+
+    def process(self, block: np.ndarray) -> np.ndarray:
+        out, state = self._process_channel(block, (self._x1, self._x2, self._y1, self._y2))
+        self._x1, self._x2, self._y1, self._y2 = state
+        return out
+
+
+# ─── EQ (10-band, full filter-type set) ────────────────────────────
 
 class EQProcessor:
-    """8-band parametric EQ using cascaded biquad peaking filters."""
+    """10-band parametric EQ using cascaded RBJ biquads.
 
+    Each band is ``{freq, gain, q, type}`` with ``type`` ∈ EQ_FILTER_TYPES.
+    Sonar defaults: 5 bands on @ 35/120/1000/6000/18000 Hz, Q 0.7071, PeakingEQ.
+    Bands beyond the supplied list pad with the Sonar defaults (disabled → 0 dB
+    peaking, i.e. identity).
+    """
+
+    NUM_BANDS = 10
     DEFAULT_BANDS = [
-        (60,    0.0, 1.0),
-        (120,   0.0, 1.0),
-        (250,   0.0, 1.0),
-        (500,   0.0, 1.0),
-        (1000,  0.0, 1.0),
-        (2000,  0.0, 1.0),
-        (4000,  0.0, 1.0),
-        (8000,  0.0, 1.0),
+        (35,    0.0, 0.7071, "PeakingEQ"),
+        (120,   0.0, 0.7071, "PeakingEQ"),
+        (1000,  0.0, 0.7071, "PeakingEQ"),
+        (6000,  0.0, 0.7071, "PeakingEQ"),
+        (18000, 0.0, 0.7071, "PeakingEQ"),
+        (1000,  0.0, 0.7071, "PeakingEQ"),
+        (2000,  0.0, 0.7071, "PeakingEQ"),
+        (4000,  0.0, 0.7071, "PeakingEQ"),
+        (8000,  0.0, 0.7071, "PeakingEQ"),
+        (16000, 0.0, 0.7071, "PeakingEQ"),
     ]
 
     def __init__(self, bands: list[dict] = None, enabled: bool = True):
         self.enabled = enabled
         bands = bands or []
-        self._filters: list[BiquadPeak] = []
-
-        # Create 8 biquad filters
-        for i in range(8):
-            if i < len(bands):
+        self._filters: list[BiquadFilter] = []
+        for i in range(self.NUM_BANDS):
+            if i < len(bands) and isinstance(bands[i], dict):
                 b = bands[i]
                 freq = b.get('freq', self.DEFAULT_BANDS[i][0])
-                gain = b.get('gain', 0.0)
-                q = b.get('q', 1.0)
+                gain = b.get('gain', self.DEFAULT_BANDS[i][1])
+                q = b.get('q', self.DEFAULT_BANDS[i][2])
+                ftype = b.get('type', self.DEFAULT_BANDS[i][3])
             else:
-                freq, gain, q = self.DEFAULT_BANDS[i]
-            self._filters.append(BiquadPeak(freq, gain, q))
+                freq, gain, q, ftype = self.DEFAULT_BANDS[i]
+            self._filters.append(BiquadFilter(freq, gain, q, ftype))
 
-    def set_band(self, idx: int, freq: float, gain_db: float, q: float):
+    def set_band(self, idx: int, freq: float, gain_db: float, q: float,
+                 ftype: str = "PeakingEQ"):
         """Update a single band — no restart needed, instant update."""
         if 0 <= idx < len(self._filters):
-            self._filters[idx].set_params(freq, gain_db, q)
+            self._filters[idx].set_params(freq, gain_db, q, ftype)
+
+    def set_bands(self, bands: list[dict]):
+        """Replace up to 10 bands; beyond the list, reset to the flat default."""
+        new = list(bands or [])[:self.NUM_BANDS]
+        self._filters = []
+        for i in range(self.NUM_BANDS):
+            if i < len(new) and isinstance(new[i], dict):
+                b = new[i]
+                freq = b.get('freq', self.DEFAULT_BANDS[i][0])
+                gain = b.get('gain', self.DEFAULT_BANDS[i][1])
+                q = b.get('q', self.DEFAULT_BANDS[i][2])
+                ftype = b.get('type', self.DEFAULT_BANDS[i][3])
+            else:
+                freq, gain, q, ftype = self.DEFAULT_BANDS[i]
+            self._filters.append(BiquadFilter(freq, gain, q, ftype))
 
     def set_enabled(self, enabled: bool):
         self.enabled = enabled
 
+    def reset(self):
+        for f in self._filters:
+            f.reset()
+
+    def set_params(self, **kw) -> None:
+        if "enabled" in kw and kw["enabled"] is not None:
+            self.set_enabled(kw["enabled"])
+        if "bands" in kw and kw["bands"] is not None:
+            self.set_bands(kw["bands"])
+
     def process(self, block: np.ndarray) -> np.ndarray:
         if not self.enabled:
             return block
+        # Non-finite input is neutralised so it can't poison biquad state; the
+        # unity-band fast path stays a bit-exact pass-through for any FINITE
+        # input (PF-perf-1) because _sanitize_block only touches NaN/Inf.
+        block = _sanitize_block(block)
         for f in self._filters:
             block = f.process(block)
         return block
@@ -620,9 +923,15 @@ class CompressorProcessor:
         if enabled is not None:
             self.enabled = enabled
 
+    def reset(self):
+        """Clear envelope/gain state."""
+        self._envelope = 0.0
+        self._gain = 1.0
+
     def process(self, block: np.ndarray) -> np.ndarray:
         if not self.enabled:
             return block
+        block = _sanitize_block(block)
 
         # Peak envelope follower (works for 1D and 2D)
         peak = float(np.max(np.abs(block)))
@@ -691,9 +1000,14 @@ class LimiterProcessor:
         if enabled is not None:
             self.enabled = enabled
 
+    def reset(self):
+        """Clear limiter gain state."""
+        self._gain = 1.0
+
     def process(self, block: np.ndarray) -> np.ndarray:
         if not self.enabled:
             return block
+        block = _sanitize_block(block)
         peak = float(np.max(np.abs(block)))
         target = (self.ceiling / peak) if peak > self.ceiling else 1.0
         # attack when clamping harder, release when letting go
@@ -775,9 +1089,20 @@ class AmbientNoiseReduction:
         if enabled is not None:
             self.enabled = enabled
 
+    def reset(self):
+        """Clear STFT/OLA and noise-floor state."""
+        self._inwin[:] = 0.0
+        self._ola[:] = 0.0
+        self._wsum[:] = 0.0
+        self._floor = None
+        self._gain_s[:] = 1.0
+
     def process(self, block: np.ndarray) -> np.ndarray:
         if not self.enabled or self._level <= 0.001:
             return block
+        # NOTE: keep this body bit-identical to the legacy reference (PF-perf-2);
+        # it already ends with np.nan_to_num so its output is always finite, and
+        # the capture sanitizer upstream means it never sees a NaN/Inf block.
         if block.ndim > 1:
             block = block[:, 0]
         if len(block) != self.HOP:
@@ -935,6 +1260,18 @@ class MultibandCompressor:
                 makeup_db=kwargs.get("makeup"),
             )
 
+    def reset(self):
+        """Clear each band compressor's envelope/gain state."""
+        for c in self._comps:
+            c.reset()
+        for x in self._x:
+            for f in (x._lp1, x._lp2, x._hp1, x._hp2):
+                f._x1 = f._x2 = f._y1 = f._y2 = 0.0
+
+    def set_params(self, **kw) -> None:
+        if "enabled" in kw and kw["enabled"] is not None:
+            self.set_enabled(kw["enabled"])
+
     def process(self, block: np.ndarray) -> np.ndarray:
         """Compress each crossover band and sum them.
 
@@ -971,3 +1308,233 @@ class MultibandCompressor:
         # caller that retained the result.
         return out.copy()
 
+
+
+# ─── Capture Gain (linear pre-gain trim) ───────────────────────────
+
+class CaptureGain:
+    """First-stage capture trim — Sonar's ``chatmix_gain`` analogue.
+
+    Sonar clamps linear capture gains to 0…1 (``ValidateLinearGain``); here the
+    value is clamped to 0…1 for parity, but higher linear gains are accepted
+    without error so the UI can one day expose >1 trim (unused today).
+    """
+
+    def __init__(self, value: float = 1.0, enabled: bool = True):
+        self.enabled = enabled
+        self._gain = float(np.clip(value, 0.0, 1.0))
+
+    @property
+    def gain(self) -> float:
+        return self._gain
+
+    def set_enabled(self, enabled: bool):
+        self.enabled = bool(enabled)
+
+    def set_value(self, value: float):
+        self._gain = float(np.clip(value, 0.0, 1.0))
+
+    def reset(self):
+        """Gain stages hold no filter state — nothing to clear."""
+
+    def set_params(self, **kw) -> None:
+        if "value" in kw and kw["value"] is not None:
+            self.set_value(kw["value"])
+        if "gain" in kw and kw["gain"] is not None:
+            self.set_value(kw["gain"])
+        if "enabled" in kw and kw["enabled"] is not None:
+            self.set_enabled(kw["enabled"])
+
+    def process(self, block: np.ndarray) -> np.ndarray:
+        if not self.enabled:
+            return block
+        block = _sanitize_block(block)
+        if self._gain == 1.0:
+            return block
+        return (block * np.float32(self._gain)).astype(np.float32, copy=False)
+
+
+# ─── Volume Stabilizer (slow gain-riding compressor) ───────────────
+
+class VolumeStabilizer:
+    """Sonar's mic loudness leveller — a slow gain-riding compressor.
+
+    Sonar exposes only a single ``level`` 0…1 (CaptureCompressorLevel); the
+    attack/release/threshold/reference are native traits. We approximate the
+    behaviour with a very slow, low-ratio compressor that rides long-term level
+    changes rather than individual transients (long attack + long release), so
+    speech dynamics survive while the overall mic loudness is evened out.
+
+    ``level`` 0..1 maps to a target loudness: at 0 the processor is effectively
+    transparent (unity gain); as it rises the sustain target moves toward ~-24
+    dBFS with a progressively stronger makeup, levelling quiet/loud speakers.
+    """
+
+    def __init__(self, level: float = 0.0, enabled: bool = False,
+                 target_db: float = -24.0, ratio: float = 1.8,
+                 attack_ms: float = 250.0, release_ms: float = 1200.0):
+        self.enabled = enabled
+        self._level = float(np.clip(level, 0.0, 1.0))
+        self._target_db = target_db
+        self._ratio = max(1.0, ratio)
+        BLOCK = 480
+        self._attack_coef = np.exp(-BLOCK / (max(attack_ms, 1.0) * 0.001 * SAMPLE_RATE))
+        self._release_coef = np.exp(-BLOCK / (max(release_ms, 1.0) * 0.001 * SAMPLE_RATE))
+        self._env = 1e-6
+        self._gain = 1.0
+
+    @property
+    def level(self) -> float:
+        return self._level
+
+    def set_enabled(self, enabled: bool):
+        self.enabled = bool(enabled)
+
+    def set_level(self, level: float):
+        self._level = float(np.clip(level, 0.0, 1.0))
+
+    def reset(self):
+        self._env = 1e-6
+        self._gain = 1.0
+
+    def set_params(self, **kw) -> None:
+        if "level" in kw and kw["level"] is not None:
+            self.set_level(kw["level"])
+        if "enabled" in kw and kw["enabled"] is not None:
+            self.set_enabled(kw["enabled"])
+
+    def _compute_gain(self) -> float:
+        # Gain-riding toward ``target_db``: push loud material DOWN and quiet
+        # material UP so the output level converges on the target. ``level``
+        # (0..1) blends between transparent (0) and full convergence (1); the
+        # ride is deliberately gentle (a fraction of the error each step) so
+        # the result stays a slow ride, not hard compression.
+        if self._level <= 0.001:
+            return 1.0
+        env_db = 20.0 * np.log10(max(self._env, 1e-9))
+        error_db = self._target_db - env_db          # >0 for quiet, <0 for loud
+        # Clamp the drive so a very quiet signal isn't boosted into the noise
+        # floor and a very loud one isn't crushed (Sonar's ramps are bounded).
+        drive_db = float(np.clip(error_db, -18.0, 18.0))
+        gain_db = drive_db * self._level
+        return float(_db_to_linear(gain_db))
+
+    def process(self, block: np.ndarray) -> np.ndarray:
+        if not self.enabled or self._level <= 0.001:
+            return block
+        block = _sanitize_block(block)
+
+        # Slow RMS-style envelope (per block) — rides sustained loudness only.
+        # float64 so a huge finite block can't overflow the squaring to inf.
+        x64 = block.astype(np.float64)
+        rms = float(np.sqrt(np.mean(x64 * x64)))
+        if not np.isfinite(rms):
+            rms = 0.0
+        if rms > self._env:
+            self._env = self._attack_coef * self._env + (1.0 - self._attack_coef) * rms
+        else:
+            self._env = self._release_coef * self._env + (1.0 - self._release_coef) * rms
+        if not np.isfinite(self._env):
+            self._env = 1e-6
+
+        self._gain = self._compute_gain()
+        if not np.isfinite(self._gain):
+            self._gain = 1.0
+        return (block * np.float32(self._gain)).astype(np.float32, copy=False)
+
+
+# ─── Impact Noise Reduction (FFT transient/impulse suppressor) ──────
+
+class ImpactNoiseReduction:
+    """FFT-domain transient/impulse suppressor (Sonar ImpactNoiseReduction).
+
+    A click/pop is a short burst that stands far above the local spectral
+    history. This processor estimates a slow per-bin magnitude floor and, when
+    a bin's magnitude spikes far above that floor AND far above the overall
+    frame, attenuates just that bin for that frame. Uses the SAME 1024-pt /
+    480-hop STFT + WOLA as AmbientNoiseReduction for consistency.
+
+    ``aggressiveness`` 0..1 scales how hard spikes are suppressed.
+    """
+
+    N = 1024
+    HOP = 480
+    BINS = N // 2 + 1
+
+    def __init__(self, aggressiveness: float = 0.0, enabled: bool = False,
+                 floor_up: float = 0.02, spike_ratio: float = 6.0):
+        self.enabled = enabled
+        self._aggr = float(np.clip(aggressiveness, 0.0, 1.0))
+        self._up = float(floor_up)
+        self._spike_ratio = float(spike_ratio)
+        self._win = (0.5 - 0.5 * np.cos(2.0 * np.pi * np.arange(self.N) / self.N)).astype(np.float32)
+        self._win_sq = self._win * self._win
+        self._inwin = np.zeros(self.N, dtype=np.float32)
+        self._ola = np.zeros(self.N, dtype=np.float64)
+        self._wsum = np.zeros(self.N, dtype=np.float64)
+        self._floor = None
+        self._out = np.empty(self.HOP, dtype=np.float64)
+
+    @property
+    def aggressiveness(self) -> float:
+        return self._aggr
+
+    def set_enabled(self, enabled: bool):
+        self.enabled = bool(enabled)
+
+    def set_aggressiveness(self, value: float):
+        self._aggr = float(np.clip(value, 0.0, 1.0))
+
+    def reset(self):
+        self._inwin[:] = 0.0
+        self._ola[:] = 0.0
+        self._wsum[:] = 0.0
+        self._floor = None
+
+    def set_params(self, **kw) -> None:
+        if "aggressiveness" in kw and kw["aggressiveness"] is not None:
+            self.set_aggressiveness(kw["aggressiveness"])
+        if "enabled" in kw and kw["enabled"] is not None:
+            self.set_enabled(kw["enabled"])
+
+    def process(self, block: np.ndarray) -> np.ndarray:
+        if not self.enabled or self._aggr <= 0.001:
+            return block
+        if block.ndim > 1:
+            block = block[:, 0]
+        block = _sanitize_block(block)
+        if len(block) != self.HOP:
+            return block
+
+        self._inwin[:-self.HOP] = self._inwin[self.HOP:]
+        self._inwin[-self.HOP:] = block
+        X = np.fft.rfft(self._inwin * self._win)
+        mag = np.abs(X)
+
+        if self._floor is None:
+            self._floor = mag.copy()
+        else:
+            # rise fast, decay slowly: a spike raises the local floor briefly so
+            # a single transient is caught, while steady content tracks upward.
+            self._floor = np.maximum(mag, (1.0 - self._up) * self._floor)
+
+        # A transient is a bin far above both its own history and the frame's
+        # broadband level. Suppress those bins toward the floor.
+        frame_ref = float(np.mean(mag)) + 1e-9
+        spike = (mag > self._spike_ratio * self._floor) & (mag > self._spike_ratio * frame_ref)
+        if np.any(spike):
+            target = self._floor
+            g = np.ones(self.BINS, dtype=np.float64)
+            # At aggressiveness 1 the spike bin is pulled fully to the floor;
+            # less than that blends, keeping some of the transient.
+            g[spike] = 1.0 - self._aggr * (1.0 - target[spike] / np.maximum(mag[spike], 1e-12))
+            g = np.clip(g, 0.0, 1.0)
+            X = X * g
+
+        frame = np.fft.irfft(X, n=self.N)
+        self._ola += frame * self._win
+        self._wsum += self._win_sq
+        out = self._ola[:self.HOP] / np.maximum(self._wsum[:self.HOP], 1e-8)
+        self._ola[:-self.HOP] = self._ola[self.HOP:]; self._ola[-self.HOP:] = 0.0
+        self._wsum[:-self.HOP] = self._wsum[self.HOP:]; self._wsum[-self.HOP:] = 0.0
+        return np.nan_to_num(out, nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32)

@@ -1,0 +1,14 @@
+<!DOCTYPE html><html><head><meta charset="utf-8"><title>shot</title>
+<style>html,body{margin:0}iframe{width:1400px;height:1000px;border:0}</style></head>
+<body><iframe id="f" src="index.html"></iframe>
+<script>
+window.addEventListener('load', function(){
+  var fr=document.getElementById('f'), d=fr.contentDocument, w=fr.contentWindow;
+  var p=new URLSearchParams(location.search).get('shot')||'simple';
+  setTimeout(function(){
+    var pop=d.getElementById('popMic'); if(pop){pop.classList.add('show');pop.style.top='4px';pop.style.right='40px';}
+    try{ w.PF.editors['mic-settings'].setTab(p); }catch(e){}
+    ['popClip','popSb'].forEach(function(id){var e=d.getElementById(id);if(e)e.classList.remove('show');});
+  }, 500);
+});
+</script></body></html>

@@ -30,6 +30,7 @@ from .backend import config
 from .backend import pipewire_ctl as pw
 from .backend import app_router
 from .backend.native_chain import NativeMicChain
+from .backend import dsp as _dsp  # EQ band types + defaults (DEFAULT_BANDS), no side effects
 from .backend.vu_meter import get_poller
 from .backend.process_manager import get_manager
 from .backend.soundboard import SoundboardBackend
@@ -429,26 +430,37 @@ class PulseForgeBridge(QObject):
         # Apply saved settings to the chain before starting
         gate_cfg = cfg.get("gate", {})
         self._mic_chain.set_gate(
-            threshold_db=gate_cfg.get("threshold", -50.0),
+            threshold_db=gate_cfg.get("threshold", -60.0),
             enabled=gate_cfg.get("enabled", True),
             attack_ms=gate_cfg.get("attack", 25.0),
             hold_ms=gate_cfg.get("hold", 300.0),
             release_ms=gate_cfg.get("release", 200.0),
             range_db=gate_cfg.get("range", -25.0),
             auto_threshold=gate_cfg.get("auto_threshold", False),
-            offset_db=gate_cfg.get("offset", 12.0),
+            offset_db=gate_cfg.get("offset", 3.0),
+            hysteresis_db=gate_cfg.get("hysteresis", 3.0),
         )
+
+        # Capture pre-gain (linear 0..1) — first DSP stage.
+        self._mic_chain.set_gain(cfg.get("gain", 1.0))
 
         eq_cfg = cfg.get("eq", {})
         eq_bands = eq_cfg.get("bands", [])
         if eq_bands:
             self._mic_chain.set_eq_bands(eq_bands, eq_cfg.get("enabled", True))
 
+        # AEC (opt-in; empty reference means effectively off).
+        aec_cfg = cfg.get("aec", {})
+        self._mic_chain.set_aec(
+            enabled=aec_cfg.get("enabled", False),
+            reference=aec_cfg.get("reference", ""),
+        )
+
         # Apply DeepVQE AI denoiser settings
         dv_cfg = cfg.get("deepvqe", {})
         self._mic_chain.set_deepvqe(
-            strength=dv_cfg.get("strength", 0.7),
-            enabled=dv_cfg.get("enabled", False),
+            strength=dv_cfg.get("strength", 0.9),
+            enabled=dv_cfg.get("enabled", True),
         )
 
         # Adaptive ambient NR
@@ -457,6 +469,21 @@ class PulseForgeBridge(QObject):
             level=anr_cfg.get("level", 0.4),
             enabled=anr_cfg.get("enabled", True),
         )
+
+        # Impact NR (new; 0..1 aggressiveness)
+        imp_cfg = cfg.get("impact_nr", {})
+        self._mic_chain.set_impact_nr(
+            aggressiveness=imp_cfg.get("aggressiveness", 0.0),
+            enabled=imp_cfg.get("enabled", False),
+        )
+
+        # Volume stabilizer (new default mic dynamics stage)
+        vs_cfg = cfg.get("vol_stab", {})
+        self._mic_chain.set_vol_stab(
+            level=vs_cfg.get("level", 0.0),
+            enabled=vs_cfg.get("enabled", False),
+        )
+
         # High-pass filter
         hpf_cfg = cfg.get("hpf", {})
         self._mic_chain.set_hpf(
@@ -464,17 +491,22 @@ class PulseForgeBridge(QObject):
             enabled=hpf_cfg.get("enabled", True),
         )
         # Multiband compressor + limiter
-        self._mic_chain.set_mb_compressor(enabled=cfg.get("mbcomp", {}).get("enabled", True))
+        self._mic_chain.set_mb_compressor(enabled=cfg.get("mbcomp", {}).get("enabled", False))
         lim_cfg = cfg.get("limiter", {})
         self._mic_chain.set_limiter(
             ceiling_db=lim_cfg.get("ceiling", -1.0),
             enabled=lim_cfg.get("enabled", True),
         )
 
+        # Compressor — FIXED: the startup path used to drop the configured
+        # attack/release entirely (so a saved 3 ms / 250 ms never took effect
+        # until one of the setters was touched). All five params are applied now.
         comp_cfg = cfg.get("compressor", {})
         self._mic_chain.set_compressor(
             threshold_db=comp_cfg.get("threshold", -20.0),
             ratio=comp_cfg.get("amount", 3.0),
+            attack_ms=comp_cfg.get("attack", 3.0),
+            release_ms=comp_cfg.get("release", 250.0),
             makeup_db=comp_cfg.get("makeup", 0.0),
             enabled=comp_cfg.get("enabled", True),
         )
@@ -1337,6 +1369,84 @@ class PulseForgeBridge(QObject):
         self._config["mic"]["gate"]["offset"] = offset_db
         config.save_config(self._config)
 
+    @Slot(float)
+    def setGateHysteresis(self, value: float):
+        """Close-below-open margin for the gate (D-7)."""
+        self._mic_chain.set_gate_hysteresis(value)
+        self._config.setdefault("mic", {}).setdefault("gate", {})["hysteresis"] = value
+        config.save_config(self._config)
+
+    @Slot(float)
+    def setMicGain(self, value: float):
+        """Capture pre-gain (linear 0..1)."""
+        value = max(0.0, min(1.0, value))
+        self._mic_chain.set_gain(value)
+        self._config.setdefault("mic", {})["gain"] = value
+        config.save_config(self._config)
+
+    # ─── AEC (opt-in echo canceller) ───
+
+    @Slot(result='QVariant')
+    def getAecStatus(self):
+        """Return AEC availability + current settings."""
+        aec = getattr(self._mic_chain, "aec", None)
+        aec_cfg = self._config.get("mic", {}).get("aec", {})
+        reference = aec_cfg.get("reference", "")
+        available = False
+        if aec is not None:
+            try:
+                available = bool(aec.available()) and bool(reference)
+            except Exception:
+                available = False
+        return {
+            "available": available,
+            "enabled": bool(aec_cfg.get("enabled", False)),
+            "reference": reference,
+        }
+
+    @Slot(bool)
+    def setAecEnabled(self, enabled: bool):
+        self._mic_chain.set_aec(enabled=enabled)
+        self._config.setdefault("mic", {}).setdefault("aec", {})["enabled"] = enabled
+        config.save_config(self._config)
+        self.statusMessage.emit(f"Echo canceller {'enabled' if enabled else 'disabled'}")
+
+    @Slot(str)
+    def setAecReference(self, reference: str):
+        self._mic_chain.set_aec(reference=reference)
+        self._config.setdefault("mic", {}).setdefault("aec", {})["reference"] = reference
+        config.save_config(self._config)
+
+    # ─── Impact NR (transient/impulse suppression) ───
+
+    @Slot(bool)
+    def setImpactNrEnabled(self, enabled: bool):
+        self._mic_chain.set_impact_nr(enabled=enabled)
+        self._config.setdefault("mic", {}).setdefault("impact_nr", {})["enabled"] = enabled
+        config.save_config(self._config)
+
+    @Slot(float)
+    def setImpactNrAggressiveness(self, value: float):
+        value = max(0.0, min(1.0, value))
+        self._mic_chain.set_impact_nr(aggressiveness=value)
+        self._config.setdefault("mic", {}).setdefault("impact_nr", {})["aggressiveness"] = value
+        config.save_config(self._config)
+
+    # ─── Volume stabilizer ───
+
+    @Slot(bool)
+    def setVolStabEnabled(self, enabled: bool):
+        self._mic_chain.set_vol_stab(enabled=enabled)
+        self._config.setdefault("mic", {}).setdefault("vol_stab", {})["enabled"] = enabled
+        config.save_config(self._config)
+
+    @Slot(float)
+    def setVolStabLevel(self, value: float):
+        value = max(0.0, min(1.0, value))
+        self._mic_chain.set_vol_stab(level=value)
+        self._config.setdefault("mic", {}).setdefault("vol_stab", {})["level"] = value
+        config.save_config(self._config)
+
     # ─── High-pass / Ambient NR / Multiband comp / Limiter ───
 
     @Slot(bool)
@@ -1408,14 +1518,17 @@ class PulseForgeBridge(QObject):
         self._config["mic"]["compressor"]["makeup"] = makeup_db
         config.save_config(self._config)
 
-    @Slot(int, float, float, float)
-    def setEqBand(self, idx: int, freq: float, gain_db: float, q: float):
-        """Real-time EQ band update — no restart!"""
-        self._mic_chain.set_eq_band(idx, freq, gain_db, q)
+    @Slot(int, float, float, float, str)
+    def setEqBand(self, idx: int, freq: float, gain_db: float, q: float,
+                  band_type: str = "PeakingEQ"):
+        """Real-time EQ band update — no restart! `type` is new (D-6)."""
+        if not band_type:
+            band_type = "PeakingEQ"
+        self._mic_chain.set_eq_band(idx, freq, gain_db, q, band_type)
         bands = self._config["mic"]["eq"].setdefault("bands", [])
         while len(bands) <= idx:
-            bands.append({"freq": 1000, "gain": 0, "q": 1.0})
-        bands[idx] = {"freq": freq, "gain": gain_db, "q": q}
+            bands.append({"freq": 1000, "gain": 0, "q": 1.0, "type": "PeakingEQ"})
+        bands[idx] = {"freq": freq, "gain": gain_db, "q": q, "type": band_type}
         config.save_config(self._config)
 
     @Slot(bool)
@@ -1433,9 +1546,12 @@ class PulseForgeBridge(QObject):
     def loadEqPreset(self, name: str):
         preset = config.load_eq_preset(name)
         if preset and "bands" in preset:
-            for i, band in enumerate(preset["bands"][:8]):
-                self._mic_chain.set_eq_band(i, band["freq"], band["gain"], band["q"])
-            self._config["mic"]["eq"]["bands"] = preset["bands"]
+            bands = preset["bands"][:10]
+            for i, band in enumerate(bands):
+                self._mic_chain.set_eq_band(
+                    i, band["freq"], band["gain"], band["q"],
+                    band.get("type", "PeakingEQ"))
+            self._config["mic"]["eq"]["bands"] = bands
             config.save_config(self._config)
 
     @Slot(result='QVariant')
@@ -1521,20 +1637,20 @@ class PulseForgeBridge(QObject):
 
     @Slot(result='QVariant')
     def getEqBands(self):
-        """Return current EQ band settings for QML."""
+        """Return current EQ band settings for QML (10 bands, D-6)."""
         bands = self._config.get("mic", {}).get("eq", {}).get("bands", [])
+        # Prefer the DSP layer's own band set (now 10, with a type) and fall back
+        # to a local 8-band list if an older dsp.py is in play.
+        raw_defaults = getattr(_dsp.EQProcessor, "DEFAULT_BANDS", None) or [
+            (60, 0.0, 1.0), (120, 0.0, 1.0), (250, 0.0, 1.0), (500, 0.0, 1.0),
+            (1000, 0.0, 1.0), (2000, 0.0, 1.0), (4000, 0.0, 1.0), (8000, 0.0, 1.0),
+        ]
         defaults = [
-            {"freq": 60, "gain": 0, "q": 1.0},
-            {"freq": 120, "gain": 0, "q": 1.0},
-            {"freq": 250, "gain": 0, "q": 1.0},
-            {"freq": 500, "gain": 0, "q": 1.0},
-            {"freq": 1000, "gain": 0, "q": 1.0},
-            {"freq": 2000, "gain": 0, "q": 1.0},
-            {"freq": 4000, "gain": 0, "q": 1.0},
-            {"freq": 8000, "gain": 0, "q": 1.0},
+            {"freq": b[0], "gain": b[1], "q": b[2], "type": "PeakingEQ"}
+            for b in raw_defaults
         ]
         result = []
-        for i in range(8):
+        for i in range(min(10, len(defaults))):
             if i < len(bands):
                 result.append(bands[i])
             else:

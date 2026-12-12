@@ -66,62 +66,90 @@
   /* UI 0..100 abstract -> backend unit. Each mapping reproduces the template's
      own resting label at the slider's resting value (identical to the frozen
      panels/mic.js table — the documented contract for these rows). */
+    /* ── Sonar range table (CAMPAIGN §3/§4, D-8) ─────────────────────────────
+     UI 0..100 abstract -> backend unit, keyed by the row's BASE route (one key
+     per control). Values are clamped so a stale/forced UI value can never drive
+     a param out of its Sonar range. Each row rests at the DEFAULT config value
+     so the resting render reflects reality. */
   var RANGE_MAP = {
-    "/api/mic/deepvqe/strength": function (r) { return r / 100; },                 /* 70 -> 0.70 */
-    "/api/mic/gate/threshold":   function (r) { return 30 * -1 - r * 0.5; },        /* 40 -> -50 dB */
-    "/api/mic/gate/range":       function (r) { return -(15 + r / 3); },            /* 30 -> -25 dB */
-    "/api/mic/gate/attack":      function (r) { return 5 + r * 2; },                /* 10 -> 25 ms */
-    "/api/mic/gate/hold":        function (r) { return 30 + r * 18; },              /* 15 -> 300 ms */
-    "/api/mic/gate/offset":      function (r) { return r / 4; },                    /* 20 -> +5 dB */
-    "/api/mic/hpf/freq":         function (r) { return 30 + r * 2; },               /* 30 -> 90 Hz */
-    "/api/mic/comp/ratio":       function (r) { return 1 + r * 0.08; },             /* 25 -> 3.0:1 */
-    "/api/mic/comp/threshold":   function (r) { return -(2.5 + r * 0.5); },         /* 35 -> -20 dB */
-    "/api/mic/comp/makeup":      function (r) { return r / 12; },
-    "/api/mic/limiter/ceiling":  function (r) { var v = -6 + r * 0.2; return v > 0 ? 0 : v; }, /* 25 -> -1 dB */
-    "/api/mic/ambient_nr/level": function (r) { return r / 100; }                   /* 40 -> 0.40 */
+    "/api/mic/gain":                     function (r) { return clamp(r / 100, 0, 1); },                 /* 100 -> 1.0 linear */
+    "/api/mic/deepvqe/strength":         function (r) { return clamp(r / 100, 0, 1); },                 /* 90 -> 0.90 */
+    "/api/mic/ambient_nr/level":         function (r) { return clamp(r / 100, 0, 1); },                 /* 40 -> 0.40 */
+    "/api/mic/impact_nr/aggressiveness": function (r) { return clamp(r / 100, 0, 1); },                 /* 0 -> 0.0 */
+    "/api/mic/vol_stab/level":           function (r) { return clamp(r / 100, 0, 1); },                 /* 0 -> 0.0 */
+    "/api/mic/gate/threshold":           function (r) { return clamp(-60 + r * 0.5, -60, -10); },       /* 20 -> -50 dB */
+    "/api/mic/gate/range":               function (r) { return clamp(-(15 + r / 3), -60, 0); },         /* 30 -> -25 dB */
+    "/api/mic/gate/attack":              function (r) { return clamp(5 + r * 2, 0, 200); },             /* 10 -> 25 ms */
+    "/api/mic/gate/hold":                function (r) { return clamp(30 + r * 18, 0, 2000); },          /* 15 -> 300 ms */
+    "/api/mic/gate/release":             function (r) { return clamp(10 + r * 9.9, 10, 1000); },        /* 19.2 -> ~200 ms */
+    "/api/mic/gate/offset":              function (r) { return clamp(r * 0.5, 0, 20); },                /* 6 -> +3 dB */
+    "/api/mic/gate/hysteresis":          function (r) { return clamp(r * 0.4, 0, 24); },                /* 8 -> 3.2 dB */
+    "/api/mic/hpf/freq":                 function (r) { return clamp(20 + r * 1.98, 20, 20000); },       /* 36 -> ~90 Hz */
+    "/api/mic/comp/ratio":               function (r) { return clamp(1 + r * 0.5, 1, 50); },            /* 4 -> 3:1 */
+    "/api/mic/comp/threshold":           function (r) { return clamp(-60 + r, -60, 0); },               /* 40 -> -20 dB */
+    "/api/mic/comp/makeup":              function (r) { var v = -12 + r * 0.48; return clamp(v, -12, 24); }, /* 25 -> 0 dB */
+    "/api/mic/limiter/ceiling":          function (r) { var v = -12 + r * 0.6; return clamp(v, -12, 0); }    /* 18.33 -> -1 dB */
+  };
+  function cR(route) { return route; }   /* base-route keys: identity (kept so
+                                             call sites stay stable) */
+  function clamp(v, a, b) { return v < a ? a : (v > b ? b : v); }
+
+  /* The sentinel the preset dropdown shows when no stored preset matches. */
+  var PRESET_CUSTOM = "Custom";
+
+  /* reverse of RANGE_MAP (hydration). Compute against the RANGE_MAP domain so
+     the inverse can never drift from the forward map. Encoded explicitly (a
+     linear inverse of each affine map) — the maps are all affine/clamped. */
+  var RANGE_INV = {
+    "/api/mic/gain":                     function (v) { return v * 100; },
+    "/api/mic/deepvqe/strength":         function (v) { return v * 100; },
+    "/api/mic/ambient_nr/level":         function (v) { return v * 100; },
+    "/api/mic/impact_nr/aggressiveness": function (v) { return v * 100; },
+    "/api/mic/vol_stab/level":           function (v) { return v * 100; },
+    "/api/mic/gate/threshold":           function (v) { return (v + 60) / 0.5; },
+    "/api/mic/gate/range":               function (v) { return (-v - 15) * 3; },
+    "/api/mic/gate/attack":              function (v) { return (v - 5) / 2; },
+    "/api/mic/gate/hold":                function (v) { return (v - 30) / 18; },
+    "/api/mic/gate/release":             function (v) { return (v - 10) / 9.9; },
+    "/api/mic/gate/offset":              function (v) { return v / 0.5; },
+    "/api/mic/gate/hysteresis":          function (v) { return v / 0.4; },
+    "/api/mic/hpf/freq":                 function (v) { return (v - 20) / 1.98; },
+    "/api/mic/comp/ratio":               function (v) { return (v - 1) / 0.5; },
+    "/api/mic/comp/threshold":           function (v) { return (v + 60) / 1; },
+    "/api/mic/comp/makeup":              function (v) { return (v + 12) / 0.48; },
+    "/api/mic/limiter/ceiling":          function (v) { return (v + 12) / 0.6; }
   };
 
   /* 8-band centres — the backend's own band set (GET /api/mic/eq/bands). */
   var EQ_FREQS = [60, 100, 200, 500, 1500, 3000, 6000, 10000];
 
-  /* The sentinel the preset dropdown shows when no stored preset matches. */
-  var PRESET_CUSTOM = "Custom";
+  /* The simulator chain order (CAMPAIGN D-2) — read-only text shown by the
+     AEC / Chain-order chip; never a route. */
+  var CHAIN_ORDER = "sanitizer \u2192 gain \u2192 EQ \u2192 AEC \u2192 DeepVQE \u2192 [ambient+impact NR] \u2192 gate \u2192 volume stabilizer \u2192 limiter \u2192 VU/spectrum";
 
-  /* ── row label formatting + inverse mapping (hydration) ──────────────────
-     RANGE_FMT renders a row's `.rv` chip from what was actually sent (raw UI
-     value + backend unit). RANGE_INV is the reverse of RANGE_MAP, used to paint
-     the sliders from the backend's saved settings. Both are keyed by ROUTE, so
-     the two mirrored modules (this one + panels/mic.js) share one contract. */
+  /* Row `.rv` chip formatting (rendered from what was actually sent). Kept in
+     lockstep with editors/mic-settings.js — the two halves of one contract. */
   function fmtDb(v) { var n = Math.round(v); return (n < 0 ? "\u2212" : "") + Math.abs(n) + " dB"; }
   function fmtSignedDb(v) { var n = Math.round(v * 10) / 10; return (n >= 0 ? "+" : "\u2212") + Math.abs(n) + " dB"; }
   function fmtRatio(v) { return (Math.round(v * 10) / 10) + ":1"; }
   var RANGE_FMT = {
-    "/api/mic/deepvqe/strength": function (raw) { return Math.round(raw) + "%"; },
-    "/api/mic/ambient_nr/level": function (raw) { return Math.round(raw) + "%"; },
-    "/api/mic/gate/threshold":   function (raw, w) { return fmtDb(w); },
-    "/api/mic/gate/range":       function (raw, w) { return fmtDb(w); },
-    "/api/mic/gate/attack":      function (raw, w) { return Math.round(w) + " ms"; },
-    "/api/mic/gate/hold":        function (raw, w) { return Math.round(w) + " ms"; },
-    "/api/mic/gate/offset":      function (raw, w) { return fmtSignedDb(w); },
-    "/api/mic/hpf/freq":         function (raw, w) { return Math.round(w) + " Hz"; },
-    "/api/mic/comp/ratio":       function (raw, w) { return fmtRatio(w); },
-    "/api/mic/comp/threshold":   function (raw, w) { return fmtDb(w); },
-    "/api/mic/comp/makeup":      function (raw, w) { return fmtSignedDb(w); },
-    "/api/mic/limiter/ceiling":  function (raw, w) { return fmtDb(w); }
-  };
-  var RANGE_INV = {
-    "/api/mic/deepvqe/strength": function (v) { return v * 100; },
-    "/api/mic/ambient_nr/level": function (v) { return v * 100; },
-    "/api/mic/gate/threshold":   function (v) { return (-30 - v) / 0.5; },
-    "/api/mic/gate/range":       function (v) { return (-v - 15) * 3; },
-    "/api/mic/gate/attack":      function (v) { return (v - 5) / 2; },
-    "/api/mic/gate/hold":        function (v) { return (v - 30) / 18; },
-    "/api/mic/gate/offset":      function (v) { return v * 4; },
-    "/api/mic/hpf/freq":         function (v) { return (v - 30) / 2; },
-    "/api/mic/comp/ratio":       function (v) { return (v - 1) / 0.08; },
-    "/api/mic/comp/threshold":   function (v) { return (-v - 2.5) / 0.5; },
-    "/api/mic/comp/makeup":      function (v) { return v * 12; },
-    "/api/mic/limiter/ceiling":  function (v) { return (v + 6) / 0.2; }
+    "/api/mic/gain":                     function (raw) { return Math.round(raw) + "%"; },
+    "/api/mic/deepvqe/strength":         function (raw) { return Math.round(raw) + "%"; },
+    "/api/mic/ambient_nr/level":         function (raw) { return Math.round(raw) + "%"; },
+    "/api/mic/impact_nr/aggressiveness": function (raw) { return Math.round(raw) + "%"; },
+    "/api/mic/vol_stab/level":           function (raw) { return Math.round(raw) + "%"; },
+    "/api/mic/gate/threshold":           function (raw, w) { return fmtDb(w); },
+    "/api/mic/gate/range":               function (raw, w) { return fmtDb(w); },
+    "/api/mic/gate/attack":              function (raw, w) { return Math.round(w) + " ms"; },
+    "/api/mic/gate/hold":                function (raw, w) { return Math.round(w) + " ms"; },
+    "/api/mic/gate/release":             function (raw, w) { return Math.round(w) + " ms"; },
+    "/api/mic/gate/offset":              function (raw, w) { return fmtSignedDb(w); },
+    "/api/mic/gate/hysteresis":          function (raw, w) { return fmtSignedDb(w); },
+    "/api/mic/hpf/freq":                 function (raw, w) { return Math.round(w) + " Hz"; },
+    "/api/mic/comp/ratio":               function (raw, w) { return fmtRatio(w); },
+    "/api/mic/comp/threshold":           function (raw, w) { return fmtDb(w); },
+    "/api/mic/comp/makeup":              function (raw, w) { return fmtSignedDb(w); },
+    "/api/mic/limiter/ceiling":          function (raw, w) { return fmtDb(w); }
   };
   function clampUI(v) { return Math.max(0, Math.min(100, Math.round(v))); }
   /* Routes whose `/api/mic/settings` value arrives in a DIFFERENT unit than the
@@ -136,51 +164,101 @@
     "/api/mic/ambient_nr/level": 0.01
   };
   function wireToRouteUnit(route, wire) {
+    /* 0..1 levels arrive scaled 0..100; multiply back to route unit. */
+    if (route === "/api/mic/gain" || route === "/api/mic/impact_nr/aggressiveness" || route === "/api/mic/vol_stab/level") {
+      return wire > 1.001 ? wire * 0.01 : wire;
+    }
     var f = SCALE_IN[route];
     return f ? wire * f : wire;
   }
   /* `/api/mic/settings` field -> the row's backend unit (before RANGE_INV).
      deepvqe.strength / ambient_nr.level arrive ALREADY scaled 0..100. */
+  function pick(v, d) { return (v === undefined || v === null) ? d : v; }
   function wireFromSettings(route, d) {
     var g = d.gate || {}, dv = d.deepvqe || {}, hpf = d.hpf || {}, anr = d.ambient_nr || {};
-    var c = d.compressor || {}, lim = d.limiter || {};
+    var c = d.compressor || {}, lim = d.limiter || {}, inp = d.impact_nr || {}, vs = d.vol_stab || {};
     switch (route) {
-      case "/api/mic/deepvqe/strength": return dv.strength;
-      case "/api/mic/ambient_nr/level": return anr.level;
-      case "/api/mic/gate/threshold":   return g.threshold;
-      case "/api/mic/gate/range":       return g.range;
-      case "/api/mic/gate/attack":      return g.attack;
-      case "/api/mic/gate/hold":        return g.hold;
-      case "/api/mic/gate/offset":      return g.offset;
-      case "/api/mic/hpf/freq":         return hpf.freq;
-      case "/api/mic/comp/ratio":       return c.ratio;
-      case "/api/mic/comp/makeup":      return c.makeup;
-      case "/api/mic/limiter/ceiling":  return lim.ceiling;
+      case "/api/mic/gain":              return pick(d.gain, 1.0);
+      case "/api/mic/deepvqe/strength":  return pick(dv.strength, 90);
+      case "/api/mic/ambient_nr/level":  return pick(anr.level, 40);
+      case "/api/mic/impact_nr/aggressiveness": return pick(inp.aggressiveness, 0.0);
+      case "/api/mic/vol_stab/level":    return pick(vs.level, 0.0);
+      case "/api/mic/gate/threshold":    return pick(g.threshold, -60.0);
+      case "/api/mic/gate/range":        return pick(g.range, -25.0);
+      case "/api/mic/gate/attack":       return pick(g.attack, 25.0);
+      case "/api/mic/gate/hold":         return pick(g.hold, 300.0);
+      case "/api/mic/gate/release":      return pick(g.release, 200.0);
+      case "/api/mic/gate/offset":       return pick(g.offset, 3.0);
+      case "/api/mic/gate/hysteresis":   return pick(g.hysteresis, 3.0);
+      case "/api/mic/hpf/freq":          return pick(hpf.freq, 90.0);
+      case "/api/mic/comp/ratio":        return pick(c.ratio, 3.0);
+      case "/api/mic/comp/threshold":    return pick(c.threshold, -20.0);
+      case "/api/mic/comp/makeup":       return pick(c.makeup, 0.0);
+      case "/api/mic/limiter/ceiling":   return pick(lim.ceiling, -1.0);
     }
     return null;
   }
 
-  /* Editor Simple .g2 under "ESSENTIALS": denoise, gate, hpf, comp. */
-  var SIMPLE_ROWS = [
-    "/api/mic/deepvqe/strength",
-    "/api/mic/gate/threshold",
-    "/api/mic/hpf/freq",
-    "/api/mic/comp/ratio"
-  ];
-  /* Advanced top g2 (now under "DYNAMICS & REPAIR"): Ambient NR, Multiband,
-     Gate auto, Limiter. Multiband has no level route (only mbcomp/enabled), so
-     its slider stays unwired rather than inventing an endpoint. Ambient NR level
-     IS routed. */
-  var ADV_TOP_ROWS = ["/api/mic/ambient_nr/level", null, "/api/mic/gate/offset", "/api/mic/limiter/ceiling"];
-  var GATE_ROWS = [
-    "/api/mic/gate/threshold",
-    "/api/mic/gate/range",
-    "/api/mic/gate/attack",
-    "/api/mic/gate/hold"
-  ];
-  var COMP_ROWS = ["/api/mic/comp/threshold", "/api/mic/comp/makeup"];
+  /* `/api/mic/settings` switch source per control key (hydration). A row block
+     (`*.level`/`*.threshold`/…) and its toggle share one block, so the switch
+     source is keyed by STAGE, not by the numeric key. */
+  var STAGE = {
+    "deepvqe": "deepvqe", "gate": "gate", "hpf": "hpf", "comp": "comp",
+    "ambient_nr": "ambient_nr", "impact_nr": "impact_nr", "vol_stab": "vol_stab",
+    "mbcomp": "mbcomp", "limiter": "limiter", "eq": "eq", "aec": "aec"
+  };
+  function switchOn(key, d) {
+    var stage = STAGE[String(key || "").split(".")[0]];
+    if (!stage) return null;
+    var s = d[stage] || {};
+    /* Gate auto is the gate block's `offset` row but its toggle mirrors
+       gate.auto_threshold, NOT gate.enabled. */
+    if (stage === "gate" && String(key).indexOf("offset") >= 0) return s.auto_threshold;
+    if (String(key).indexOf(".enabled") >= 0) return s.enabled;
+    return s.enabled;
+  }
 
-  var state = { bound: false, eq: [], eqInst: null, presetCurrent: PRESET_CUSTOM };
+  /* ── the Sonar control table (mirrors panels/mic.js) ─────────────────────
+     A row is addressed by its `data-c` key: a control with a range route maps
+     to that route (value-driven); a toggle-only stage returns route but no
+     range (its slider is a no-op). */
+  var CKey = {
+    "gain":                    { route: "/api/mic/gain", kind: "range" },
+    "deepvqe.enabled":         { route: "/api/mic/deepvqe/enabled", kind: "switch" },
+    "deepvqe.strength":        { route: "/api/mic/deepvqe/strength", kind: "range" },
+    "gate.enabled":            { route: "/api/mic/gate/enabled", kind: "switch" },
+    "gate.threshold":          { route: "/api/mic/gate/threshold", kind: "range" },
+    "gate.range":              { route: "/api/mic/gate/range", kind: "range" },
+    "gate.attack":             { route: "/api/mic/gate/attack", kind: "range" },
+    "gate.hold":               { route: "/api/mic/gate/hold", kind: "range" },
+    "gate.release":            { route: "/api/mic/gate/release", kind: "range" },
+    "gate.offset":             { route: "/api/mic/gate/offset", kind: "range" },
+    "gate.hysteresis":         { route: "/api/mic/gate/hysteresis", kind: "range" },
+    "gate.auto_threshold":     { route: "/api/mic/gate/auto_threshold", kind: "switch", key: "auto_threshold" },
+    "hpf.enabled":             { route: "/api/mic/hpf/enabled", kind: "switch" },
+    "hpf.freq":                { route: "/api/mic/hpf/freq", kind: "range" },
+    "comp.enabled":            { route: "/api/mic/comp/enabled", kind: "switch" },
+    "comp.threshold":          { route: "/api/mic/comp/threshold", kind: "range" },
+    "comp.ratio":              { route: "/api/mic/comp/ratio", kind: "range" },
+    "comp.makeup":             { route: "/api/mic/comp/makeup", kind: "range" },
+    "ambient_nr.enabled":      { route: "/api/mic/ambient_nr/enabled", kind: "switch" },
+    "ambient_nr.level":        { route: "/api/mic/ambient_nr/level", kind: "range" },
+    "impact_nr.enabled":        { route: "/api/mic/impact_nr/enabled", kind: "switch" },
+    "impact_nr.aggressiveness": { route: "/api/mic/impact_nr/aggressiveness", kind: "range" },
+    "vol_stab.enabled":        { route: "/api/mic/vol_stab/enabled", kind: "switch" },
+    "vol_stab.level":          { route: "/api/mic/vol_stab/level", kind: "range" },
+    "mbcomp.enabled":          { route: "/api/mic/mbcomp/enabled", kind: "switch" },
+    "limiter.enabled":         { route: "/api/mic/limiter/enabled", kind: "switch" },
+    "limiter.ceiling":         { route: "/api/mic/limiter/ceiling", kind: "range" },
+    "eq.enabled":              { route: "/api/mic/eq/enabled", kind: "switch" },
+    "aec.enabled":             { route: "/api/mic/aec/enabled", kind: "switch" }
+  };
+  function controlFor(block) {
+    var k = (block && block.dataset) ? block.dataset.c : null;
+    return (k && CKey[k]) || null;
+  }
+
+  var state = { bound: false, eq: [], eqInst: null, presetCurrent: PRESET_CUSTOM, aecRef: null };
 
   /* ── core accessors (tolerant) ─────────────────────────────────────────── */
   function toasts() { return (window.PF && window.PF.shell && window.PF.shell.toasts) || (window.PF && window.PF.toasts) || null; }
@@ -313,25 +391,25 @@
   /* Pop-out rows only: the wing (`[data-pane="mic"]`) is the frozen sibling's
      scope, so a block outside `#popMic` is deliberately unrouted here. */
   function rangeRoute(block) {
-    var popEl = block.closest ? block.closest("#popMic") : null;
-    if (!popEl) return null;
-    var host = block.closest('[data-mp]');
-    var mp = host ? host.dataset.mp : "";
-    var sec = sectionLabel(block);
-    var idx = indexInG2(block);
-    if (mp === "simple") return sec.indexOf("ESSENTIALS") >= 0 ? (SIMPLE_ROWS[idx] || null) : null;
-    if (sec.indexOf("GATE") >= 0) return GATE_ROWS[idx] || null;
-    if (sec.indexOf("COMPRESSOR") >= 0) return COMP_ROWS[idx] || null;
-    /* Advanced top grid (Ambient NR / Multiband / Gate auto / Limiter) sits
-       under "DYNAMICS & REPAIR" (was "PARAMETRIC EQ — 8 BAND" before the EQ
-       display moved to the Simple tab). */
-    return ADV_TOP_ROWS[idx] || null;
+    if (!block || !block.closest) return null;
+    if (!block.closest("#popMic")) return null;
+    var c = controlFor(block);
+    if (!c) return null;
+    return RANGE_MAP[cR(c.route)] ? c.route : null;
+  }
+
+  /* A slider row's companion toggle lives in the SAME stage: its route is the
+     `.enabled` sibling of the row's route. Used only by the standalone
+     fallback when the frozen sibling (panels/mic.js) is absent. */
+  function stageSwitchRoute(rowRoute) {
+    var base = String(rowRoute || "").replace(/(threshold|range|attack|hold|release|offset|hysteresis|level|strength|ratio|makeup|ceiling|aggressiveness)$/, "enabled");
+    return base !== rowRoute ? base : null;
   }
 
   function postRange(block, raw) {
     var route = rangeRoute(block);
     if (!route) return null;
-    var toWire = RANGE_MAP[route];
+    var toWire = RANGE_MAP[cR(route)];
     var value = toWire ? toWire(raw) : raw;
     value = Math.round(value * 1000) / 1000;
     var rv = block.querySelector ? block.querySelector(".rv") : null;
@@ -365,25 +443,23 @@
   function applySettings(d) {
     var p = pop();
     if (!p || !d) return;
-    var g = d.gate || {}, dv = d.deepvqe || {}, hpf = d.hpf || {}, anr = d.ambient_nr || {};
-    var mb = d.mbcomp || {}, lim = d.limiter || {}, c = d.compressor || {};
-    setSwitch(p, "Noise Gate", g.enabled);
-    setSwitch(p, "AI Denoise", dv.enabled);
-    setSwitch(p, "High-Pass", hpf.enabled);
-    setSwitch(p, "Ambient NR", anr.enabled);
-    setSwitch(p, "Multiband", mb.enabled);
-    setSwitch(p, "Limiter", lim.enabled);
-    setSwitch(p, "Compressor", c.enabled);
-    setSwitch(p, "Gate auto", g.auto_threshold);
-    if (typeof d.monitor === "boolean") setSwitch(p, "Monitor to mix", d.monitor);
+    /* switches: paint each data-c block's toggle from its settings source */
+    var swBlocks = p.querySelectorAll("[data-c] .sw[data-sw]");
+    for (var k = 0; k < swBlocks.length; k++) {
+      var host = swBlocks[k].closest("[data-c]");
+      var key = host && host.dataset ? host.dataset.c : "";
+      if (!key) continue;
+      var on = switchOn(key, d);
+      if (typeof on === "boolean") swBlocks[k].classList.toggle("on", on);
+    }
     /* sliders: read each row's route, derive the UI value, paint value + label */
-    var blocks = p.querySelectorAll(".block");
+    var blocks = p.querySelectorAll("[data-c]");
     for (var i = 0; i < blocks.length; i++) {
       var route = rangeRoute(blocks[i]);
       if (!route) continue;
       var wire = wireFromSettings(route, d);
       if (wire === null || wire === undefined || !isFinite(wire)) continue;
-      var inv = RANGE_INV[route];
+      var inv = RANGE_INV[cR(route)];
       if (!inv) continue;
       var routeVal = wireToRouteUnit(route, wire);
       var raw = clampUI(inv(routeVal));
@@ -393,6 +469,7 @@
       var fmt = RANGE_FMT[route];
       if (rv && fmt) rv.textContent = fmt(raw, Math.round(routeVal * 1000) / 1000);
     }
+    applyAec(d);
   }
   /* `/api/mic/state` -> the two top-level swset switches. Named distinctly from
      the pre-existing `applyState(vm)` (which takes a PF.models.mic view-model) —
@@ -418,8 +495,48 @@
     if (!a || typeof a.get !== "function") return null;
     quietGet("/api/mic/settings", applySettings);
     quietGet("/api/mic/state", applyMicState);
+    refreshAec();                      /* availability/state for the AEC chip */
     refreshEq();                       /* re-read + repaint the EQ display */
     return true;
+  }
+
+  /* ── AEC group (advanced / optional) ─────────────────────────────────────
+     `enabled` + `reference` are independent routes (CAMPAIGN §4). The status
+     chip is read-only text from GET /api/mic/aec/status + the settings block;
+     the reference text field commits on blur/Enter (see onAecChange). */
+  function aecRefInput() { return document.getElementById("aecRef"); }
+  function postAecEnabled(on) {
+    return post("/api/mic/aec/enabled", { enabled: !!on }, "AEC " + (on ? "enabled" : "disabled"));
+  }
+  function postAecRef(ref) {
+    return post("/api/mic/aec/reference", { reference: ref }, "Echo reference");
+  }
+  /* Paint the AEC chip + reference field from a settings object. */
+  function applyAec(d) {
+    var aec = (d && d.aec) || {};
+    var inp = aecRefInput();
+    if (inp && !inp.__pfEditing && typeof aec.reference === "string") {
+      state.aecRef = aec.reference;
+      inp.value = aec.reference;
+    }
+    var st = document.getElementById("aecStatus");
+    if (st) {
+      st.textContent = aec.enabled
+        ? (aec.reference ? "reference: " + aec.reference : "enabled · no reference (passthrough)")
+        : "Not configured";
+    }
+  }
+  function applyAecStatus(s) {
+    var st = document.getElementById("aecStatus");
+    if (!st || !s) return;
+    if (typeof s.available === "boolean" && !s.available) {
+      st.textContent = s.reference ? "unavailable · " + s.reference : "Not configured";
+    } else if (typeof s.available === "boolean") {
+      st.textContent = "available" + (s.reference ? " · " + s.reference : "");
+    }
+  }
+  function refreshAec() {
+    return quietGet("/api/mic/aec/status", applyAecStatus);
   }
   /* This window owns `#popMic`. Sync it when that surface can be shown: always
      inside a pop-out, and in a plain browser (where the inline overlay is the
@@ -448,6 +565,7 @@
     if (!a || typeof a.get !== "function") return null;
     get("/api/mic/settings", null, "Mic settings", function (res) { applySettings(res.data || {}); });
     get("/api/mic/state", null, "Mic state", function (res) { applyMicState(res.data || {}); });
+    get("/api/mic/aec/status", null, "AEC status", function (res) { applyAecStatus((res.data || {}).data || res.data || {}); });
     loadPresets();                    /* explicit open gesture: fill the dropdown */
     loadEq();                         /* and paint the EQ display from the bands */
     return true;
@@ -743,17 +861,38 @@
   }
 
   /* ── Simple / Advanced tabs (demo-owned interaction) ───────────────────── */
+  /* The tab the user picked across reopen — the pop-out is a real OS window
+     that the user closes/reopens, so the view resets to Simple unless the
+     choice is remembered. localStorage with a tolerant read (never throws in
+     the host). */
+  var TAB_STORE = "pf-mic-tab";
+  function rememberTab(which) {
+    try { if (window.localStorage) window.localStorage.setItem(TAB_STORE, which); } catch (e) {}
+  }
+  function rememberedTab() {
+    try {
+      var v = window.localStorage ? window.localStorage.getItem(TAB_STORE) : null;
+      return (v === "adv" || v === "simple") ? v : null;
+    } catch (e) { return null; }
+  }
+
   function setTab(which, btn) {
     var p = pop();
     if (!p) return null;
+    if (which !== "simple" && which !== "adv") return null;
     var tabs = p.querySelectorAll(".mtab");
-    for (var i = 0; i < tabs.length; i++) tabs[i].classList.remove("on");
+    for (var i = 0; i < tabs.length; i++) {
+      var on = tabs[i].dataset && tabs[i].dataset.mt === which;
+      tabs[i].classList.toggle("on", on);
+      if (tabs[i].setAttribute) tabs[i].setAttribute("aria-selected", on ? "true" : "false");
+    }
     var sel = btn || p.querySelector('.mtab[data-mt="' + which + '"]');
     if (sel) sel.classList.add("on");
     var panes = p.querySelectorAll("[data-mp]");
     for (var j = 0; j < panes.length; j++) {
       panes[j].style.display = (panes[j].dataset.mp === which) ? "" : "none";
     }
+    rememberTab(which);
     return which;
   }
 
@@ -858,6 +997,22 @@
     /* the consolidated preset Save is OURS (the sibling ignores it) */
     var save = t.closest("#btnPresetSave");
     if (save) { swallow(e); savePreset(); return; }
+    /* The AEC group + the EQ toggle are OURS (the frozen sibling's switch
+       table has no entry for them — it would leave the click visual-only).
+       They post BEFORE the panelOwns() bail-out so they always fire. */
+    var asw = t.closest(".sw[data-sw]");
+    if (asw && asw.closest) {
+      var ac = asw.closest('[data-c="aec.enabled"]');
+      var ec = asw.closest('[data-c="eq.enabled"]');
+      if (ac || ec) {
+        swallow(e);
+        asw.classList.toggle("on");
+        var nowOn = asw.classList.contains("on");
+        if (ac) postAecEnabled(nowOn);
+        else post("/api/mic/eq/enabled", { enabled: nowOn }, (nowOn ? "EQ enabled" : "EQ disabled"));
+        return;
+      }
+    }
     if (panelOwns()) return;                     /* frozen sibling owns the rest */
     var sw = t.closest(".sw[data-sw]");
     if (!sw) return;
@@ -873,7 +1028,7 @@
     var t = e.target;
     if (!t || !t.closest || !t.closest("#popMic")) return;
     if (!t.tagName || String(t.tagName).toLowerCase() !== "input" || t.type !== "range") return;
-    var block = t.closest(".block");
+    var block = t.closest("[data-c]");
     if (!block) return;
     var route = rangeRoute(block);
     if (!route) return;
@@ -881,7 +1036,7 @@
     if (!isFinite(v)) return;
     var rv = block.querySelector ? block.querySelector(".rv") : null;
     var fmt = RANGE_FMT[route];
-    var toWire = RANGE_MAP[route];
+    var toWire = RANGE_MAP[cR(route)];
     if (rv && fmt) rv.textContent = fmt(v, toWire ? toWire(v) : v);
   }
 
@@ -897,11 +1052,21 @@
     }
     if (tag !== "input" || t.type !== "range") return;
     if (panelOwns()) return;
-    var block = t.closest(".block");
+    var block = t.closest("[data-c]");
     if (!block) return;
     var v = parseFloat(t.value);
     if (!isFinite(v)) return;
     postRange(block, v);
+  }
+
+  /* Echo reference: POST on commit (blur / Enter), never per keystroke. */
+  function onAecChange(e) {
+    var t = e.target;
+    if (!t || t.id !== "aecRef") return;
+    var val = String(t.value == null ? "" : t.value).trim();
+    if (state.aecRef === val) return;
+    state.aecRef = val;
+    postAecRef(val);
   }
 
   function init() {
@@ -911,6 +1076,7 @@
     state.bound = true;
     var p = pop();
     if (p) wireDrag(p);
+    setTab(rememberedTab() || "simple");         /* no I/O: pure class/style flip */
     mountEq();                                   /* initial build only; no I/O */
     hydrate();                                   /* pop-out only; no-op elsewhere */
     /* cross-surface sync: repaint `#popMic` when any mic/preset write lands */
@@ -920,12 +1086,21 @@
     }
     document.addEventListener("click", onClick, true);
     document.addEventListener("change", onChange, true);
+    document.addEventListener("change", onAecChange, true);
     /* live label paint while dragging (no POST — the release commits). */
     document.addEventListener("input", onInput, true);
     /* the preset dropdown opens an in-page menu (see openPresetMenu) */
     document.addEventListener("mousedown", onPresetDown, true);
     document.addEventListener("mousedown", onPresetDocDown, false);
     document.addEventListener("keydown", onPresetKey, true);
+    /* track the AEC field while the user edits so a WS refresh never clobbers
+       an in-progress reference edit. */
+    document.addEventListener("focusin", function (e) {
+      var t = e.target; if (t && t.id === "aecRef") t.__pfEditing = true;
+    }, true);
+    document.addEventListener("focusout", function (e) {
+      var t = e.target; if (t && t.id === "aecRef") t.__pfEditing = false;
+    }, true);
   }
 
   window.PF = window.PF || {};
@@ -950,8 +1125,18 @@
     onPresetChange: onPresetChange,
     mountEq: mountEq,
     applyState: applyState,
+    applySettings: applySettings,
+    applyAec: applyAec,
+    applyAecStatus: applyAecStatus,
+    postAecEnabled: postAecEnabled,
+    postAecRef: postAecRef,
     hydrate: hydrate,
     refresh: refresh,
+    onInput: onInput,
+    onChange: onChange,
+    onClick: onClick,
+    CKey: CKey,
+    CHAIN_ORDER: CHAIN_ORDER,
     RANGE_MAP: RANGE_MAP,
     RANGE_FMT: RANGE_FMT,
     RANGE_INV: RANGE_INV,

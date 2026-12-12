@@ -2764,6 +2764,13 @@ class WebServer:
         if path == "/api/mic/state" and method == "GET":
             return bridge.getMicState()
 
+        # NEW (CAMPAIGN §4, D-2): capture pre-gain — the FIRST DSP stage after
+        # the sanitizer. Linear 0..1; wire key is the handler param name `value`.
+        if path == "/api/mic/gain" and method == "POST":
+            value = self._float_param(params, "value", 1.0)
+            bridge.setMicGain(value)
+            return {"status": "ok"}
+
         if path == "/api/mic/processing" and method == "POST":
             enabled = params.get("enabled", "true").lower() == "true"
             bridge.setMicProcessingEnabled(enabled)
@@ -2790,6 +2797,22 @@ class WebServer:
         if path == "/api/mic/stream" and method == "POST":
             enabled = params.get("enabled", "false").lower() == "true"
             bridge.setMicStream(enabled)
+            return {"status": "ok"}
+
+        # ─── Echo canceller (AEC, NEW opt-in — CAMPAIGN §4/§11.3) ───
+        if path == "/api/mic/aec/status" and method == "GET":
+            return bridge.getAecStatus()
+
+        if path == "/api/mic/aec/enabled" and method == "POST":
+            enabled = params.get("enabled", "false").lower() == "true"
+            bridge.setAecEnabled(enabled)
+            return {"status": "ok"}
+
+        if path == "/api/mic/aec/reference" and method == "POST":
+            # PipeWire monitor source name; "" = no reference. Wire key
+            # `reference` (the handler param name; a rename would be a no-op).
+            reference = params.get("reference", "")
+            bridge.setAecReference(reference)
             return {"status": "ok"}
 
         # ─── DeepVQE AI Denoiser ───
@@ -2854,6 +2877,28 @@ class WebServer:
             bridge.setAmbientNrLevel(value)
             return {"status": "ok"}
 
+        # ─── Impact NR (NEW: transient/impulse suppressor — CAMPAIGN §4) ───
+        if path == "/api/mic/impact_nr/enabled" and method == "POST":
+            enabled = params.get("enabled", "false").lower() == "true"
+            bridge.setImpactNrEnabled(enabled)
+            return {"status": "ok"}
+
+        if path == "/api/mic/impact_nr/aggressiveness" and method == "POST":
+            value = self._float_param(params, "value", 0.0)
+            bridge.setImpactNrAggressiveness(value)
+            return {"status": "ok"}
+
+        # ─── Volume stabilizer (NEW: default mic dynamics stage, D-3) ───
+        if path == "/api/mic/vol_stab/enabled" and method == "POST":
+            enabled = params.get("enabled", "false").lower() == "true"
+            bridge.setVolStabEnabled(enabled)
+            return {"status": "ok"}
+
+        if path == "/api/mic/vol_stab/level" and method == "POST":
+            value = self._float_param(params, "value", 0.0)
+            bridge.setVolStabLevel(value)
+            return {"status": "ok"}
+
         # ─── Multiband compressor ───
         if path == "/api/mic/mbcomp/enabled" and method == "POST":
             enabled = params.get("enabled", "false").lower() == "true"
@@ -2884,6 +2929,12 @@ class WebServer:
         if path == "/api/mic/gate/release" and method == "POST":
             value = self._float_param(params, "value", 200)
             bridge.setGateRelease(value)
+            return {"status": "ok"}
+
+        # NEW (D-7): close threshold = threshold − hysteresis (dB).
+        if path == "/api/mic/gate/hysteresis" and method == "POST":
+            value = self._float_param(params, "value", 3.0)
+            bridge.setGateHysteresis(value)
             return {"status": "ok"}
 
         # ─── Compressor ───
@@ -2918,7 +2969,11 @@ class WebServer:
             freq = self._float_param(params, "freq", 1000)
             gain = self._float_param(params, "gain", 0)
             q = self._float_param(params, "q", 1.0)
-            bridge.setEqBand(idx, freq, gain, q)
+            # EXTENDED (D-6): the filter type rides the query string as `type`
+            # (its own handler param name) and defaults to "PeakingEQ" so
+            # existing callers keep working unchanged.
+            ftype = params.get("type", "PeakingEQ")
+            bridge.setEqBand(idx, freq, gain, q, ftype)
             return {"status": "ok"}
 
         if path == "/api/mic/eq/bands" and method == "GET":

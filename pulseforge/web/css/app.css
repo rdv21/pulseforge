@@ -340,6 +340,37 @@ html[data-theme="light"] .strip.mic .sgear{background:#fff}
   background:rgba(0,0,0,.24);border:1px solid var(--line);font-size:11px;color:var(--txd)}
 html[data-theme="light"] .swpill{background:rgba(0,0,0,.03)}
 
+/* ── Mic Settings (Sonar rewrite) — the Simple/Advanced tab panels ──────────
+   `.mset` is the new tab-panel body (replaces the old inline flex wrapper).
+   `.mset-block` reuses `.block`'s look (bg/border/radius/gap); it only adds the
+   data-c identity so the JS can address rows by control key. Names are
+   `.mset-*`-prefixed so no base class is restyled elsewhere (flat stylesheet). */
+.mset{display:flex;flex-direction:column;gap:11px}
+.mset .g2{margin-top:0}
+.mset-block{background:rgba(0,0,0,.24);border:1px solid var(--line);border-radius:11px;padding:8px 10px;
+  display:flex;flex-direction:column;gap:6px}
+html[data-theme="light"] .mset-block{background:rgba(0,0,0,.03)}
+.mset-block .bh{display:flex;align-items:center;gap:7px}
+.mset-block input[type="range"]{width:100%}
+.mset-block .rv{text-align:left}
+.mset .g2 > .mset-block{align-self:stretch}
+.mset-eq .bn{color:var(--txd)}
+/* AEC group: a full-width card with a status chip + a labelled text field. */
+.mset-aec{display:flex;flex-direction:column;gap:8px;padding:10px 11px;border:1px solid var(--line);border-radius:12px;
+  background:color-mix(in srgb,var(--ac) 4%,transparent)}
+html[data-theme="light"] .mset-aec{background:color-mix(in srgb,var(--ac) 6%,transparent)}
+.mset-aec .mset-block{background:transparent;border:0;padding:0;flex-direction:row;align-items:center;justify-content:space-between}
+.mset-ax{font-size:10px;color:var(--txf);font-variant-numeric:tabular-nums;max-width:60%;text-align:right;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.mset-field{display:flex;flex-direction:column;gap:5px}
+.mset-lbl{font-size:10px;color:var(--txd);display:flex;flex-direction:column;gap:2px}
+.mset-hint{font-size:9px;color:var(--txf);font-weight:400}
+.mset-input{background:rgba(0,0,0,.34);border:1px solid var(--line);border-radius:9px;color:var(--tx);
+  font:inherit;font-size:11px;padding:7px 10px;width:100%;min-width:0}
+.mset-input:focus{outline:none;border-color:color-mix(in srgb,var(--ac) 55%,transparent)}
+html[data-theme="light"] .mset-input{background:#fff}
+.mset-keyh{align-self:stretch}
+.mset-keyh .rv{font-size:9px;color:var(--txf);min-width:0;text-align:right}
+
 /* ── switch ── */
 .sw{width:36px;height:20px;border-radius:999px;background:rgba(140,150,170,.3);position:relative;flex:0 0 auto;
   transition:.2s;border:1px solid var(--line);cursor:pointer}
