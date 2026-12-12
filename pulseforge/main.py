@@ -1627,6 +1627,7 @@ class PulseForgeBridge(QObject):
                 "available": self._mic_chain._deepvqe.available,
                 "enabled": mic.get("deepvqe", {}).get("enabled", True),
                 "strength": int(round(mic.get("deepvqe", {}).get("strength", 0.9) * 100)),
+                "tail_preserve": mic.get("deepvqe", {}).get("tail_preserve", 0.5),
             },
             "hpf": {
                 "enabled": mic.get("hpf", {}).get("enabled", True),
