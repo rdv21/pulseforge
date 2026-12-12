@@ -280,6 +280,15 @@ class StubBridge:
             return {"status": "error", "error": str(exc)}
 
     # ── non-mic surface the boot reads (permissive) ──────────────────────
+    def getOutputDevices(self):
+        # Sample sinks so the AEC monitor dropdown has real entries in the demo.
+        return [
+            {"name": "Scarlett 2i2", "id": 42,
+             "internal": "alsa_output.usb-Focusrite_Scarlett_2i2.analog-stereo", "is_default": True},
+            {"name": "Insta360 Link", "id": 43,
+             "internal": "alsa_output.usb-Insta360_Link.analog-stereo", "is_default": False},
+        ]
+
     def getChannelGroups(self):
         return list(self._groups)
 
