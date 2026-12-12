@@ -65,6 +65,12 @@ class AecProcessor:
         # Circular reference history (newest sample last) — kept as a plain
         # linear buffer that we roll forward each processed chunk.
         self._ref_hist = np.zeros(self._taps, dtype=np.float64)
+        # Reused regressor matrix (BLOCK x taps). Building it once per block and
+        # reusing it for BOTH the echo estimate and the NLMS update avoids
+        # allocating a fresh ~7.9 MB matrix twice per 10 ms block on the audio
+        # thread (which was ~78 MB/s of churn). Sized for the chain block; a
+        # larger n falls back to a one-off allocation.
+        self._X_buf = np.empty((BLOCK, self._taps), dtype=np.float64)
         # Ring buffer filled by the capture thread (float32 samples).
         self._ring = np.zeros(self._sr, dtype=np.float32)   # 1 s of reference
         self._ring_write = 0
@@ -261,9 +267,10 @@ class AecProcessor:
         x = self._ref_hist.copy()   # taps-order: oldest → newest
         d = block.astype(np.float64)
 
-        # Echo estimate for this block, then an NLMS update guarded against
-        # double-talk (adapt only when the reference explains the mic level).
-        y = self._filter_block(x, n)
+        # Build the regressor ONCE and reuse it for both the echo estimate and
+        # the NLMS update (see _X_buf note in __init__).
+        X = self._regressor(x, n, out=self._X_buf if n <= BLOCK else None)
+        y = X @ self._w
 
         x_energy = float(np.dot(x[-n:], x[-n:])) + _EPS
         d_energy = float(np.dot(d, d))
@@ -272,7 +279,11 @@ class AecProcessor:
         r_d = np.sqrt(d_energy) + 1e-9
         r_x = np.sqrt(x_energy) + 1e-9
         if r_d <= 4.0 * r_x:  # echo-dominated enough to adapt
-            self._nlms_update(x, d, n, y)
+            e = d - y
+            norm = float(np.sum(X * X)) + _EPS
+            self._w += (self._mu / norm) * (X.T @ e)
+            if not np.all(np.isfinite(self._w)):
+                self._w[:] = 0.0
 
         err = d - y
         out = err.astype(np.float32)
@@ -280,20 +291,26 @@ class AecProcessor:
             out = np.nan_to_num(out, nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32)
         return out
 
-    def _regressor(self, x: np.ndarray, n: int) -> np.ndarray:
+    def _regressor(self, x: np.ndarray, n: int, out: Optional[np.ndarray] = None) -> np.ndarray:
         """Build the (n × taps) regressor matrix for this block.
 
         Row ``k`` is the reversed reference window that predicts mic sample
         ``k`` — i.e. ``[x[base], x[base-1], …, x[base-taps+1]]`` where
         ``base = len(x) - n + k``. Windows that reach before the available
         history are zero-padded on the oldest side (a causal FIR).
+
+        ``out`` (optional, shape ``(>=n, taps)``) is filled in place and its
+        first ``n`` rows returned, so a steady-state caller can reuse one buffer
+        instead of allocating per block.
         """
         m = len(x)
         # Pad the oldest side so every row has exactly `taps` history samples.
         pad = np.zeros(self._taps, dtype=np.float64)
         xx = np.concatenate([pad, x])
         m2 = m + self._taps
-        X = np.empty((n, self._taps), dtype=np.float64)
+        if out is None or out.shape[0] < n or out.shape[1] != self._taps:
+            out = np.empty((n, self._taps), dtype=np.float64)
+        X = out[:n]
         for k in range(n):
             end = m2 - n + k                # index of x[base] in the padded array
             X[k] = xx[end - self._taps + 1:end + 1][::-1]
@@ -311,7 +328,7 @@ class AecProcessor:
         norm = float(np.sum(X * X)) + _EPS
         self._w += (self._mu / norm) * (X.T @ e)
         if not np.all(np.isfinite(self._w)):
-            self._w = np.zeros_like(self._w)
+            self._w[:] = 0.0
 
     def destroy(self):
         """Stop the reference capture (mirrors DeepVQE.destroy)."""

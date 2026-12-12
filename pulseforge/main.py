@@ -1587,23 +1587,35 @@ class PulseForgeBridge(QObject):
 
     @Slot(result='QVariant')
     def getMicSettings(self):
-        """Return all mic settings for QML initialization."""
+        """Return all mic settings for UI initialization.
+
+        UNITS CONTRACT (must match the web client's hydration — see
+        `web/js/editors/mic-settings.js` `wireFromSettings`/`wireToRouteUnit`):
+          * `deepvqe.strength` and `ambient_nr.level` are sent **0..100**
+            (the client applies SCALE_IN 0.01 to bring them back to route unit).
+          * `gain`, `impact_nr.aggressiveness` and `vol_stab.level` are sent in
+            **route units (0..1)**; the client's tolerant branch accepts either.
+          * gate / hpf / compressor / limiter values are in **route units**
+            (dB / ms / Hz) — never scaled.
+        """
         mic = self._config.get("mic", {})
+        g = mic.get("gate", {})
         result = {
             "gate": {
-                "enabled": mic.get("gate", {}).get("enabled", True),
-                "threshold": mic.get("gate", {}).get("threshold", -35.0),
-                "attack": mic.get("gate", {}).get("attack", 25.0),
-                "hold": mic.get("gate", {}).get("hold", 300.0),
-                "release": mic.get("gate", {}).get("release", 200.0),
-                "range": mic.get("gate", {}).get("range", -25.0),
-                "auto_threshold": mic.get("gate", {}).get("auto_threshold", False),
-                "offset": mic.get("gate", {}).get("offset", 12.0),
+                "enabled": g.get("enabled", True),
+                "threshold": g.get("threshold", -50.0),
+                "attack": g.get("attack", 25.0),
+                "hold": g.get("hold", 300.0),
+                "release": g.get("release", 200.0),
+                "range": g.get("range", -25.0),
+                "auto_threshold": g.get("auto_threshold", False),
+                "offset": g.get("offset", 3.0),
+                "hysteresis": g.get("hysteresis", 3.0),
             },
             "deepvqe": {
                 "available": self._mic_chain._deepvqe.available,
-                "enabled": mic.get("deepvqe", {}).get("enabled", False),
-                "strength": int(mic.get("deepvqe", {}).get("strength", 0.7) * 100),
+                "enabled": mic.get("deepvqe", {}).get("enabled", True),
+                "strength": int(round(mic.get("deepvqe", {}).get("strength", 0.9) * 100)),
             },
             "hpf": {
                 "enabled": mic.get("hpf", {}).get("enabled", True),
@@ -1611,10 +1623,23 @@ class PulseForgeBridge(QObject):
             },
             "ambient_nr": {
                 "enabled": mic.get("ambient_nr", {}).get("enabled", True),
-                "level": int(mic.get("ambient_nr", {}).get("level", 0.4) * 100),
+                "level": int(round(mic.get("ambient_nr", {}).get("level", 0.4) * 100)),
             },
+            "impact_nr": {
+                "enabled": mic.get("impact_nr", {}).get("enabled", False),
+                "aggressiveness": mic.get("impact_nr", {}).get("aggressiveness", 0.0),
+            },
+            "vol_stab": {
+                "enabled": mic.get("vol_stab", {}).get("enabled", False),
+                "level": mic.get("vol_stab", {}).get("level", 0.0),
+            },
+            "aec": {
+                "enabled": mic.get("aec", {}).get("enabled", False),
+                "reference": mic.get("aec", {}).get("reference", ""),
+            },
+            "gain": mic.get("gain", 1.0),
             "mbcomp": {
-                "enabled": mic.get("mbcomp", {}).get("enabled", True),
+                "enabled": mic.get("mbcomp", {}).get("enabled", False),
             },
             "limiter": {
                 "enabled": mic.get("limiter", {}).get("enabled", True),
@@ -1625,6 +1650,8 @@ class PulseForgeBridge(QObject):
                 "threshold": mic.get("compressor", {}).get("threshold", -20.0),
                 "ratio": mic.get("compressor", {}).get("amount", 3.0),
                 "makeup": mic.get("compressor", {}).get("makeup", 0.0),
+                "attack": mic.get("compressor", {}).get("attack", 3.0),
+                "release": mic.get("compressor", {}).get("release", 250.0),
             },
             "eq": {
                 "enabled": mic.get("eq", {}).get("enabled", True),
@@ -1632,7 +1659,6 @@ class PulseForgeBridge(QObject):
             "monitor": mic.get("monitor", False),
             "stream_enabled": mic.get("stream_enabled", False),
         }
-        print(f"  getMicSettings: {result}", flush=True)
         return result
 
     @Slot(result='QVariant')

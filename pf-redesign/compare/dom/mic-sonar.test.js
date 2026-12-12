@@ -444,6 +444,45 @@ function main() {
   ok(params(lastCall().url).value === "4", "change writes the clamped value", lastCall().url || "no call");
   ok(editorWrote <= 1, "editor defers to the sibling when present (clean single-fire)", "editorWrote=" + editorWrote);
 
+  /* ══════ (b2) W3 HARDENING — the REAL document binding path ═══════════
+     The rows live in `.mset-block` (NOT `.block`) inside `#popMic`. The old
+     suite only ever called `E.postRange(...)` directly, so it never noticed
+     that a REAL `change`/`click` on a `.mset-block` row fired the route in
+     NEITHER module (panels/mic.js keys off `.block` and defers `#popMic`; the
+     editor used to defer `#popMic` straight back). Drive the document
+     listeners the app actually binds and assert the wire call fires — once. */
+  fetchCalls.length = 0;
+  change(slider("gate.hysteresis"));               /* real document change */
+  ok(fetchCalls.length === 1 && fetchCalls[0].url.split("?")[0] === "/api/mic/gate/hysteresis",
+     ".mset-block range commits on the document change listener", "n=" + fetchCalls.length + " " + (fetchCalls[0] || {}).url);
+  ok(params(fetchCalls[0].url).value === "4", ".mset-block change writes the WIRE value");
+
+  fetchCalls.length = 0;
+  const ambSw = toggle("ambient_nr.level");
+  /* the node harness discards element TEXT when parsing HTML, so paint the
+     block's `.bn` label the way the browser has it, then drive a REAL click. */
+  block("ambient_nr.level").querySelector(".bn").textContent = "\uD83C\uDF2B Ambient NR";
+  ambSw.classList.toggle("on", true);
+  click(ambSw);                                     /* real document click */
+  ok(fetchCalls.length === 1 && fetchCalls[0].url.split("?")[0] === "/api/mic/ambient_nr/enabled",
+     ".mset-block stage toggle commits on the document click listener", "n=" + fetchCalls.length + " " + (fetchCalls[0] || {}).url);
+
+  /* the two stages the old route table dropped must resolve a route */
+  ok(!!E.routeFor("\u26A1 Impact NR") && E.routeFor("\u26A1 Impact NR").path === "/api/mic/impact_nr/enabled",
+     "editor routeFor maps Impact NR -> /api/mic/impact_nr/enabled");
+  ok(!!E.routeFor("\uD83D\uDCC8 Volume Stabilizer") && E.routeFor("\uD83D\uDCC8 Volume Stabilizer").path === "/api/mic/vol_stab/enabled",
+     "editor routeFor maps Volume Stabilizer -> /api/mic/vol_stab/enabled");
+
+  /* exactly one POST for a real change (both modules bind document change) */
+  fetchCalls.length = 0;
+  change(slider("vol_stab.level"));
+  eq(fetchCalls.length, 1, "a real .mset-block change never double-POSTs");
+
+  /* hydration is QUIET: applySettings alone makes no request */
+  fetchCalls.length = 0;
+  E.applySettings({ gain: 0.42, gate: { threshold: -20 }, deepvqe: { strength: 55 } });
+  eq(fetchCalls.length, 0, "applySettings is zero-I/O (no toast path on an absent backend)");
+
   // ══════ (c) HYDRATE — a non-default settings payload paints controls ═══
   const payload = {
     gain: 0.5,

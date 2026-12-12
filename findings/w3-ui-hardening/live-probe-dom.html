@@ -1,0 +1,102 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"></head>
+<body><iframe id="f" src="index.html" style="width:1500px;height:1100px;border:0"></iframe><pre id="out">{
+ "calls": [],
+ "drive": [
+  "gain: 1POST /api/mic/gain?value=0.42",
+  "gate.hysteresis: 1POST /api/mic/gate/hysteresis?value=16.8",
+  "gate.offset: 1POST /api/mic/gate/offset?value=20",
+  "gate.threshold: 1POST /api/mic/gate/threshold?value=-39",
+  "impact_nr.aggressiveness: 1POST /api/mic/impact_nr/aggressiveness?value=0.42",
+  "vol_stab.level: 1POST /api/mic/vol_stab/level?value=0.42",
+  "deepvqe.strength: 1POST /api/mic/deepvqe/strength?strength=0.42",
+  "ambient_nr.level: 1POST /api/mic/ambient_nr/level?level=0.42",
+  "hpf.freq: 1POST /api/mic/hpf/freq?value=103.16",
+  "comp.threshold: 1POST /api/mic/comp/threshold?value=-18",
+  "comp.makeup: 1POST /api/mic/comp/makeup?value=8.16",
+  "comp.ratio: 1POST /api/mic/comp/ratio?value=22",
+  "limiter.ceiling: 1POST /api/mic/limiter/ceiling?value=0",
+  "gate.range: 1POST /api/mic/gate/range?value=-29",
+  "gate.attack: 1POST /api/mic/gate/attack?value=89",
+  "gate.hold: 1POST /api/mic/gate/hold?value=786"
+ ],
+ "toggle": [
+  "ambient_nr.level: 1POST /api/mic/ambient_nr/enabled?enabled=true",
+  "impact_nr.aggressiveness: 1POST /api/mic/impact_nr/enabled?enabled=true",
+  "vol_stab.level: 1POST /api/mic/vol_stab/enabled?enabled=true",
+  "gate.offset: 1POST /api/mic/gate/auto_threshold?auto=true",
+  "aec.enabled: 1POST /api/mic/aec/enabled?enabled=true",
+  "eq.enabled: 1POST /api/mic/eq/enabled?enabled=true"
+ ],
+ "aecRef": "/api/mic/aec/reference?reference=sink.monitor",
+ "livePaint": {
+  "chip": "+4 dB",
+  "fetches": 0
+ },
+ "quiet": 0,
+ "hydrate": {
+  "gain": "50",
+  "hyst": "13",
+  "hystChip": "+5 dB",
+  "thr": "60",
+  "thrChip": "−30 dB",
+  "volStab": "55",
+  "volStabOn": "55",
+  "impact": "45",
+  "hpf": "51",
+  "ambient": "66",
+  "denoise": "78",
+  "limiterOn": false,
+  "gateAutoOn": true,
+  "aecOn": true,
+  "aecRef": "alsa_output.x.monitor",
+  "aecStatus": "reference: alsa_output.x.monitor"
+ },
+ "dup": []
+}</pre>
+<script>
+var OUT={};window.addEventListener('load',function(){
+ var fr=document.getElementById('f'),w=fr.contentWindow,d=fr.contentDocument;
+ var of=w.fetch;OUT.calls=[];w.fetch=function(u,o){OUT.calls.push({url:String(u),method:(o&&o.method)||'GET'});return of.apply(this,arguments);};
+ setTimeout(function(){
+  function qa(s){return Array.prototype.slice.call(d.querySelectorAll(s));}
+  function blk(k){return qa('[data-c]').filter(function(n){return n.dataset.c===k})[0];}
+  function pr(u){var p={},q=u.indexOf('?')>=0?u.slice(u.indexOf('?')+1):'';q.split('&').forEach(function(kv){if(!kv)return;var i=kv.indexOf('=');p[decodeURIComponent(kv.slice(0,i))]=decodeURIComponent(kv.slice(i+1));});return p;}
+  d.getElementById('popMic').classList.add('show');
+  var E=w.PF.editors['mic-settings'];
+  // DRIVE real document change on every new slider
+  var keys=['gain','gate.hysteresis','gate.offset','gate.threshold','impact_nr.aggressiveness','vol_stab.level','deepvqe.strength','ambient_nr.level','hpf.freq','comp.threshold','comp.makeup','comp.ratio','limiter.ceiling','gate.range','gate.attack','gate.hold'];
+  OUT.drive=[];
+  keys.forEach(function(k){var sl=blk(k)&&blk(k).querySelector('input[type=range]');if(!sl){OUT.drive.push(k+':NO_SLIDER');return;}OUT.calls.length=0;sl.value='42';
+    sl.dispatchEvent(new w.Event('change',{bubbles:true,cancelable:true}));
+    var c=OUT.calls[OUT.calls.length-1];OUT.drive.push(k+': '+(OUT.calls.length===1?'1POST ':'N='+OUT.calls.length+' ')+(c?c.url:'none'));});
+  // DRIVE real click on every new toggle
+  var tks=['ambient_nr.level','impact_nr.aggressiveness','vol_stab.level','gate.offset','aec.enabled','eq.enabled'];
+  OUT.toggle=[];
+  tks.forEach(function(k){var sw=blk(k)&&blk(k).querySelector('.sw');if(!sw){OUT.toggle.push(k+':NO_SW');return;}OUT.calls.length=0;
+    sw.dispatchEvent(new w.MouseEvent('click',{bubbles:true,cancelable:true}));
+    var c=OUT.calls[OUT.calls.length-1];OUT.toggle.push(k+': '+(OUT.calls.length===1?'1POST ':'N='+OUT.calls.length+' ')+(c?c.url:'none'));});
+  // AEC reference
+  OUT.calls.length=0;var r=d.getElementById('aecRef');r.value='sink.monitor';r.dispatchEvent(new w.Event('change',{bubbles:true,cancelable:true}));
+  OUT.aecRef=OUT.calls.length?OUT.calls[OUT.calls.length-1].url:'none';
+  // live paint: input -> chip moves, no fetch
+  var hsl=blk('gate.hysteresis').querySelector('input[type=range]');OUT.calls.length=0;hsl.value='10';hsl.dispatchEvent(new w.Event('input',{bubbles:true,cancelable:true}));
+  OUT.livePaint={chip:blk('gate.hysteresis').querySelector('.rv').textContent,fetches:OUT.calls.length};
+  // hydration from non-default
+  var payload={gain:0.5,gate:{enabled:false,threshold:-30,range:-12,attack:40,hold:150,release:450,offset:6,hysteresis:5,auto_threshold:true},
+   deepvqe:{enabled:false,strength:78},hpf:{enabled:true,freq:120},ambient_nr:{enabled:false,level:66},
+   impact_nr:{enabled:true,aggressiveness:45},vol_stab:{enabled:true,level:55},mbcomp:{enabled:true},
+   limiter:{enabled:false,ceiling:-6},compressor:{enabled:false,threshold:-32,ratio:5,makeup:4},eq:{enabled:false},aec:{enabled:true,reference:'alsa_output.x.monitor'},monitor:true};
+  OUT.calls.length=0;E.applySettings(payload);OUT.quiet=OUT.calls.length;
+  function val(k){var b=blk(k);if(!b)return null;var s=b.querySelector('input[type=range]');return s?s.value:(b.querySelector('.sw')?(b.querySelector('.sw').classList.contains('on')?'on':'off'):null);}
+  OUT.hydrate={gain:val('gain'),hyst:val('gate.hysteresis'),hystChip:blk('gate.hysteresis').querySelector('.rv').textContent,thr:val('gate.threshold'),thrChip:blk('gate.threshold').querySelector('.rv').textContent,
+   volStab:val('vol_stab.level'),volStabOn:val('vol_stab.level'),impact:val('impact_nr.aggressiveness'),hpf:val('hpf.freq'),ambient:val('ambient_nr.level'),denoise:val('deepvqe.strength'),
+   limiterOn:(function(){var b=blk('limiter.ceiling');return b.querySelector('.sw').classList.contains('on')})(),
+   gateAutoOn:(function(){var b=blk('gate.offset');return b.querySelector('.sw').classList.contains('on')})(),
+   aecOn:(function(){var b=blk('aec.enabled');return b.querySelector('.sw').classList.contains('on')})(),
+   aecRef:d.getElementById('aecRef').value,aecStatus:d.getElementById('aecStatus').textContent};
+  OUT.dup=(function(){var s={},x=[];d.querySelectorAll('[id]').forEach(function(n){s[n.id]=(s[n.id]||0)+1});for(var k in s)if(s[k]>1)x.push(k);return x;})();
+  document.getElementById('out').textContent=JSON.stringify(OUT,null,1);
+ },900);});
+</script>
+</body></html>

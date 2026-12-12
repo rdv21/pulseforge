@@ -1,0 +1,54 @@
+{
+ "calls": [],
+ "drive": [
+  "gain: 1POST /api/mic/gain?value=0.42",
+  "gate.hysteresis: 1POST /api/mic/gate/hysteresis?value=16.8",
+  "gate.offset: 1POST /api/mic/gate/offset?value=20",
+  "gate.threshold: 1POST /api/mic/gate/threshold?value=-39",
+  "impact_nr.aggressiveness: 1POST /api/mic/impact_nr/aggressiveness?value=0.42",
+  "vol_stab.level: 1POST /api/mic/vol_stab/level?value=0.42",
+  "deepvqe.strength: 1POST /api/mic/deepvqe/strength?strength=0.42",
+  "ambient_nr.level: 1POST /api/mic/ambient_nr/level?level=0.42",
+  "hpf.freq: 1POST /api/mic/hpf/freq?value=103.16",
+  "comp.threshold: 1POST /api/mic/comp/threshold?value=-18",
+  "comp.makeup: 1POST /api/mic/comp/makeup?value=8.16",
+  "comp.ratio: 1POST /api/mic/comp/ratio?value=22",
+  "limiter.ceiling: 1POST /api/mic/limiter/ceiling?value=0",
+  "gate.range: 1POST /api/mic/gate/range?value=-29",
+  "gate.attack: 1POST /api/mic/gate/attack?value=89",
+  "gate.hold: 1POST /api/mic/gate/hold?value=786"
+ ],
+ "toggle": [
+  "ambient_nr.level: 1POST /api/mic/ambient_nr/enabled?enabled=true",
+  "impact_nr.aggressiveness: 1POST /api/mic/impact_nr/enabled?enabled=true",
+  "vol_stab.level: 1POST /api/mic/vol_stab/enabled?enabled=true",
+  "gate.offset: 1POST /api/mic/gate/auto_threshold?auto=true",
+  "aec.enabled: 1POST /api/mic/aec/enabled?enabled=true",
+  "eq.enabled: 1POST /api/mic/eq/enabled?enabled=true"
+ ],
+ "aecRef": "/api/mic/aec/reference?reference=sink.monitor",
+ "livePaint": {
+  "chip": "+4 dB",
+  "fetches": 0
+ },
+ "quiet": 0,
+ "hydrate": {
+  "gain": "50",
+  "hyst": "13",
+  "hystChip": "+5 dB",
+  "thr": "60",
+  "thrChip": "\u221230 dB",
+  "volStab": "55",
+  "volStabOn": "55",
+  "impact": "45",
+  "hpf": "51",
+  "ambient": "66",
+  "denoise": "78",
+  "limiterOn": false,
+  "gateAutoOn": true,
+  "aecOn": true,
+  "aecRef": "alsa_output.x.monitor",
+  "aecStatus": "reference: alsa_output.x.monitor"
+ },
+ "dup": []
+}

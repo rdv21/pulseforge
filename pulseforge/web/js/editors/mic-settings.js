@@ -271,10 +271,6 @@
     if (e && e.stopPropagation) e.stopPropagation();
     if (e && e.preventDefault) e.preventDefault();
   }
-  function panelOwns() {
-    var p = window.PF && window.PF.panels;
-    return !!(p && p.mic && typeof p.mic.postRange === "function");
-  }
 
   /* ── tolerant transport (mirror of panels/mic.js) ──────────────────────── */
   function fire(path, params, label, method) {
@@ -322,6 +318,11 @@
   function routeFor(label) {
     var s = String(label == null ? "" : label);
     if (s.indexOf("Ambient NR") >= 0) return { path: "/api/mic/ambient_nr/enabled" };
+    /* FIX (W3 hardening): Impact NR + Volume Stabilizer were absent from this
+       table, so their `#popMic` toggles could never resolve a route (silent
+       no-op even after the deferral fix). CAMPAIGN §4 defines both routes. */
+    if (s.indexOf("Impact NR") >= 0) return { path: "/api/mic/impact_nr/enabled" };
+    if (s.indexOf("Volume Stabilizer") >= 0) return { path: "/api/mic/vol_stab/enabled" };
     if (s.indexOf("Multiband") >= 0) return { path: "/api/mic/mbcomp/enabled" };
     if (s.indexOf("Gate auto") >= 0) return { path: "/api/mic/gate/auto_threshold", key: "auto_threshold" };
     if (s.indexOf("Noise Gate") >= 0) return { path: "/api/mic/gate/enabled" };
@@ -338,6 +339,12 @@
   }
 
   function switchLabel(sw) {
+    /* FIX (W3 hardening): the Sonar window rows are `.mset-block` addressed by
+       `data-c`; the old `.block`-only lookup returned "" for every one of them,
+       so `routeFor("")` was null and the switch POST never fired. Prefer the
+       `[data-c]` block title (the stable label), exactly like panels/mic.js. */
+    var cblock = sw.closest ? sw.closest("[data-c]") : null;
+    if (cblock) { var cbn = cblock.querySelector(".bn"); if (cbn) return cbn.textContent; }
     var block = sw.closest ? sw.closest(".block") : null;
     if (block) { var bn = block.querySelector(".bn"); return bn ? bn.textContent : ""; }
     var row = sw.closest ? (sw.closest(".swpill") || sw.closest(".row")) : null;
@@ -997,9 +1004,9 @@
     /* the consolidated preset Save is OURS (the sibling ignores it) */
     var save = t.closest("#btnPresetSave");
     if (save) { swallow(e); savePreset(); return; }
-    /* The AEC group + the EQ toggle are OURS (the frozen sibling's switch
-       table has no entry for them — it would leave the click visual-only).
-       They post BEFORE the panelOwns() bail-out so they always fire. */
+    /* The AEC group + the EQ toggle are handled here explicitly (this editor
+       owns `#popMic`); every other stage toggle falls through to the commit
+       below. */
     var asw = t.closest(".sw[data-sw]");
     if (asw && asw.closest) {
       var ac = asw.closest('[data-c="aec.enabled"]');
@@ -1013,7 +1020,14 @@
         return;
       }
     }
-    if (panelOwns()) return;                     /* frozen sibling owns the rest */
+    /* FIX (W3 hardening): the frozen sibling (panels/mic.js) handles the WING
+       and explicitly DEFERS every `#popMic` switch back to this editor
+       (`if (sw.closest("#popMic")) return;`). The old `panelOwns()` bail here
+       therefore created a one-directional deadlock — each module deferred the
+       window's switches to the other, so EVERY `#popMic` stage toggle
+       (Ambient NR, Impact NR, Vol Stab, Gate auto, …) was visual-only with no
+       POST. This editor OWNS `#popMic` (ownsSurface()), so it commits here.
+       No double-POST risk: the sibling never routes a `#popMic` switch. */
     var sw = t.closest(".sw[data-sw]");
     if (!sw) return;
     swallow(e);
@@ -1051,7 +1065,11 @@
       return;
     }
     if (tag !== "input" || t.type !== "range") return;
-    if (panelOwns()) return;
+    /* FIX (W3 hardening): see onClick — the sibling defers `#popMic` ranges
+       back to us, so the old `panelOwns()` bail left every window slider
+       painting its chip on input but NEVER writing on change (a silent no-op).
+       The rows use `.mset-block`, which the sibling's `closest(".block")`
+       never matches, so it could not commit them even if it tried. We own them. */
     var block = t.closest("[data-c]");
     if (!block) return;
     var v = parseFloat(t.value);

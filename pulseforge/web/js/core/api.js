@@ -69,6 +69,18 @@
     /* C.5 — MIC strip: mic is NOT a mixer group; use the dedicated mic routes */
     "/api/mic/volume":             { value: "volume" },
     "/api/mic/stream":             { on: "enabled" },
+    /* SONAR-MIC campaign — new mic routes. Each scalar route reads `value`; the
+       boolean routes read `enabled`; AEC reference reads `reference`. Declared
+       here (single source of truth) so no call site invents a wire key, and a
+       wrong key (which applies the handler default) is structurally prevented. */
+    "/api/mic/gain":                    { value: "value" },
+    "/api/mic/impact_nr/aggressiveness": { value: "value" },
+    "/api/mic/vol_stab/level":          { value: "value" },
+    "/api/mic/gate/hysteresis":         { value: "value" },
+    "/api/mic/impact_nr/enabled":       { on: "enabled" },
+    "/api/mic/vol_stab/enabled":        { on: "enabled" },
+    "/api/mic/aec/enabled":             { on: "enabled" },
+    "/api/mic/aec/reference":           { reference: "reference" },
     /* CLIP-EDITOR-SPEC §3.2 — clip/session routes. Keys are the handler's EXACT
        names (E2); declared here so no call site ever invents a wire key. */
     "/api/clip/sessions":          { limit: "limit" },
