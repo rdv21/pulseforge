@@ -79,17 +79,17 @@ DEFAULT_CONFIG = {
         # Gate: threshold −60…−10 dB (default −60 per Sonar); `offset` is the
         # auto-mode margin above the tracked noise floor (Sonar value 3.0, was
         # 12.0); `hysteresis` is the close-below-open margin in dB (D-7).
-        "gate":      {"threshold": -50.0, "enabled": True, "attack": 25.0, "hold": 300.0, "release": 200.0, "range": -25.0, "auto_threshold": False, "offset": 3.0, "hysteresis": 3.0},
+        "gate":      {"threshold": -45.0, "enabled": True, "attack": 25.0, "hold": 300.0, "release": 200.0, "range": -25.0, "auto_threshold": True, "offset": 3.0, "hysteresis": 3.0},
         "eq":        {"enabled": True, "bands": []},  # populated from preset (up to 10 bands w/ type)
         "deepvqe":   {"enabled": True, "strength": 0.9},  # AI denoiser (ONNX); ON by default (D-2)
         "aec":       {"enabled": False, "reference": ""},  # NEW: opt-in echo canceller, "" = no reference
         "hpf":       {"enabled": True, "freq": 90.0},  # high-pass (rumble/plosives)
-        "ambient_nr": {"enabled": True, "level": 0.4},  # adaptive spectral NR (auto-bypassed when DeepVQE on)
+        "ambient_nr": {"enabled": True, "level": 0.35},  # adaptive spectral NR (auto-bypassed when DeepVQE on)
         "impact_nr": {"enabled": False, "aggressiveness": 0.0},  # NEW: transient/impulse suppressor (0..1)
-        "vol_stab":  {"enabled": False, "level": 0.0},  # NEW: volume stabilizer (0..1); default mic dynamics (D-3)
+        "vol_stab":  {"enabled": True, "level": 0.35},  # NEW: volume stabilizer (0..1); default mic dynamics (D-3)
         "mbcomp":    {"enabled": False},  # multiband compressor — OFF on mic by default (D-3; Sonar render territory)
         "limiter":   {"enabled": True, "ceiling": -1.0},  # output limiter (kept as safety, D-4)
-        "compressor": {"threshold": -20.0, "amount": 3.0, "enabled": True, "attack": 3.0, "release": 250.0, "makeup": 0.0},
+        "compressor": {"threshold": -24.0, "amount": 2.5, "enabled": True, "attack": 5.0, "release": 180.0, "makeup": 2.0},
     },
     "stream": {
         "volume": 1.0,

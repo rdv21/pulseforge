@@ -1,0 +1,46 @@
+<!DOCTYPE html><html><head><meta charset="utf-8"><style>html,body{margin:0;background:#111}iframe{width:1400px;height:1000px;border:0}pre{position:fixed;top:0;left:0;right:0;font:12px monospace;color:#0f0;background:#000;padding:8px;z-index:9;white-space:pre-wrap}</style></head>
+<body><iframe id="f" src="../../pulseforge/web/index.html"></iframe><pre id="out">…</pre>
+<script>
+window.addEventListener('load', function(){
+  var fr=document.getElementById('f'), d=fr.contentDocument, w=fr.contentWindow;
+  setTimeout(function(){
+    var pop=d.getElementById('popMic'); if(pop){pop.classList.add('show');pop.style.top='4px';pop.style.right='40px';pop.style.left='auto';}
+    try{ w.PF.editors['mic-settings'].setTab('simple'); }catch(e){}
+    try{
+      var inst = w.PF.editors['mic-settings'].mountEq();
+      inst.setBands([
+        {freq:60,gain:2,q:0.7,type:'PeakingEQ'},{freq:100,gain:-3,q:1,type:'PeakingEQ'},
+        {freq:200,gain:1,q:1,type:'PeakingEQ'},{freq:500,gain:0,q:0.7,type:'PeakingEQ'},
+        {freq:1000,gain:4,q:1.2,type:'PeakingEQ'},{freq:1500,gain:2,q:1,type:'PeakingEQ'},
+        {freq:3000,gain:-2,q:1,type:'HighShelf'},{freq:6000,gain:3,q:0.7,type:'PeakingEQ'},
+        {freq:10000,gain:-4,q:1,type:'PeakingEQ'},{freq:16000,gain:5,q:0.7,type:'HighShelf'}
+      ]);
+    }catch(e){}
+    var R=function(el){var r=el.getBoundingClientRect();return {l:+r.left.toFixed(1),t:+r.top.toFixed(1),w:+r.width.toFixed(1),h:+r.height.toFixed(1)};};
+    var svg=d.querySelector('#micEqA .eq');
+    var curve=d.querySelector('#micEqA .eqline');
+    var cb=curve.getBBox();
+    var sr=svg.getBoundingClientRect();
+    var sx=sr.width/400, sy=sr.height/150;
+    // curve bbox in rendered px relative to svg
+    var OUT={};
+    OUT.svgBox=R(svg);
+    OUT.svgWUnit=sx; OUT.svgHUnit=sy;
+    OUT.curveUserBox={x:+cb.x.toFixed(1),y:+cb.y.toFixed(1),w:+cb.width.toFixed(1),h:+cb.height.toFixed(1)};
+    OUT.curvePxBox={l:+(cb.x*sx).toFixed(1),t:+(cb.y*sy).toFixed(1),w:+(cb.width*sx).toFixed(1),h:+(cb.height*sy).toFixed(1)};
+    // dead space: svg height - curve bottom - top pad
+    OUT.plotH_px=sr.height;
+    OUT.deadAbove_px=+((cb.y-0)*sy).toFixed(1);   // from plot top (y=0) to curve top
+    OUT.deadBelow_px=+((150-(cb.y+cb.height))*sy).toFixed(1);
+    // where is 0dB line? grid line zero
+    var zero=d.querySelector('#micEqA .eqg.zero');
+    OUT.zeroY=+(parseFloat(zero.getAttribute('y1'))).toFixed(1);
+    OUT.zeroY_px=+(parseFloat(zero.getAttribute('y1'))*sy).toFixed(1);
+    OUT.midY_px=+(sr.height/2).toFixed(1);
+    // per-zone centers as fraction
+    var z=d.querySelectorAll('#micEqA .eqzone'); OUT.zones=[];
+    for(var i=0;i<z.length;i++){var xx=parseFloat(z.getAttribute('x')),ww=parseFloat(z.getAttribute('width'));OUT.zones.push({s:+(xx/400).toFixed(3),e:+((xx+ww)/400).toFixed(3),w:+(ww/400).toFixed(3)});}
+    document.getElementById('out').textContent=JSON.stringify(OUT,null,2);
+  }, 800);
+});
+</script></body></html>

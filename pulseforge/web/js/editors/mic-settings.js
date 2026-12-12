@@ -522,23 +522,31 @@
 
   /* ── AEC group (advanced / optional) ─────────────────────────────────────
      `enabled` + `reference` are independent routes (CAMPAIGN §4). The status
-     chip is read-only text from GET /api/mic/aec/status + the settings block;
-     the reference text field commits on blur/Enter (see onAecChange). */
-  function aecRefInput() { return document.getElementById("aecRef"); }
+     chip is read-only text from GET /api/mic/aec/status + the settings block.
+     UI-FIX-2: the reference is now picked from a DROPDOWN of PipeWire sink
+     monitors (built on the app's custom in-page .ddmenu — NEVER a native
+     <select>, whose popup cannot open in the live host, §1.9). The list is read
+     LAZILY from GET /api/devices/output on OPEN only (no auto-I/O at rest). */
+  function aecRefBtn() { return document.getElementById("aecRefBtn"); }
+  function aecRefValue() { return document.getElementById("aecRefValue"); }
   function postAecEnabled(on) {
     return post("/api/mic/aec/enabled", { enabled: !!on }, "AEC " + (on ? "enabled" : "disabled"));
   }
   function postAecRef(ref) {
     return post("/api/mic/aec/reference", { reference: ref }, "Echo reference");
   }
+  /* Paint the picker's current value (monitor name, or "None"). No I/O. */
+  function paintAecRef(ref) {
+    state.aecRef = (typeof ref === "string") ? ref : "";
+    var v = aecRefValue();
+    if (v) v.textContent = state.aecRef ? state.aecRef : "None";
+    var b = aecRefBtn();
+    if (b) b.setAttribute("aria-label", "Echo reference source: " + (state.aecRef || "None"));
+  }
   /* Paint the AEC chip + reference field from a settings object. */
   function applyAec(d) {
     var aec = (d && d.aec) || {};
-    var inp = aecRefInput();
-    if (inp && !inp.__pfEditing && typeof aec.reference === "string") {
-      state.aecRef = aec.reference;
-      inp.value = aec.reference;
-    }
+    if (typeof aec.reference === "string") paintAecRef(aec.reference);
     var st = document.getElementById("aecStatus");
     if (st) {
       st.textContent = aec.enabled
@@ -557,6 +565,127 @@
   }
   function refreshAec() {
     return quietGet("/api/mic/aec/status", applyAecStatus);
+  }
+  /* ── AEC reference dropdown (UI-FIX-2) ─────────────────────────────────
+     A custom in-page menu (`.ddmenu`, the shell/devices.js pattern) listing the
+     MONITOR source of every output device (the AEC reference is the monitor of
+     the sink you play through) plus a "None" entry (reference=""). Built only
+     on open; the list is fetched LAZILY on that same open gesture — never at
+     rest (the resting view / pixel gate stays zero-I/O). */
+  var aecMenu = null;
+  function closeAecMenu() {
+    if (aecMenu && aecMenu.parentNode) aecMenu.parentNode.removeChild(aecMenu);
+    aecMenu = null;
+    var b = aecRefBtn();
+    if (b) b.setAttribute("aria-expanded", "false");
+  }
+  function placeAecMenu(m, anchor) {
+    var r = (anchor && anchor.getBoundingClientRect) ? anchor.getBoundingClientRect() : null;
+    if (!r || !m.style) return;
+    var w = Math.max(232, Math.round(r.width || 232));
+    var left = Math.max(6, Math.min(r.left || 6, (window.innerWidth || 1200) - w - 6));
+    m.style.width = w + "px";
+    m.style.left = left + "px";
+    var top = (r.bottom || 0) + 4;
+    if (top + 300 > (window.innerHeight || 800)) top = Math.max(6, (r.top || 0) - 304);
+    m.style.top = top + "px";
+  }
+  /* One menu row. `cur` marks the painted selection. */
+  function aecItem(m, value, label, cur, onPick) {
+    var it = mk("div");
+    it.className = "dditem" + (value === cur ? " on" : "");
+    it.setAttribute("role", "option");
+    it.setAttribute("aria-selected", value === cur ? "true" : "false");
+    var v = mk("span"); v.className = "ddv"; v.textContent = label;
+    it.appendChild(v);
+    if (value === cur) { var ck = mk("span"); ck.className = "dck"; ck.textContent = "\u2713"; it.appendChild(ck); }
+    it.addEventListener("click", function (e) {
+      if (e.stopPropagation) e.stopPropagation();
+      if (e.preventDefault) e.preventDefault();
+      closeAecMenu();
+      onPick(value);
+    });
+    m.appendChild(it);
+    return it;
+  }
+  /* Build the menu from an /api/devices/output payload: "None" first, then one
+     monitor row per SINK (monitor sources carry the INPUT {internal}.monitor). */
+  function buildAecMenu(anchor, devices, cur) {
+    closeAecMenu();                              /* drop the Loading stub, if any */
+    var m = mk("div");
+    m.className = "ddmenu";
+    m.setAttribute("role", "listbox");
+    m.setAttribute("aria-label", "Echo reference source");
+    aecItem(m, "", "None", cur, onAecPick);
+    var seen = {};
+    for (var i = 0; i < devices.length; i++) {
+      var d = devices[i] || {};
+      var base = d.internal || "";
+      if (!base) continue;
+      var mon = base + ".monitor";
+      if (seen[mon]) continue;
+      seen[mon] = true;
+      aecItem(m, mon, mon, cur, onAecPick);
+    }
+    if (devices.length === 0) {
+      var none = mk("div"); none.className = "dditem empty"; none.textContent = "No output devices";
+      m.appendChild(none);
+    }
+    document.body.appendChild(m);
+    aecMenu = m;
+    placeAecMenu(m, anchor);
+    return m;
+  }
+  /* Selecting a reference: POST it, then paint the value (the settings echo
+     also repaints it, but painting first keeps the UI instant). */
+  function onAecPick(ref) {
+    if (state.aecRef === ref) return null;
+    paintAecRef(ref);
+    return postAecRef(ref);
+  }
+  /* Open the picker: lazy GET the output devices, then build the menu. A
+     "Loading…" stub shows immediately so the click has feedback. */
+  function openAecMenu(anchor) {
+    if (!anchor) return null;
+    closeAecMenu();
+    var loading = mk("div");
+    loading.className = "ddmenu";
+    var li = mk("div"); li.className = "dditem empty"; li.textContent = "Loading\u2026";
+    loading.appendChild(li);
+    document.body.appendChild(loading);
+    aecMenu = loading;
+    placeAecMenu(loading, anchor);
+    anchor.setAttribute("aria-expanded", "true");
+    var a = api();
+    if (!a || typeof a.get !== "function") { err("Output devices unavailable"); closeAecMenu(); return null; }
+    var r;
+    try { r = a.get("/api/devices/output", null, { quiet: true }); } catch (e) { err("Output devices failed"); closeAecMenu(); return null; }
+    if (!r || typeof r.then !== "function") { closeAecMenu(); return null; }
+    r.then(function (res) {
+      if (!res || !res.ok) { err("Output devices failed (" + ((res && res.status) || "network") + ")"); closeAecMenu(); return; }
+      var mm = models();
+      var devices = (typeof mm.devices === "function") ? mm.devices(res.data || {}) : [];
+      if (!aecMenu) return;                       /* closed while loading */
+      buildAecMenu(anchor, devices, state.aecRef || "");
+    }, function () { err("Output devices failed"); closeAecMenu(); });
+    return r;
+  }
+  function onAecDown(e) {
+    var t = e.target;
+    if (!t || !t.closest) return;
+    if (!t.closest("#popMic")) return;
+    var btn = t.closest("#aecRefBtn");
+    if (!btn) return;
+    if (e.stopPropagation) e.stopPropagation();
+    if (e.preventDefault) e.preventDefault();
+    if (aecMenu) { closeAecMenu(); return; }
+    openAecMenu(btn);
+  }
+  function onAecDocDown(e) {
+    if (!aecMenu) return;
+    var t = e.target;
+    if (t && t.closest && (t.closest(".ddmenu") || t.closest("#aecRefBtn"))) return;
+    closeAecMenu();
   }
   /* This window owns `#popMic`. Sync it when that surface can be shown: always
      inside a pop-out, and in a plain browser (where the inline overlay is the
@@ -623,7 +752,10 @@
     var inst = null;
     try {
       inst = a.mount(host, {
-        id: "eqA", bands: 10, freqMin: 20, freqMax: 20000,
+        /* UI-FIX-1(b): the axis is 60 Hz..16 kHz (the display's vocal-centred
+           default). The W4 port passed 20..20000, which squandered a third of
+           the width on the empty SUB band and pushed the vocal range off-centre. */
+        id: "eqA", bands: 10, freqMin: 60, freqMax: 16000,
         minDb: -12, maxDb: 12, a11yLabel: "10-band parametric EQ"
       });
     } catch (e) { inst = null; }
@@ -1259,15 +1391,6 @@
     postRange(block, v);
   }
 
-  /* Echo reference: POST on commit (blur / Enter), never per keystroke. */
-  function onAecChange(e) {
-    var t = e.target;
-    if (!t || t.id !== "aecRef") return;
-    var val = String(t.value == null ? "" : t.value).trim();
-    if (state.aecRef === val) return;
-    state.aecRef = val;
-    postAecRef(val);
-  }
 
   function init() {
     installDispatcher();
@@ -1286,22 +1409,17 @@
     }
     document.addEventListener("click", onClick, true);
     document.addEventListener("change", onChange, true);
-    document.addEventListener("change", onAecChange, true);
     /* live label paint while dragging (no POST — the release commits). */
     document.addEventListener("input", onInput, true);
     /* the preset dropdown opens an in-page menu (see openPresetMenu) */
     document.addEventListener("mousedown", onPresetDown, true);
     document.addEventListener("mousedown", onPresetDocDown, false);
     document.addEventListener("mousedown", onEqDocDown, false);
+    /* UI-FIX-2: the AEC reference picker opens an in-page .ddmenu on click;
+       the list is fetched lazily on that same open gesture. */
+    document.addEventListener("mousedown", onAecDown, true);
+    document.addEventListener("mousedown", onAecDocDown, false);
     document.addEventListener("keydown", onPresetKey, true);
-    /* track the AEC field while the user edits so a WS refresh never clobbers
-       an in-progress reference edit. */
-    document.addEventListener("focusin", function (e) {
-      var t = e.target; if (t && t.id === "aecRef") t.__pfEditing = true;
-    }, true);
-    document.addEventListener("focusout", function (e) {
-      var t = e.target; if (t && t.id === "aecRef") t.__pfEditing = false;
-    }, true);
   }
 
   window.PF = window.PF || {};
@@ -1339,6 +1457,10 @@
     applyAecStatus: applyAecStatus,
     postAecEnabled: postAecEnabled,
     postAecRef: postAecRef,
+    openAecMenu: openAecMenu,
+    closeAecMenu: closeAecMenu,
+    paintAecRef: paintAecRef,
+    onAecPick: onAecPick,
     hydrate: hydrate,
     refresh: refresh,
     onInput: onInput,

@@ -249,13 +249,35 @@ class StubBridge:
         self.persist()
 
     def getEqPresets(self):
-        return []
+        # Real preset store (isolated via PULSEFORGE_CONFIG_DIR) so the demo's
+        # preset dropdown lists the user's migrated presets.
+        try:
+            return _config.list_eq_presets()
+        except Exception:
+            return []
 
     def loadEqPreset(self, name):
-        return {"status": "ok"}
+        try:
+            preset = _config.load_eq_preset(name)
+            if preset and "bands" in preset:
+                bands = [{"freq": b.get("freq", 1000.0), "gain": b.get("gain", 0.0),
+                          "q": b.get("q", 1.0), "type": b.get("type", "PeakingEQ")}
+                         for b in preset["bands"][:10]]
+                with self._lock:
+                    self._mic.setdefault("eq", {})["bands"] = bands
+                self.persist()
+            return {"status": "ok", "name": name}
+        except Exception as exc:
+            return {"status": "error", "error": str(exc)}
 
     def saveEqPreset(self, name):
-        return {"status": "ok"}
+        try:
+            with self._lock:
+                bands = copy.deepcopy(self._mic.get("eq", {}).get("bands", []))
+            _config.save_eq_preset(name, bands)
+            return {"status": "ok", "name": name}
+        except Exception as exc:
+            return {"status": "error", "error": str(exc)}
 
     # ── non-mic surface the boot reads (permissive) ──────────────────────
     def getChannelGroups(self):

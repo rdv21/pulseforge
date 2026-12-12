@@ -34,7 +34,7 @@
   "use strict";
 
   var SVGNS = "http://www.w3.org/2000/svg";
-  var VERSION = "A3";
+  var VERSION = "A4";
 
   /* The full RBJ filter-type set the DSP accepts (CAMPAIGN D-6 / §11.1). Order
      matches the reference enum intent; the first is the default. */
@@ -64,8 +64,10 @@
     { low: 8000, high: 12000, label: "AIR", desc: "breathiness" }
   ];
 
-  /* QML grid marks (vertical: Hz, horizontal: dB). */
-  var GRID_FREQS = [60, 100, 200, 500, 1000, 2000, 4000, 8000, 12000];
+  /* QML grid marks (vertical: Hz, horizontal: dB). UI-FIX-1(b): the axis runs
+     60 Hz..16 kHz (AXIS_FMIN/AXIS_FMAX), so the freq grid spans that range too
+     (the old set stopped at 12 kHz, leaving the right fifth unmarked). */
+  var GRID_FREQS = [60, 100, 200, 500, 1000, 2000, 4000, 8000, 16000];
   var GRID_DB = [-12, -6, 0, 6, 12];
 
   /* Backend band set (GET /api/mic/eq/bands) — the resting shape before a read.
@@ -73,7 +75,15 @@
      first read so the display is complete at rest. */
   var EQ_FREQS = [60, 100, 200, 500, 1000, 1500, 3000, 6000, 10000, 16000];
 
-  var WARP = 0.7;          /* QML freqWarp: <1 expands lows/mids, squeezes highs */
+  /* Axis (UI-fixes): the W4 port mounted 20..20000 Hz, which pushed the empty
+     SUB band (20-80 Hz) out to a THIRD of the plot width (32.5%) and left the
+     useful vocal range off-centre. Restore a vocal-centred axis: 60 Hz..16 kHz
+     with WARP 0.75 puts SUB at ~11% (a thin roll-off at the far left), centres
+     the 100 Hz..8 kHz body of the voice, and still covers every editor band
+     centre (60 Hz..16 kHz) exactly at x=0 / x=W. See UI-FIX-1. */
+  var WARP = 0.75;         /* QML freqWarp family: <1 expands lows/mids, squeezes highs */
+  var AXIS_FMIN = 60;      /* plot x-axis low edge  (Hz) */
+  var AXIS_FMAX = 16000;   /* plot x-axis high edge (Hz) */
   var CURVE_N = 224;       /* curve samples (QML used 256) */
   var SMOOTH = 0.7;        /* QML smoothFactor: higher = slower fade */
   var EPS = 0.002;         /* spectrum converges → the rAF loop stops */
@@ -107,14 +117,19 @@
     var minDb = (opts.minDb == null) ? -12 : num(opts.minDb, -12);
     var maxDb = (opts.maxDb == null) ? 12 : num(opts.maxDb, 12);
     if (!(maxDb > minDb)) { minDb = -12; maxDb = 12; }
-    var fMin = num(opts.freqMin, 60), fMax = num(opts.freqMax, 12000);
-    if (!(fMax > fMin)) { fMin = 60; fMax = 12000; }
+    var fMin = num(opts.freqMin, AXIS_FMIN), fMax = num(opts.freqMax, AXIS_FMAX);
+    if (!(fMax > fMin)) { fMin = AXIS_FMIN; fMax = AXIS_FMAX; }
     var LF0 = Math.log(fMin), LF1 = Math.log(fMax);
 
+    /* UI-FIX-1(a): the plot area FILLS its container vertically — no dead 10 px
+       top/bottom margin. 0 dB stays centred (H/2); +maxDb maps to y=0 and
+       −maxDb to y=H, so the drawn grid/curve band is the whole box (was
+       10..H−10 = 86.7% of the height). The spectrum keeps a small top pad so a
+       full-level trace never collides with the +maxDb gridline. */
     var MID = H / 2;                            /* 0 dB (QML dbToY) */
-    var TOP = 10;                               /* +maxDb  (QML: height/2 - (maxDb/maxDb)*(height/2-10)) */
-    var BOT = H - 10;                           /* −maxDb */
-    var SPEC_TOP = 24, SPEC_BOT = H - 10;       /* QML specToY pads (top 10 / bottom 24) */
+    var TOP = 0;                                /* +maxDb  (plot fills the container) */
+    var BOT = H;                                /* −maxDb */
+    var SPEC_TOP = 6, SPEC_BOT = H;             /* spec pads: small top, flush bottom */
 
     var raf = (typeof requestAnimationFrame === "function") ? requestAnimationFrame
       : ((typeof window !== "undefined" && typeof window.requestAnimationFrame === "function")
@@ -496,6 +511,8 @@
     FILTER_TYPES: FILTER_TYPES,
     DEFAULT_TYPE: DEFAULT_TYPE,
     GRID_FREQS: GRID_FREQS,
-    WARP: WARP
+    WARP: WARP,
+    AXIS_FMIN: AXIS_FMIN,
+    AXIS_FMAX: AXIS_FMAX
   };
 })();

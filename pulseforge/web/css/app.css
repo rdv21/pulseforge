@@ -380,6 +380,17 @@ html[data-theme="light"] .mset-aec{background:color-mix(in srgb,var(--ac) 6%,tra
   font:inherit;font-size:11px;padding:7px 10px;width:100%;min-width:0}
 .mset-input:focus{outline:none;border-color:color-mix(in srgb,var(--ac) 55%,transparent)}
 html[data-theme="light"] .mset-input{background:#fff}
+/* AEC reference PICKER (UI-FIX-2): a custom in-page menu button, NEVER a native
+   <select> (its popup cannot open in the live frameless WebEngine host — §1.9).
+   Visual language lifted from .eqctl-btn so the group reads as one family; the
+   menu itself reuses .ddmenu (built only on open). */
+.aec-pick{display:flex;align-items:center;gap:7px;width:100%;min-width:0;padding:7px 10px;border-radius:9px;
+  background:rgba(0,0,0,.34);border:1px solid var(--line);color:var(--tx);font:inherit;font-size:11px;cursor:pointer;transition:.14s;text-align:left}
+html[data-theme="light"] .aec-pick{background:#fff}
+.aec-pick:hover{border-color:color-mix(in srgb,var(--ac) 45%,transparent)}
+.aec-pick:focus{outline:none;border-color:color-mix(in srgb,var(--ac) 55%,transparent)}
+.aec-pick .aec-pick-v{flex:1 1 auto;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.aec-pick .aec-pick-c{flex:0 0 auto;color:var(--txf);font-size:9px}
 .mset-keyh{align-self:stretch}
 .mset-keyh .rv{font-size:9px;color:var(--txf);min-width:0;text-align:right}
 

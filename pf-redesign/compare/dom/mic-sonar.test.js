@@ -34,6 +34,7 @@ const PANT = path.join(REPO, "pulseforge", "web");
 const IDX = path.join(PANT, "index.html");
 const F_MIC = path.join(PANT, "js", "panels", "mic.js");
 const F_SET = path.join(PANT, "js", "editors", "mic-settings.js");
+const F_EQ  = path.join(PANT, "js", "mic", "eq-display.js");
 
 // ═══════════════════════════ tiny DOM ══════════════════════════════════════
 function syncClass(el) { el.attrs["class"] = el._cls.join(" "); }
@@ -248,7 +249,7 @@ sandbox.globalThis = sandbox;
 const ctx = vm.createContext(sandbox);
 
 // ── load the real client stack the routes depend on ─────────────────────────
-for (const f of [path.join(PANT, "js", "core", "api.js"), F_MIC, F_SET]) {
+for (const f of [path.join(PANT, "js", "core", "api.js"), F_EQ, F_MIC, F_SET]) {
   vm.runInContext(fs.readFileSync(f, "utf8"), ctx, { filename: f });
 }
 
@@ -331,10 +332,16 @@ function main() {
     const n = ALL.filter((x) => x.attrs && x.attrs["data-c"] === k).length;
     ok(n === (DUP_OK[k] || 1), "control data-c=\"" + k + "\" exists " + (DUP_OK[k] || 1) + "×", "count=" + n);
   }
-  for (const id of ["aecRef", "aecStatus", "micGain", "micEqA", "eqPreset", "btnPresetSave",
+  for (const id of ["aecRefBtn", "aecRefValue", "aecStatus", "micGain", "micEqA", "eqPreset", "btnPresetSave",
                     "eqBandBtn", "eqTypeBtn"]) {
     ok(!!documentStub.getElementById(id), "id #" + id + " exists");
   }
+  // UI-FIX-2: the AEC reference is a custom in-page picker BUTTON, never a
+  // native <select> / text input (the popup cannot open in the live host).
+  const aecBtn = documentStub.getElementById("aecRefBtn");
+  ok(aecBtn && aecBtn.tag === "button", "AEC reference is a button (not a native <select>/input)");
+  ok(aecBtn && aecBtn.getAttribute("aria-haspopup") === "listbox", "AEC picker declares aria-haspopup=listbox");
+  ok(!documentStub.getElementById("aecRef"), "the old #aecRef text input is gone");
   // no duplicate ids anywhere
   const dup = Object.keys(BY_ID).filter((k) => BY_ID[k].length > 1);
   ok(dup.length === 0, "no duplicate element ids", dup.join(","));
@@ -346,8 +353,8 @@ function main() {
      !!blockIn("adv", "vol_stab.level") && !!blockIn("adv", "gate.hysteresis") &&
      !!blockIn("adv", "gate.range") && !!blockIn("adv", "comp.makeup") &&
      !!blockIn("adv", "aec.enabled"), "Advanced tab has the new stage controls + AEC group");
-  ok(!!documentStub.getElementById("aecRef") && documentStub.getElementById("aecRef").id === "aecRef",
-     "AEC reference text field exists (optional/advanced)");
+  ok(!!documentStub.getElementById("aecRefBtn") && documentStub.getElementById("aecRefBtn").id === "aecRefBtn",
+     "AEC reference picker exists (optional/advanced)");
 
   // ══════ (b) DRIVE — each NEW control issues the EXACT route + params ════
   function expectPost(name, path, wireParams) {
@@ -424,8 +431,18 @@ function main() {
   // D4: gate Release slider (advanced / GATE — FULL) → /api/mic/gate/release?value=
   driveRange("gate.release", 19.2, "/api/mic/gate/release", "200.08");
 
-  // AEC reference field (commit on change, trim + skip unchanged)
-  expectPost("AEC reference field", "/api/mic/aec/reference", { reference: "sink.monitor", __fn: () => { const f = documentStub.getElementById("aecRef"); f.value = "sink.monitor"; change(f); } });
+  // AEC reference PICKER (UI-FIX-2): choosing a monitor posts the route; the
+  // picker is a custom in-page menu (no native select), fetched lazily on open.
+  expectPost("AEC reference picker", "/api/mic/aec/reference", { reference: "sink.monitor", __fn: () => { E.onAecPick("sink.monitor"); } });
+  // selecting None clears the reference (reference="")
+  expectPost("AEC reference None", "/api/mic/aec/reference", { reference: "", __fn: () => { E.onAecPick(""); } });
+  // the picker opens an in-page .ddmenu of output-device monitors, list fetched
+  // LAZILY on open (GET /api/devices/output) — never at rest.
+  fetchCalls.length = 0;
+  documentStub.getElementById("aecRefBtn").__expanded = null;
+  E.openAecMenu(documentStub.getElementById("aecRefBtn"));
+  const devCall = fetchCalls.filter((c) => c.url.split("?")[0] === "/api/devices/output")[0];
+  ok(!!devCall && devCall.method === "GET", "AEC picker lazily GETs /api/devices/output on open", devCall && devCall.url);
 
   // ── D6: the EQ commit path sends `type` (band->idx WIRE rename, type passes
   //        through). The type default is PeakingEQ.
@@ -440,6 +457,16 @@ function main() {
      "editor exports the 8-type filter set (PeakingEQ…AllPass)", JSON.stringify(E.FILTER_TYPES));
   eq(E.DEFAULT_TYPE, "PeakingEQ", "editor default filter type is PeakingEQ");
   eq(E.EQ_FREQS.length, 10, "editor EQ_FREQS is 10 bands");
+
+  // ── UI-FIX-1: EQ display geometry constants (vocal-centred axis + plot that
+  //    fills its container). The display is loaded with the real modules above.
+  const EQD = win.PF.mic.eqDisplay;
+  ok(!!EQD && typeof EQD.mount === "function", "PF.mic.eqDisplay loaded (mount)");
+  eq(EQD.AXIS_FMIN, 60, "EQ axis low edge is 60 Hz (UI-FIX-1b)");
+  eq(EQD.AXIS_FMAX, 16000, "EQ axis high edge is 16 kHz (UI-FIX-1b)");
+  eq(EQD.WARP, 0.75, "EQ warped-axis exponent is 0.75 (UI-FIX-1b)");
+  ok(EQD.GRID_FREQS.indexOf(60) >= 0 && EQD.GRID_FREQS.indexOf(16000) >= 0,
+     "EQ freq grid spans the axis (60..16000)", JSON.stringify(EQD.GRID_FREQS));
 
   // the TYPE control uses the app's custom in-page menu (NEVER a native <select>)
   ok(!!documentStub.getElementById("eqTypeBtn"), "TYPE control is a button (not a native <select>)");
@@ -565,7 +592,7 @@ function main() {
   ok(!toggle("ambient_nr.level").classList.contains("on"), "hydrate: Ambient NR toggle off");
   ok(!toggle("gate.threshold").classList.contains("on"), "hydrate: Noise Gate toggle off");
   ok(toggle("aec.enabled").classList.contains("on"), "hydrate: AEC toggle on");
-  eq(documentStub.getElementById("aecRef").value, "alsa_output.x.monitor", "hydrate: AEC reference field painted");
+  eq(documentStub.getElementById("aecRefValue").textContent, "alsa_output.x.monitor", "hydrate: AEC reference picker painted");
   ok(String(documentStub.getElementById("aecStatus").textContent).indexOf("alsa_output.x.monitor") >= 0,
      "hydrate: AEC status chip shows the reference", documentStub.getElementById("aecStatus").textContent);
 
