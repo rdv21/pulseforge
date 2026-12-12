@@ -37,7 +37,19 @@ _ROUTING_CACHE = None
 # would 401 on every request. One source of truth (PF-hardening-1 verify nit 4).
 _GENERATED_WEB_TOKEN = None
 
-CONFIG_DIR = Path.home() / ".config" / "pulseforge"
+# Config-dir isolation (PulseForge Sonar-mic-chain campaign).
+#
+# The default location is ``~/.config/pulseforge`` — the SAME directory the
+# user's live installed app reads. A second instance launched from a separate
+# checkout (e.g. the ``pulseforge-sonar`` build copy) must NOT read or write the
+# live app's config, or a probe/experiment would silently mutate the user's real
+# settings. Setting ``PULSEFORGE_CONFIG_DIR`` relocates the whole config tree
+# (config.json, app-routing.json, eq-presets) for that process only.
+#
+# It is an explicit env var with no effect when unset, so the installed app and
+# every existing test keep the exact behaviour they had before.
+_cfg_dir_env = os.environ.get("PULSEFORGE_CONFIG_DIR", "").strip()
+CONFIG_DIR = Path(_cfg_dir_env).expanduser() if _cfg_dir_env else Path.home() / ".config" / "pulseforge"
 CONFIG_FILE = CONFIG_DIR / "config.json"
 ROUTING_FILE = CONFIG_DIR / "app-routing.json"
 EQ_PRESETS_DIR = CONFIG_DIR / "eq-presets"
