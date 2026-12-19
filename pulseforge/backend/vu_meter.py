@@ -10,6 +10,7 @@ import threading
 import time
 import math
 import os
+import re
 import signal
 from collections import defaultdict
 from typing import Callable
@@ -137,7 +138,14 @@ class MonitorProcess:
             self._running = False
 
     def _redirect_to_monitor(self) -> bool:
-        """Find our pw-cat by tag and redirect it to the monitor source."""
+        """Find our pw-cat by app tag and redirect it to the monitor source.
+
+        Matches the EXACT ``application.name``, mirroring
+        ``SoundboardChannel._redirect_to_monitor``: a substring test over the
+        whole ``source-output`` block can latch onto a DIFFERENT stream and move
+        the wrong one, which is one way a meter ends up bound to the mic.
+        """
+        needle = f'application.name = "{self._app_tag}"'
         try:
             r = subprocess.run(
                 ["pactl", "list", "source-outputs"],
@@ -147,7 +155,7 @@ class MonitorProcess:
             blocks = r.stdout.split("Source Output #")
             for block in blocks[1:]:
                 idx = block.split("\n")[0].strip()
-                if self._app_tag in block:
+                if needle in block:
                     r2 = subprocess.run(
                         ["pactl", "move-source-output", idx, self._monitor_source],
                         capture_output=True, text=True, timeout=5
@@ -222,6 +230,15 @@ class VUMeterPoller:
         self._thread: threading.Thread | None = None
         self._interval = 0.033  # ~30fps
         self._start_lock = threading.Lock()
+        # Binding watchdog. A monitor is started WITHOUT --target (PulseAudio
+        # compat monitor sources cannot be named as a target), then moved with
+        # `pactl move-source-output` once, right after startup. Until that lands
+        # the stream records the DEFAULT source - and PulseForge sets the default
+        # to `pulseforge.mic.processed` - so a lost race leaves a CHANNEL meter
+        # reading the MIC for the life of the process. Nothing used to re-check
+        # the binding; re-assert it on this cadence so the race self-heals.
+        self._verify_interval = 2.0
+        self._last_verify = 0.0
         # node_id -> monotonic ts of the last logged callback failure.
         self._cb_err_logged: dict[int, float] = {}
 
@@ -276,6 +293,10 @@ class VUMeterPoller:
     def _poll_loop(self):
         """Dispatch peak values to callbacks at ~30fps."""
         while self._running:
+            now = time.monotonic()
+            if now - self._last_verify >= self._verify_interval:
+                self._last_verify = now
+                self._verify_bindings()
             for node_id, monitor in list(self._monitors.items()):
                 peak = monitor.get_peak()
                 if node_id in self._callbacks:
@@ -290,6 +311,62 @@ class VUMeterPoller:
                             # cadence is unchanged.
                             self._log_callback_error(node_id, e)
             time.sleep(self._interval)
+
+    def _verify_bindings(self):
+        """Re-assert every monitor's binding to its OWN sink's monitor source.
+
+        The startup redirect in ``MonitorProcess._run`` is best-effort: it waits
+        1 s, then retries 3x at 0.5 s, and on total failure it logged and kept
+        reading anyway. Because nothing re-checked the binding afterwards, a
+        meter that lost that race stayed on the wrong source (typically the mic,
+        via the default-source window) until the app restarted. This watchdog
+        re-points any drifted stream and is a no-op when all bindings are right.
+        """
+        expected = {m._app_tag: m for m in list(self._monitors.values()) if m}
+        if not expected:
+            return
+        try:
+            out = subprocess.run(
+                ["pactl", "list", "source-outputs"],
+                capture_output=True, text=True, timeout=5
+            ).stdout
+        except Exception as e:
+            print(f"  VU: binding check failed: {e!r}")
+            return
+
+        # Source-output's `Source:` field is a numeric id; resolve it to a name.
+        names = {}
+        try:
+            for line in subprocess.run(
+                ["pactl", "list", "short", "sources"],
+                capture_output=True, text=True, timeout=5
+            ).stdout.splitlines():
+                parts = line.split("\t")
+                if len(parts) >= 2:
+                    names[parts[0]] = parts[1]
+        except Exception:
+            pass
+
+        for block in out.split("Source Output #")[1:]:
+            idx = block.split("\n")[0].strip()
+            m_tag = re.search(r'application\.name = "([^"]*)"', block)
+            if not m_tag:
+                continue
+            mon = expected.get(m_tag.group(1))
+            if mon is None:
+                continue
+            m_src = re.search(r"\n\tSource: (\S+)", block)
+            src = names.get(m_src.group(1), m_src.group(1)) if m_src else ""
+            if src == mon._monitor_source:
+                continue
+            r2 = subprocess.run(
+                ["pactl", "move-source-output", idx, mon._monitor_source],
+                capture_output=True, text=True, timeout=5
+            )
+            if r2.returncode == 0:
+                print(f"  VU: re-bound {mon._app_tag} -> {mon._monitor_source} (was {src})")
+            else:
+                print(f"  VU: re-bind failed for {mon._app_tag}: {r2.stderr.strip()}")
 
     def _log_callback_error(self, node_id: int, exc: Exception):
         """Log a callback failure for ``node_id``, at most once per interval."""
